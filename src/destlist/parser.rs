@@ -54,7 +54,9 @@ pub struct DestListRuleSet {
     /// \`-Infinity\`, and \`NaN\` invalidate the whole result while \`-0.0\` and
     /// \`+Infinity\` remain valid, matching the observed system behavior.
     pub require_non_negative_scores: bool,
-    /// Drops entries whose reserved field at offset \`0x78\` is nonzero.
+    /// Drops ordinary candidates whose reserved field at offset `0x78` is
+    /// nonzero. Observed Windows 10 v4 pinned Frequent entries bypass this
+    /// field check.
     pub hide_entries_with_reserved_78: bool,
     /// Drops candidates whose numeric Shell Link stream is missing or does not
     /// look like a valid Shell Link header.
@@ -768,9 +770,10 @@ pub struct DestListEntry {
     pub(crate) sps_size: Option<u32>,
     /// Reserved field at entry offset `0x78` for v4/v6.
     ///
-    /// In observed Windows 10 v4 Recent Files and Frequent Folders, a nonzero
-    /// value hides the entry. Its meaning in other DestList versions remains
-    /// unconfirmed.
+    /// In observed Windows 10 v4, a nonzero value hides Recent Files and
+    /// unpinned Frequent Folders candidates. Pinned Frequent entries bypass
+    /// this field check in both build 17763.1 and build 19045.6466. Its meaning
+    /// in other DestList versions remains unconfirmed.
     pub(crate) reserved_78: Option<u32>,
     /// Reserved field at entry offset `0x7c` for v4/v6.
     pub(crate) reserved_7c: Option<u32>,
@@ -983,14 +986,29 @@ impl DestListEntry {
 
     /// Reserved field at entry offset `0x78` for v4/v6.
     ///
-    /// An observed Windows 10 v4 Recent Files logical removal changed this
-    /// from `0` to `1` while zeroing score and access count. Directly setting
-    /// `access_count = 0` and this field to `1` also hid entries, but those
-    /// fields were not varied independently. Whether this field alone controls
-    /// visibility, and its meaning in other versions, remains unconfirmed.
+    /// Windows 10 v4 experiments independently varied this field and confirmed
+    /// that `0` leaves an ordinary Recent or unpinned Frequent candidate
+    /// enabled, while a nonzero value marks that candidate hidden. A pinned
+    /// Frequent entry can remain visible despite a nonzero value, so this is
+    /// not a complete UI visibility field. Its meaning in other DestList
+    /// versions is unconfirmed.
     #[must_use]
     pub fn reserved_78(&self) -> Option<u32> {
         self.reserved_78
+    }
+
+    /// Returns the observed Windows 10 v4 ordinary-candidate hidden state.
+    ///
+    /// `Some(true)` means `reserved_78` is nonzero and filters an ordinary
+    /// Recent or unpinned Frequent candidate. `Some(false)` means this field
+    /// does not filter that candidate. This is not a complete UI visibility
+    /// result: pinned Frequent entries bypass this field, while invalid
+    /// checksums or scores, missing or invalid Shell Link streams, hidden file
+    /// attributes, deduplication, result windows, and Frequent slot rules can
+    /// independently affect the final result.
+    #[must_use]
+    pub fn ordinary_candidate_hidden(&self) -> Option<bool> {
+        self.reserved_78.map(|value| value != 0)
     }
 
     /// Reserved field at entry offset `0x7c` for v4/v6.
@@ -1211,7 +1229,7 @@ fn frequent_folder_entries_v4(
 ) -> Vec<DestListEntry> {
     let mut pinned: Vec<_> = entries
         .iter()
-        .filter(|entry| entry.pin_order.is_some() && entry_is_v4_visible(entry, rules))
+        .filter(|entry| entry.pin_order.is_some())
         .cloned()
         .collect();
     pinned.sort_by_key(|entry| entry.pin_order.unwrap_or(i32::MAX));
@@ -2327,6 +2345,50 @@ mod tests {
 
         assert_eq!(frequent, vec!["C:\\Count3"]);
         assert_eq!(recent, vec!["C:\\Count1", "C:\\Count2", "C:\\Count3"]);
+    }
+
+    #[test]
+    fn frequent_v4_pinned_entry_bypasses_reserved_78_filter() {
+        let mut pinned = destlist_entry_for_test("C:\\Pinned", 1, 1, 0, 3, Some(0));
+        pinned.reserved_78 = Some(1);
+
+        assert_eq!(pinned.ordinary_candidate_hidden(), Some(true));
+
+        let visible = visible_entries_for_kind(
+            &dest_list_for_test(4, vec![pinned]),
+            DestListKind::FrequentFolders,
+        );
+
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].path(), "C:\\Pinned");
+    }
+
+    #[test]
+    fn frequent_v4_unpinned_entry_uses_reserved_78_filter() {
+        let mut hidden = destlist_entry_for_test("C:\\Hidden", 1, 1, 0, 3, None);
+        hidden.reserved_78 = Some(1);
+
+        assert_eq!(hidden.ordinary_candidate_hidden(), Some(true));
+
+        assert!(visible_entries_for_kind(
+            &dest_list_for_test(4, vec![hidden]),
+            DestListKind::FrequentFolders,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn recent_v4_entry_uses_reserved_78_filter() {
+        let mut hidden = destlist_entry_for_test("C:\\Hidden.txt", 1, 1, -1, 1, None);
+        hidden.reserved_78 = Some(1);
+
+        assert_eq!(hidden.ordinary_candidate_hidden(), Some(true));
+
+        assert!(visible_entries_for_kind(
+            &dest_list_for_test(4, vec![hidden]),
+            DestListKind::RecentFiles,
+        )
+        .is_empty());
     }
 
     #[test]

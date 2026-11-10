@@ -114,8 +114,9 @@ pub mod prelude {
         parse_file as parse_dest_file, parse_file_with_kind as parse_dest_file_with_kind,
         quick_access_entries, quick_access_entries_for_kind, recent_files_dest_path,
         visible_entries, visible_entries_for_kind, AutomaticDestinations, CfbInfo, CfbStream,
-        DestList, DestListEntry, DestListKind, Diagnostic, DiagnosticSeverity, PathSource,
-        DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS, DEFAULT_RECENT_FILES_RESULT_LIMIT,
+        DestList, DestListCommitResult, DestListEditSession, DestListEntry, DestListItemUpdate,
+        DestListKind, DestListManager, DestListPosition, Diagnostic, DiagnosticSeverity,
+        PathSource, DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS, DEFAULT_RECENT_FILES_RESULT_LIMIT,
         DEST_LIST_PROPERTY_STORE_STREAM, FREQUENT_FOLDERS_MIN_ACCESS_COUNT,
     };
 }

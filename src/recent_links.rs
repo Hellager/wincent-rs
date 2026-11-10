@@ -1,8 +1,6 @@
 //! Helpers for cleaning Windows Recent folder shortcuts.
 
 use crate::error::WincentError;
-#[cfg(test)]
-use crate::utils::normalize_path_lightweight;
 use crate::utils::{get_windows_recent_folder, paths_equal};
 use crate::WincentResult;
 use std::fs;
@@ -54,30 +52,6 @@ pub(crate) fn delete_recent_links_for_targets(
 ) -> WincentResult<Vec<PathBuf>> {
     let recent_folder = PathBuf::from(get_windows_recent_folder()?);
     delete_recent_links_for_targets_in(&recent_folder, targets, timeout, resolve_lnk_target)
-}
-
-/// Finds shortcuts in the Windows Recent folder whose resolved target equals `target`.
-///
-/// The comparison uses Windows path semantics: it is case-insensitive and treats forward
-/// slashes and backslashes as equivalent. Broken or unresolvable shortcuts are ignored.
-/// Shortcut targets are not accessed, so offline drives and network paths cannot block lookup.
-#[cfg(test)]
-pub(crate) fn find_windows_recent_links_for_target(target: &str) -> WincentResult<Vec<PathBuf>> {
-    let recent_folder = PathBuf::from(get_windows_recent_folder()?);
-    let normalized_target = normalize_path_lightweight(target);
-    let mut matches = Vec::new();
-
-    for lnk_path in recent_lnk_paths(&recent_folder)? {
-        let Some(resolved_target) = resolve_lnk_target(&lnk_path, Duration::ZERO)? else {
-            continue;
-        };
-
-        if normalize_path_lightweight(&resolved_target) == normalized_target {
-            matches.push(lnk_path);
-        }
-    }
-
-    Ok(matches)
 }
 
 #[cfg(test)]

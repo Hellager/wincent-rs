@@ -1,0 +1,310 @@
+//! Direct manager for Explorer Quick Access DestList files.
+
+use std::path::Path;
+use std::time::Duration;
+
+use crate::error::WincentError;
+use crate::utils::paths_equal;
+use crate::{QuickAccess, WincentResult};
+
+use super::parser::{
+    frequent_folders_dest_path, parse_file, recent_files_dest_path, AutomaticDestinations,
+    DestListEntry, DestListKind, DEFAULT_RECENT_FILES_RESULT_LIMIT,
+};
+use super::{DestListEditSession, DestListItemUpdate};
+
+/// Direct reader and writer for Explorer's Quick Access DestList files.
+#[derive(Debug, Clone, Copy)]
+pub struct DestListManager {
+    timeout: Duration,
+}
+
+impl Default for DestListManager {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl DestListManager {
+    /// Creates a manager with a ten-second Shell Link serialization timeout.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a manager with the specified nonzero Shell Link timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WincentError::InvalidArgument`] when `timeout` is zero.
+    pub fn with_timeout(timeout: Duration) -> WincentResult<Self> {
+        if timeout.is_zero() {
+            return Err(WincentError::InvalidArgument(
+                "DestList timeout must be greater than zero".to_string(),
+            ));
+        }
+        Ok(Self { timeout })
+    }
+
+    /// Returns the configured Shell Link timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Starts a staged edit for one backing file.
+    ///
+    /// `QuickAccess::All` is rejected because Windows provides no atomic
+    /// transaction spanning the Recent Files and Frequent Folders files.
+    pub fn edit(&self, qa_type: QuickAccess) -> WincentResult<DestListEditSession> {
+        DestListEditSession::open(self, qa_type)
+    }
+
+    /// Returns every raw DestList entry without UI filtering or result limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns file I/O or DestList parsing errors.
+    pub fn items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
+        match qa_type {
+            QuickAccess::RecentFiles => Ok(parse_recent()?.cfb_entries().to_vec()),
+            QuickAccess::FrequentFolders => Ok(parse_frequent()?.cfb_entries().to_vec()),
+            QuickAccess::All => {
+                let mut entries = parse_recent()?.cfb_entries().to_vec();
+                entries.extend_from_slice(parse_frequent()?.cfb_entries());
+                Ok(entries)
+            }
+        }
+    }
+
+    /// Compatibility-style alias matching [`crate::manager::QuickAccessManager::get_items`].
+    pub fn get_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
+        self.items(qa_type)
+    }
+
+    /// Returns entries predicted to be displayed in the Quick Access UI.
+    ///
+    /// This applies checksum, score, ordinary-candidate hidden, Shell Link,
+    /// ordering, deduplication, Frequent slot, and Recent result-window rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns file I/O, registry, or DestList parsing errors.
+    pub fn ui_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
+        match qa_type {
+            QuickAccess::RecentFiles => ui_entries(parse_recent()?, true),
+            QuickAccess::FrequentFolders => ui_entries(parse_frequent()?, false),
+            QuickAccess::All => {
+                let mut entries = self.ui_items(QuickAccess::RecentFiles)?;
+                for entry in self.ui_items(QuickAccess::FrequentFolders)? {
+                    if !entries
+                        .iter()
+                        .any(|existing| paths_equal(existing.path(), entry.path()))
+                    {
+                        entries.push(entry);
+                    }
+                }
+                Ok(entries)
+            }
+        }
+    }
+
+    /// Returns entries predicted to be displayed in the Quick Access UI.
+    pub fn get_ui_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
+        self.ui_items(qa_type)
+    }
+
+    /// Returns whether a raw entry matches `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::items`].
+    pub fn contains_path<P: AsRef<Path>>(
+        &self,
+        path: P,
+        qa_type: QuickAccess,
+    ) -> WincentResult<bool> {
+        let path = path.as_ref().to_string_lossy();
+        Ok(self
+            .items(qa_type)?
+            .iter()
+            .any(|entry| paths_equal(entry.path(), &path)))
+    }
+
+    /// Returns raw entries whose resolved or stored path contains `keyword`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::items`].
+    pub fn find_items_containing(
+        &self,
+        keyword: &str,
+        qa_type: QuickAccess,
+    ) -> WincentResult<Vec<DestListEntry>> {
+        let keyword = keyword.to_lowercase();
+        Ok(self
+            .items(qa_type)?
+            .into_iter()
+            .filter(|entry| {
+                entry.path().to_lowercase().contains(&keyword)
+                    || entry.raw_path().to_lowercase().contains(&keyword)
+            })
+            .collect())
+    }
+
+    /// Returns whether any raw entry contains `keyword`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::find_items_containing`].
+    pub fn contains_keyword(&self, keyword: &str, qa_type: QuickAccess) -> WincentResult<bool> {
+        Ok(!self.find_items_containing(keyword, qa_type)?.is_empty())
+    }
+
+    /// Adds a file or folder directly to one DestList and creates Recent links.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, Shell Link serialization, concurrency, or I/O errors.
+    pub fn add_item<P: AsRef<Path>>(
+        &self,
+        path: P,
+        qa_type: QuickAccess,
+    ) -> WincentResult<DestListEntry> {
+        let path = path.as_ref().to_string_lossy().into_owned();
+        let mut edit = self.edit(qa_type)?;
+        let added = edit.add_item(&path)?;
+        edit.commit()?;
+        Ok(added)
+    }
+
+    /// Physically removes matching entries and streams, then deletes Recent links.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, concurrency, link-cleanup, or I/O errors.
+    pub fn remove_item<P: AsRef<Path>>(
+        &self,
+        path: P,
+        qa_type: QuickAccess,
+    ) -> WincentResult<DestListEntry> {
+        let path = path.as_ref().to_string_lossy().into_owned();
+        let mut edit = self.edit(qa_type)?;
+        let removed = edit.remove_item(&path)?;
+        edit.commit()?;
+        Ok(removed)
+    }
+
+    /// Updates the supported system-mutated fields of one raw entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, concurrency, or I/O errors.
+    pub fn update_item<P: AsRef<Path>>(
+        &self,
+        path: P,
+        qa_type: QuickAccess,
+        update: DestListItemUpdate,
+    ) -> WincentResult<DestListEntry> {
+        let path = path.as_ref().to_string_lossy().into_owned();
+        let mut edit = self.edit(qa_type)?;
+        let updated = edit.update_item(&path, update)?;
+        edit.commit()?;
+        Ok(updated)
+    }
+
+    /// Updates one entry selected by its exact DestList entry id.
+    pub fn update_entry(
+        &self,
+        entry_id: u64,
+        qa_type: QuickAccess,
+        update: DestListItemUpdate,
+    ) -> WincentResult<DestListEntry> {
+        let mut edit = self.edit(qa_type)?;
+        let updated = edit.update_entry(entry_id, update)?;
+        edit.commit()?;
+        Ok(updated)
+    }
+
+    /// Clears all entries and root numeric streams, including pinned folders.
+    ///
+    /// Matching Recent-directory links are deleted for both files and folders.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, concurrency, link-cleanup, or I/O errors.
+    pub fn empty_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
+        match qa_type {
+            QuickAccess::RecentFiles | QuickAccess::FrequentFolders => {
+                let mut edit = self.edit(qa_type)?;
+                let removed = edit.empty_items()?;
+                edit.commit()?;
+                Ok(removed)
+            }
+            QuickAccess::All => {
+                let mut removed = self.empty_items(QuickAccess::FrequentFolders)?;
+                match self.empty_items(QuickAccess::RecentFiles) {
+                    Ok(recent) => removed.extend(recent),
+                    Err(source) => {
+                        return Err(WincentError::PartialEmpty {
+                            recent_files_cleared: false,
+                            frequent_folders_cleared: true,
+                            source: Box::new(source),
+                        });
+                    }
+                }
+                Ok(removed)
+            }
+        }
+    }
+
+    pub(super) fn target(
+        &self,
+        qa_type: QuickAccess,
+    ) -> WincentResult<(std::path::PathBuf, DestListKind)> {
+        match qa_type {
+            QuickAccess::RecentFiles => Ok((recent_files_dest_path()?, DestListKind::RecentFiles)),
+            QuickAccess::FrequentFolders => {
+                Ok((frequent_folders_dest_path()?, DestListKind::FrequentFolders))
+            }
+            QuickAccess::All => Err(WincentError::UnsupportedOperation(
+                "QuickAccess::All is not valid for a single DestList edit".to_string(),
+            )),
+        }
+    }
+}
+
+fn parse_recent() -> WincentResult<AutomaticDestinations> {
+    parse_file(recent_files_dest_path()?)
+}
+
+fn parse_frequent() -> WincentResult<AutomaticDestinations> {
+    parse_file(frequent_folders_dest_path()?)
+}
+
+fn ui_entries(
+    parsed: AutomaticDestinations,
+    apply_recent_limit: bool,
+) -> WincentResult<Vec<DestListEntry>> {
+    let show_hidden_items = crate::visible::explorer_shows_hidden_items()?;
+    let mut entries = parsed.ui_entries(show_hidden_items);
+    if apply_recent_limit {
+        entries.truncate(DEFAULT_RECENT_FILES_RESULT_LIMIT);
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_timeout() {
+        assert!(matches!(
+            DestListManager::with_timeout(Duration::ZERO),
+            Err(WincentError::InvalidArgument(_))
+        ));
+    }
+}

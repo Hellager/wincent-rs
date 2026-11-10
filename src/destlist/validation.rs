@@ -1,0 +1,225 @@
+//! Validation matching Explorer's observed v4 DestList acceptance boundary.
+
+use crate::destlist::parser::{AutomaticDestinations, DestListKind};
+use crate::error::WincentError;
+use crate::WincentResult;
+
+/// Validates the table-level conditions checked by the observed Windows v4 parser.
+///
+/// The check intentionally does not require a numeric stream for every entry and
+/// does not reject orphan numeric streams. Explorer accepts the table in those
+/// cases and filters only the affected candidate during `_GetEntryStream` or
+/// Shell Link loading. Rank, pin status, access count, and `reserved_78` are also
+/// not table-validity gates in the recorded Windows 10 experiments.
+pub(super) fn validate_writer_input(
+    parsed: &AutomaticDestinations,
+    kind: DestListKind,
+) -> WincentResult<()> {
+    if kind == DestListKind::Unknown {
+        return Err(WincentError::UnsupportedOperation(
+            "unknown DestList kind cannot be rewritten".to_string(),
+        ));
+    }
+
+    let dest_list = parsed.dest_list();
+    if dest_list.version() != 4 {
+        return Err(WincentError::DestListUnsupportedVersion(
+            dest_list.version(),
+        ));
+    }
+    if dest_list.declared_entry_count() != dest_list.entries().len() {
+        return Err(WincentError::DestListParse(format!(
+            "cannot rewrite a partial DestList: declared {}, parsed {}",
+            dest_list.declared_entry_count(),
+            dest_list.entries().len()
+        )));
+    }
+
+    for entry in dest_list.entries() {
+        if !entry.checksum_valid() {
+            return Err(WincentError::DestListParse(format!(
+                "DestList entry {} has an invalid checksum",
+                entry.entry_id()
+            )));
+        }
+        let score = entry.score();
+        if score.is_nan() || score < 0.0 {
+            return Err(WincentError::DestListParse(format!(
+                "DestList entry {} has a system-rejected score",
+                entry.entry_id()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Accepts either a persisted v4 table or Explorer's zero-length uninitialized state.
+pub(super) fn validate_editor_input(
+    parsed: &AutomaticDestinations,
+    kind: DestListKind,
+) -> WincentResult<()> {
+    if parsed.dest_list().version() != 0 {
+        return validate_writer_input(parsed, kind);
+    }
+    if kind == DestListKind::Unknown {
+        return Err(WincentError::UnsupportedOperation(
+            "unknown DestList kind cannot be rewritten".to_string(),
+        ));
+    }
+    let dest_stream = parsed
+        .cfb_info()
+        .stream("DestList")
+        .ok_or_else(|| WincentError::DestListParse("missing DestList stream".to_string()))?;
+    if !dest_stream.is_empty() || !parsed.dest_list().entries().is_empty() {
+        return Err(WincentError::DestListParse(
+            "invalid uninitialized DestList state".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read, Write};
+
+    use super::*;
+    use crate::destlist::parser::parse_bytes_with_kind;
+
+    #[test]
+    fn accepts_system_filtered_stream_and_metadata_states() -> WincentResult<()> {
+        for (kind, streams, pin_status, rank, reserved_78) in [
+            (DestListKind::RecentFiles, vec![], 0, 100, 1),
+            (
+                DestListKind::FrequentFolders,
+                vec!["1", "deadbeef"],
+                0,
+                7,
+                1,
+            ),
+        ] {
+            let bytes = build_test_cfb(1.0, pin_status, rank, reserved_78, &streams);
+            let parsed = parse_bytes_with_kind(bytes, kind)?;
+            validate_writer_input(&parsed, kind)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_positive_infinity_and_zero() -> WincentResult<()> {
+        for score in [0.0, -0.0, f32::INFINITY] {
+            let parsed = parse_bytes_with_kind(
+                build_test_cfb(score, -1, -1, 0, &["1"]),
+                DestListKind::RecentFiles,
+            )?;
+            validate_writer_input(&parsed, DestListKind::RecentFiles)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_negative_nan_and_invalid_checksum() {
+        for score in [-1.0, f32::NEG_INFINITY, f32::NAN] {
+            let parsed = parse_bytes_with_kind(
+                build_test_cfb(score, -1, -1, 0, &["1"]),
+                DestListKind::RecentFiles,
+            )
+            .expect("test CFB should parse");
+            assert!(validate_writer_input(&parsed, DestListKind::RecentFiles).is_err());
+        }
+
+        let bytes = build_test_cfb(1.0, -1, -1, 0, &["1"]);
+        let mut compound =
+            ::cfb::CompoundFile::open(Cursor::new(bytes)).expect("test CFB should open");
+        let mut dest = Vec::new();
+        compound
+            .open_stream("/DestList")
+            .expect("DestList should open")
+            .read_to_end(&mut dest)
+            .expect("DestList should read");
+        dest[0x20] ^= 1;
+        compound
+            .create_stream("/DestList")
+            .expect("DestList should replace")
+            .write_all(&dest)
+            .expect("DestList should write");
+        compound.flush().expect("test CFB should flush");
+        let parsed = parse_bytes_with_kind(
+            compound.into_inner().into_inner(),
+            DestListKind::RecentFiles,
+        )
+        .expect("bad checksum is a parsed diagnostic state");
+        assert!(validate_writer_input(&parsed, DestListKind::RecentFiles).is_err());
+    }
+
+    fn build_test_cfb(
+        score: f32,
+        pin_status: i32,
+        rank: i32,
+        reserved_78: u32,
+        streams: &[&str],
+    ) -> Vec<u8> {
+        let path = "C:\\Test\\entry.txt";
+        let path_bytes: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut entry = vec![0_u8; 0x82 + path_bytes.len() + 4];
+        write_u64(&mut entry, 0x58, 1);
+        write_u32(&mut entry, 0x60, score.to_bits());
+        write_u32(&mut entry, 0x6c, pin_status as u32);
+        write_u32(&mut entry, 0x70, rank as u32);
+        write_u32(&mut entry, 0x74, 3);
+        write_u32(&mut entry, 0x78, reserved_78);
+        entry[0x80..0x82].copy_from_slice(&(path.encode_utf16().count() as u16).to_le_bytes());
+        entry[0x82..0x82 + path_bytes.len()].copy_from_slice(&path_bytes);
+        let entry_checksum = checksum(&entry);
+        write_u64(&mut entry, 0, entry_checksum);
+
+        let mut dest = vec![0_u8; 0x20];
+        write_u32(&mut dest, 0, 4);
+        write_u32(&mut dest, 4, 1);
+        write_u32(&mut dest, 8, u32::from(pin_status >= 0));
+        write_u64(&mut dest, 0x10, 1);
+        dest.extend_from_slice(&entry);
+
+        let mut compound =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))
+                .expect("test CFB should create");
+        compound
+            .create_stream("/DestList")
+            .expect("DestList should create")
+            .write_all(&dest)
+            .expect("DestList should write");
+        for stream in streams {
+            compound
+                .create_stream(format!("/{stream}"))
+                .expect("numeric stream should create")
+                .write_all(b"payload")
+                .expect("numeric stream should write");
+        }
+        compound.flush().expect("test CFB should flush");
+        compound.into_inner().into_inner()
+    }
+
+    fn checksum(entry: &[u8]) -> u64 {
+        const POLYNOMIAL: u64 = 0x92c6_4265_d321_39a4;
+        let mut crc = u64::MAX;
+        for (index, byte) in entry[..0x70].iter().copied().enumerate() {
+            crc ^= u64::from(if index < 8 { 0 } else { byte });
+            for _ in 0..8 {
+                crc = if crc & 1 == 0 {
+                    crc >> 1
+                } else {
+                    (crc >> 1) ^ POLYNOMIAL
+                };
+            }
+        }
+        crc
+    }
+
+    fn write_u32(data: &mut [u8], offset: usize, value: u32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_u64(data: &mut [u8], offset: usize, value: u64) {
+        data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+}

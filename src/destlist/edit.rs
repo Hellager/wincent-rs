@@ -1,0 +1,503 @@
+//! Staged, single-backing-file DestList edits.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::error::WincentError;
+use crate::recent_links::delete_recent_links_for_targets;
+use crate::utils::{normalize_path_lightweight, paths_equal};
+use crate::{QuickAccess, WincentResult};
+
+use super::parser::{
+    parse_bytes_with_kind, AutomaticDestinations, DestListEntry, DestListKind,
+    DEFAULT_RECENT_FILES_RESULT_LIMIT,
+};
+use super::{DestListItemUpdate, DestListManager};
+
+/// Result returned after an edit session is committed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DestListCommitResult {
+    qa_type: QuickAccess,
+    items: Vec<DestListEntry>,
+    ui_items: Vec<DestListEntry>,
+}
+
+impl DestListCommitResult {
+    /// Category written by the session.
+    #[must_use]
+    pub const fn qa_type(&self) -> QuickAccess {
+        self.qa_type
+    }
+
+    /// Complete raw DestList entries after the commit.
+    #[must_use]
+    pub fn items(&self) -> &[DestListEntry] {
+        &self.items
+    }
+
+    /// Entries predicted to be shown by the Quick Access UI after the commit.
+    #[must_use]
+    pub fn ui_items(&self) -> &[DestListEntry] {
+        &self.ui_items
+    }
+}
+
+/// In-memory multi-step editor for one Quick Access backing file.
+///
+/// Operations update only staged bytes. [`Self::commit`] rechecks the original
+/// file snapshot, validates the final v4 table, atomically replaces the backing
+/// file, and then applies the matching Recent-directory shortcut changes.
+pub struct DestListEditSession {
+    path: PathBuf,
+    kind: DestListKind,
+    qa_type: QuickAccess,
+    timeout: Duration,
+    snapshot: super::transaction::BackingFileSnapshot,
+    staged: Vec<u8>,
+    dirty: bool,
+}
+
+impl std::fmt::Debug for DestListEditSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DestListEditSession")
+            .field("path", &self.path)
+            .field("kind", &self.kind)
+            .field("qa_type", &self.qa_type)
+            .field("timeout", &self.timeout)
+            .field("dirty", &self.dirty)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DestListEditSession {
+    pub(super) fn open(manager: &DestListManager, qa_type: QuickAccess) -> WincentResult<Self> {
+        let (path, kind) = manager.target(qa_type)?;
+        Self::open_at(manager, path, kind, qa_type)
+    }
+
+    fn open_at(
+        manager: &DestListManager,
+        path: PathBuf,
+        kind: DestListKind,
+        qa_type: QuickAccess,
+    ) -> WincentResult<Self> {
+        let guard = super::transaction::DirectWriteGuard::acquire(&path)?;
+        let snapshot = guard.read_snapshot(&path)?;
+        let staged = snapshot.bytes().to_vec();
+        let parsed = parse_bytes_with_kind(staged.clone(), kind)?;
+        super::validation::validate_editor_input(&parsed, kind)?;
+        drop(guard);
+
+        Ok(Self {
+            path,
+            kind,
+            qa_type,
+            timeout: manager.timeout(),
+            snapshot,
+            staged,
+            dirty: false,
+        })
+    }
+
+    /// Category edited by this session.
+    #[must_use]
+    pub const fn qa_type(&self) -> QuickAccess {
+        self.qa_type
+    }
+
+    /// Returns every staged raw entry without modifying the live file.
+    pub fn items(&self) -> WincentResult<Vec<DestListEntry>> {
+        Ok(self.parsed()?.cfb_entries().to_vec())
+    }
+
+    /// Returns the staged entries predicted to appear in the Quick Access UI.
+    pub fn ui_items(&self) -> WincentResult<Vec<DestListEntry>> {
+        ui_items(self.parsed()?, self.kind)
+    }
+
+    /// Adds one file or folder to the staged document.
+    pub fn add_item<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<DestListEntry> {
+        let path = path.as_ref().to_string_lossy().into_owned();
+        let rewritten = super::add::rewrite_add_bytes(
+            self.staged.clone(),
+            self.kind,
+            self.qa_type,
+            &path,
+            self.timeout,
+        )?;
+        self.dirty |= rewritten != self.staged;
+        self.staged = rewritten;
+        self.unique_entry(&path)
+    }
+
+    /// Physically removes the matching staged entry and numeric stream.
+    pub fn remove_item<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<DestListEntry> {
+        let path = path.as_ref().to_string_lossy().into_owned();
+        let removed = self.unique_entry(&path)?;
+        let rewritten =
+            super::remove::rewrite_cfb_bytes(self.staged.clone(), self.kind, self.qa_type, &path)?;
+        self.dirty |= rewritten != self.staged;
+        self.staged = rewritten;
+        Ok(removed)
+    }
+
+    /// Updates the supported raw fields of one staged entry.
+    pub fn update_item<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        update: DestListItemUpdate,
+    ) -> WincentResult<DestListEntry> {
+        if update.is_empty() {
+            return Err(WincentError::InvalidArgument(
+                "direct DestList update must request at least one change".to_string(),
+            ));
+        }
+        let path = path.as_ref().to_string_lossy().into_owned();
+        let rewritten = super::update::rewrite_cfb_bytes(
+            self.staged.clone(),
+            self.kind,
+            self.qa_type,
+            &path,
+            update,
+        )?;
+        self.dirty |= rewritten != self.staged;
+        self.staged = rewritten;
+        self.unique_entry(&path)
+    }
+
+    /// Updates one staged entry selected by its exact DestList entry id.
+    pub fn update_entry(
+        &mut self,
+        entry_id: u64,
+        update: DestListItemUpdate,
+    ) -> WincentResult<DestListEntry> {
+        if update.is_empty() {
+            return Err(WincentError::InvalidArgument(
+                "direct DestList update must request at least one change".to_string(),
+            ));
+        }
+        let rewritten = super::update::rewrite_cfb_entry_id_bytes(
+            self.staged.clone(),
+            self.kind,
+            entry_id,
+            update,
+        )?;
+        self.dirty |= rewritten != self.staged;
+        self.staged = rewritten;
+        self.entry_by_id(entry_id)
+    }
+
+    /// Removes all staged entries and all root numeric streams.
+    pub fn empty_items(&mut self) -> WincentResult<Vec<DestListEntry>> {
+        let removed = self.items()?;
+        let rewritten = super::empty::rewrite_empty(self.staged.clone(), self.kind)?;
+        self.dirty |= rewritten != self.staged;
+        self.staged = rewritten;
+        Ok(removed)
+    }
+
+    /// Runs the same table-level acceptance check used immediately before commit.
+    pub fn validate(&self) -> WincentResult<()> {
+        let parsed = self.parsed()?;
+        super::validation::validate_editor_input(&parsed, self.kind)
+    }
+
+    /// Atomically applies the staged backing-file bytes and Recent-link effects.
+    pub fn commit(self) -> WincentResult<DestListCommitResult> {
+        self.validate()?;
+        if !self.dirty {
+            return self.result();
+        }
+        let result = self.result()?;
+
+        let original_paths = entry_paths(parse_bytes_with_kind(
+            self.snapshot.bytes().to_vec(),
+            self.kind,
+        )?);
+        let final_paths = entry_paths(self.parsed()?);
+        let deletes: Vec<_> = original_paths
+            .iter()
+            .filter(|(key, _)| !final_paths.contains_key(*key))
+            .map(|(_, path)| path.clone())
+            .collect();
+        let creates: Vec<_> = final_paths
+            .iter()
+            .filter(|(key, _)| !original_paths.contains_key(*key))
+            .map(|(_, path)| path.clone())
+            .collect();
+
+        let guard = super::transaction::DirectWriteGuard::acquire(&self.path)?;
+        super::remove::replace_file_atomically(&self.path, &self.staged, &guard, &self.snapshot)?;
+        drop(guard);
+
+        let live = fs::read(&self.path).map_err(|error| WincentError::DestListPostCommit {
+            step: "read_live_destlist",
+            source: Box::new(WincentError::Io(error)),
+        })?;
+        if live != self.staged {
+            return Err(WincentError::DestListPostCommit {
+                step: "compare_live_destlist",
+                source: Box::new(WincentError::DestListParse(
+                    "live DestList bytes differ from the committed image".to_string(),
+                )),
+            });
+        }
+        let parsed = parse_bytes_with_kind(live, self.kind).map_err(|source| {
+            WincentError::DestListPostCommit {
+                step: "parse_live_destlist",
+                source: Box::new(source),
+            }
+        })?;
+        super::validation::validate_writer_input(&parsed, self.kind).map_err(|source| {
+            WincentError::DestListPostCommit {
+                step: "validate_live_destlist",
+                source: Box::new(source),
+            }
+        })?;
+
+        if !deletes.is_empty() {
+            delete_recent_links_for_targets(&deletes, self.timeout).map_err(|source| {
+                WincentError::DestListPostCommit {
+                    step: "delete_recent_links",
+                    source: Box::new(source),
+                }
+            })?;
+        }
+        for path in creates {
+            super::add::create_recent_links(&path, self.kind, self.timeout).map_err(|source| {
+                WincentError::DestListPostCommit {
+                    step: "create_recent_links",
+                    source: Box::new(source),
+                }
+            })?;
+        }
+        super::add::notify_shell_change();
+
+        Ok(result)
+    }
+
+    /// Drops the staged changes without touching the live file.
+    pub fn discard(self) {}
+
+    fn parsed(&self) -> WincentResult<AutomaticDestinations> {
+        parse_bytes_with_kind(self.staged.clone(), self.kind)
+    }
+
+    fn unique_entry(&self, path: &str) -> WincentResult<DestListEntry> {
+        let key = normalize_path_lightweight(path);
+        let mut matches = self.items()?.into_iter().filter(|entry| {
+            normalize_path_lightweight(entry.path()) == key
+                || normalize_path_lightweight(entry.raw_path()) == key
+        });
+        let entry = matches
+            .next()
+            .ok_or_else(|| WincentError::not_in_quick_access(path, self.qa_type))?;
+        if matches.next().is_some() {
+            return Err(WincentError::DestListParse(format!(
+                "multiple raw DestList entries match {path}"
+            )));
+        }
+        Ok(entry)
+    }
+
+    fn entry_by_id(&self, entry_id: u64) -> WincentResult<DestListEntry> {
+        self.items()?
+            .into_iter()
+            .find(|entry| entry.entry_id() == entry_id)
+            .ok_or_else(|| {
+                WincentError::DestListParse(format!("DestList entry id {entry_id} was not found"))
+            })
+    }
+
+    fn result(&self) -> WincentResult<DestListCommitResult> {
+        result_from_parsed(self.qa_type, self.kind, self.parsed()?)
+    }
+}
+
+fn entry_paths(parsed: AutomaticDestinations) -> BTreeMap<String, String> {
+    let mut paths = BTreeMap::new();
+    for entry in parsed.cfb_entries() {
+        paths
+            .entry(normalize_path_lightweight(entry.path()))
+            .or_insert_with(|| entry.path().to_string());
+    }
+    paths
+}
+
+fn result_from_parsed(
+    qa_type: QuickAccess,
+    kind: DestListKind,
+    parsed: AutomaticDestinations,
+) -> WincentResult<DestListCommitResult> {
+    let items = parsed.cfb_entries().to_vec();
+    let ui_items = ui_items(parsed, kind)?;
+    Ok(DestListCommitResult {
+        qa_type,
+        items,
+        ui_items,
+    })
+}
+
+fn ui_items(
+    parsed: AutomaticDestinations,
+    kind: DestListKind,
+) -> WincentResult<Vec<DestListEntry>> {
+    let show_hidden_items = crate::visible::explorer_shows_hidden_items()?;
+    let mut entries = parsed.ui_entries(show_hidden_items);
+    if kind == DestListKind::RecentFiles {
+        entries.truncate(DEFAULT_RECENT_FILES_RESULT_LIMIT);
+    }
+    deduplicate_paths(&mut entries);
+    Ok(entries)
+}
+
+fn deduplicate_paths(entries: &mut Vec<DestListEntry>) {
+    let mut retained = Vec::with_capacity(entries.len());
+    for entry in entries.drain(..) {
+        if !retained
+            .iter()
+            .any(|existing: &DestListEntry| paths_equal(existing.path(), entry.path()))
+        {
+            retained.push(entry);
+        }
+    }
+    *entries = retained;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use super::*;
+
+    #[test]
+    fn staged_operations_preview_without_touching_backing_file() -> WincentResult<()> {
+        let directory = tempfile::tempdir().map_err(WincentError::Io)?;
+        let path = directory.path().join("recent.automaticDestinations-ms");
+        let original = build_test_cfb();
+        fs::write(&path, &original).map_err(WincentError::Io)?;
+        let manager = DestListManager::new();
+        let mut edit = DestListEditSession::open_at(
+            &manager,
+            path.clone(),
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+        )?;
+
+        edit.update_item(
+            "C:\\Work\\a.txt",
+            DestListItemUpdate::new()
+                .with_score(9.0)
+                .with_reserved_78(7),
+        )?;
+        edit.remove_item("C:\\Work\\b.txt")?;
+        let staged = edit.items()?;
+
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].score(), 9.0);
+        assert_eq!(staged[0].reserved_78(), Some(7));
+        assert_eq!(fs::read(path).map_err(WincentError::Io)?, original);
+        edit.discard();
+        Ok(())
+    }
+
+    #[test]
+    fn commit_rejects_backing_file_changed_after_session_open() -> WincentResult<()> {
+        let directory = tempfile::tempdir().map_err(WincentError::Io)?;
+        let path = directory.path().join("recent.automaticDestinations-ms");
+        fs::write(&path, build_test_cfb()).map_err(WincentError::Io)?;
+        let manager = DestListManager::new();
+        let mut edit = DestListEditSession::open_at(
+            &manager,
+            path.clone(),
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+        )?;
+        edit.update_item(
+            "C:\\Work\\a.txt",
+            DestListItemUpdate::new().with_access_count(10),
+        )?;
+
+        fs::write(&path, b"external replacement").map_err(WincentError::Io)?;
+        assert!(matches!(
+            edit.commit(),
+            Err(WincentError::DestListConcurrentModification(changed)) if changed == path
+        ));
+        Ok(())
+    }
+
+    fn build_test_cfb() -> Vec<u8> {
+        let entries = [
+            test_entry(1, "C:\\Work\\a.txt", 1.0, 1),
+            test_entry(2, "C:\\Work\\b.txt", 2.0, 2),
+        ];
+        let mut dest = vec![0_u8; 0x20];
+        write_u32(&mut dest, 0, 4);
+        write_u32(&mut dest, 4, entries.len() as u32);
+        write_u32(&mut dest, 0x0c, 3.0_f32.to_bits());
+        write_u64(&mut dest, 0x10, 2);
+        for entry in entries {
+            dest.extend_from_slice(&entry);
+        }
+
+        let mut compound =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))
+                .expect("test CFB should create");
+        compound
+            .create_stream("/DestList")
+            .expect("DestList should create")
+            .write_all(&dest)
+            .expect("DestList should write");
+        for name in ["1", "2"] {
+            compound
+                .create_stream(format!("/{name}"))
+                .expect("numeric stream should create")
+                .write_all(b"payload")
+                .expect("numeric stream should write");
+        }
+        compound.flush().expect("test CFB should flush");
+        compound.into_inner().into_inner()
+    }
+
+    fn test_entry(id: u64, path: &str, score: f32, access_count: u32) -> Vec<u8> {
+        let path_bytes: Vec<_> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut entry = vec![0_u8; 0x82 + path_bytes.len() + 4];
+        write_u64(&mut entry, 0x58, id);
+        write_u32(&mut entry, 0x60, score.to_bits());
+        write_u32(&mut entry, 0x6c, u32::MAX);
+        write_u32(&mut entry, 0x70, u32::MAX);
+        write_u32(&mut entry, 0x74, access_count);
+        entry[0x80..0x82].copy_from_slice(&(path.encode_utf16().count() as u16).to_le_bytes());
+        entry[0x82..0x82 + path_bytes.len()].copy_from_slice(&path_bytes);
+        let checksum = checksum(&entry);
+        write_u64(&mut entry, 0, checksum);
+        entry
+    }
+
+    fn checksum(entry: &[u8]) -> u64 {
+        const POLYNOMIAL: u64 = 0x92c6_4265_d321_39a4;
+        let mut crc = u64::MAX;
+        for (index, byte) in entry[..0x70].iter().copied().enumerate() {
+            crc ^= u64::from(if index < 8 { 0 } else { byte });
+            for _ in 0..8 {
+                crc = if crc & 1 == 0 {
+                    crc >> 1
+                } else {
+                    (crc >> 1) ^ POLYNOMIAL
+                };
+            }
+        }
+        crc
+    }
+
+    fn write_u32(data: &mut [u8], offset: usize, value: u32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_u64(data: &mut [u8], offset: usize, value: u64) {
+        data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+}

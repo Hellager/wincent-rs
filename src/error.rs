@@ -167,6 +167,16 @@ pub enum WincentError {
     #[error("DestList backing file changed during direct mutation: {0}")]
     DestListConcurrentModification(PathBuf),
 
+    /// DestList bytes were committed, but a required Recent-link side effect failed.
+    #[error("DestList commit succeeded but post-commit step `{step}` failed: {source}")]
+    DestListPostCommit {
+        /// Post-commit step that failed.
+        step: &'static str,
+        /// Underlying failure.
+        #[source]
+        source: Box<WincentError>,
+    },
+
     /// The DestList file uses a version that this parser does not support.
     #[error("Unsupported DestList version: {0}")]
     DestListUnsupportedVersion(u32),
