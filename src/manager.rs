@@ -5,23 +5,15 @@ use crate::{
     backend::{QuickAccessBackend, SystemQuickAccessBackend},
     empty,
     error::WincentError,
-    lock::{MutationPermit, QuickAccessLock, QuickAccessLockTarget},
+    lock::{QuickAccessLock, QuickAccessLockTarget, UnlockReport},
+    path::{path_to_shell_string, PathComparisonCache},
     status::QuickAccessStatus,
-    utils::paths_equal,
     QuickAccess, VisibilityTarget, WincentResult,
 };
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-
-fn path_to_shell_string(path: &Path) -> WincentResult<String> {
-    if path.as_os_str().is_empty() {
-        return Err(WincentError::invalid_path_reason("Empty path provided"));
-    }
-
-    Ok(path.to_string_lossy().into_owned())
-}
 
 /// Builder for configuring [`QuickAccessManager`].
 ///
@@ -117,7 +109,7 @@ impl QuickAccessManagerBuilder {
         QuickAccessManager {
             timeout: self.timeout,
             backend: self.backend,
-            lock_state: Arc::new(Mutex::new(None)),
+            lock_state: Arc::new(Mutex::new(ManagerLockState::Unlocked)),
         }
     }
 }
@@ -149,7 +141,46 @@ impl QuickAccessManagerBuilder {
 pub struct QuickAccessManager {
     timeout: Duration,
     backend: Arc<dyn QuickAccessBackend>,
-    lock_state: Arc<Mutex<Option<QuickAccessLock>>>,
+    lock_state: Arc<Mutex<ManagerLockState>>,
+}
+
+enum ManagerLockState {
+    Unlocked,
+    Acquiring,
+    Locked(QuickAccessLock),
+}
+
+struct LockAcquisitionReservation {
+    lock_state: Arc<Mutex<ManagerLockState>>,
+    active: bool,
+}
+
+impl LockAcquisitionReservation {
+    fn publish(mut self, lock: QuickAccessLock) {
+        let mut state = self
+            .lock_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        debug_assert!(matches!(*state, ManagerLockState::Acquiring));
+        *state = ManagerLockState::Locked(lock);
+        self.active = false;
+    }
+}
+
+impl Drop for LockAcquisitionReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+
+        let mut state = self
+            .lock_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, ManagerLockState::Acquiring) {
+            *state = ManagerLockState::Unlocked;
+        }
+    }
 }
 
 impl fmt::Debug for QuickAccessManager {
@@ -193,14 +224,15 @@ impl QuickAccessManager {
         Self {
             timeout,
             backend,
-            lock_state: Arc::new(Mutex::new(None)),
+            lock_state: Arc::new(Mutex::new(ManagerLockState::Unlocked)),
         }
     }
 
     /// Returns the selected Quick Access items as path strings.
     ///
     /// The returned items match those shown in Explorer's Quick Access once
-    /// its view is up to date.
+    /// its view is up to date. A missing category backing file is treated as
+    /// an empty category.
     ///
     /// # Errors
     ///
@@ -286,7 +318,10 @@ impl QuickAccessManager {
     ) -> WincentResult<bool> {
         let path = path_to_shell_string(path.as_ref())?;
         let items = self.get_items(qa_type)?;
-        Ok(items.iter().any(|item| paths_equal(item, &path)))
+        let mut path_comparisons = PathComparisonCache::default();
+        Ok(items
+            .iter()
+            .any(|item| path_comparisons.paths_equal(item, &path)))
     }
 
     /// Returns a path's Quick Access status, primarily to check whether a
@@ -424,28 +459,13 @@ impl QuickAccessManager {
     /// ```
     pub fn add_item<P: AsRef<Path>>(&self, path: P) -> WincentResult<()> {
         let path = path_to_shell_string(path.as_ref())?;
-        let path_type = self.backend.path_type(&path)?;
-        let qa_type = match path_type {
-            crate::utils::PathType::File => QuickAccess::RecentFiles,
-            crate::utils::PathType::Directory => QuickAccess::FrequentFolders,
-        };
-        let _admission = self
-            .backend
-            .uses_system_mutation_gate()
-            .then(|| {
-                MutationPermit::acquire(match path_type {
-                    crate::utils::PathType::File => QuickAccessLockTarget::All,
-                    crate::utils::PathType::Directory => QuickAccessLockTarget::FrequentFolders,
-                })
-            })
-            .transpose()?;
+        let qa_type = self.resolve_path_category(&path)?;
         self.ensure_not_present(&path, qa_type)?;
 
-        match path_type {
-            crate::utils::PathType::File => self.backend.add_recent_file(&path, self.timeout),
-            crate::utils::PathType::Directory => {
-                self.backend.add_frequent_folder(&path, self.timeout)
-            }
+        match qa_type {
+            QuickAccess::RecentFiles => self.backend.add_recent_file(&path, self.timeout),
+            QuickAccess::FrequentFolders => self.backend.add_frequent_folder(&path, self.timeout),
+            QuickAccess::All => unreachable!(),
         }
     }
 
@@ -461,7 +481,7 @@ impl QuickAccessManager {
     ///
     /// Returns [`WincentError::InvalidPath`] when `path` is empty, missing, or
     /// is neither a file nor directory;
-    /// [`WincentError::NotInQuickAccess`] if the preflight query does not find
+    /// [`WincentError::NotInQuickAccess`] if Frequent Folders metadata does not contain
     /// the item; [`WincentError::QuickAccessLocked`] when a cooperating lock
     /// denies the mutation; or an underlying Shell/COM error.
     ///
@@ -478,29 +498,14 @@ impl QuickAccessManager {
     /// ```
     pub fn remove_item<P: AsRef<Path>>(&self, path: P) -> WincentResult<()> {
         let path = path_to_shell_string(path.as_ref())?;
-        let path_type = self.backend.path_type(&path)?;
-        let qa_type = match path_type {
-            crate::utils::PathType::File => QuickAccess::RecentFiles,
-            crate::utils::PathType::Directory => QuickAccess::FrequentFolders,
-        };
-        let _admission = self
-            .backend
-            .uses_system_mutation_gate()
-            .then(|| {
-                MutationPermit::acquire_one(match path_type {
-                    crate::utils::PathType::File => QuickAccessLockTarget::RecentFiles,
-                    crate::utils::PathType::Directory => QuickAccessLockTarget::FrequentFolders,
-                })
-            })
-            .transpose()?;
+        let qa_type = self.resolve_path_category(&path)?;
 
-        match path_type {
-            crate::utils::PathType::File => {
+        match qa_type {
+            QuickAccess::RecentFiles => {
                 self.ensure_present(&path, qa_type)?;
                 self.backend.remove_recent_file(&path, self.timeout)
             }
-            crate::utils::PathType::Directory => {
-                self.ensure_present(&path, qa_type)?;
+            QuickAccess::FrequentFolders => {
                 let pin_status = self.backend.frequent_folder_pin_status(&path)?;
                 match pin_status {
                     crate::destlist::FrequentFolderPinStatus::Pinned => {
@@ -517,6 +522,7 @@ impl QuickAccessManager {
                 }
                 Ok(())
             }
+            QuickAccess::All => unreachable!(),
         }
     }
 
@@ -524,7 +530,8 @@ impl QuickAccessManager {
     ///
     /// `QuickAccess::All` locks both categories. The lock rejects cooperating
     /// mutations and inhibits writes to the selected backing files until
-    /// [`QuickAccessManager::unlock`] or the last manager clone is dropped.
+    /// [`QuickAccessManager::unlock`], [`QuickAccessManager::unlock_and_cleanup`],
+    /// or the last manager clone is dropped.
     /// A manager and its clones can hold only one lock at a time.
     /// Independent managers may lock different categories concurrently; an
     /// overlapping lock attempt fails at the system file gate.
@@ -542,43 +549,83 @@ impl QuickAccessManager {
     /// # fn main() -> WincentResult<()> {
     /// let manager = QuickAccessManager::new();
     /// manager.lock(QuickAccess::RecentFiles)?;
-    /// let new_links = manager.unlock()?;
+    /// manager.unlock()?;
     /// # Ok(())
     /// # }
     /// ```
     pub fn lock(&self, qa_type: QuickAccess) -> WincentResult<()> {
-        let mut state = self
-            .lock_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if state.is_some() {
-            return Err(WincentError::ManagerAlreadyLocked);
-        }
-        let target = match qa_type {
-            QuickAccess::RecentFiles => QuickAccessLockTarget::RecentFiles,
-            QuickAccess::FrequentFolders => QuickAccessLockTarget::FrequentFolders,
-            QuickAccess::All => QuickAccessLockTarget::All,
+        let target = qa_type.into();
+        self.lock_with_target(target, QuickAccessLock::lock_target)
+    }
+
+    fn lock_with_target<F>(&self, target: QuickAccessLockTarget, acquire: F) -> WincentResult<()>
+    where
+        F: FnOnce(QuickAccessLockTarget) -> WincentResult<QuickAccessLock>,
+    {
+        let reservation = {
+            let mut state = self
+                .lock_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !matches!(*state, ManagerLockState::Unlocked) {
+                return Err(WincentError::ManagerAlreadyLocked);
+            }
+            *state = ManagerLockState::Acquiring;
+            LockAcquisitionReservation {
+                lock_state: Arc::clone(&self.lock_state),
+                active: true,
+            }
         };
-        *state = Some(QuickAccessLock::lock_target(target)?);
+
+        let lock = acquire(target)?;
+        reservation.publish(lock);
         Ok(())
     }
 
-    /// Releases the lock and returns paths of Recent `.lnk` files added while locked.
+    /// Releases the lock without scanning or deleting Recent shortcuts.
     ///
-    /// These paths are for reference and do not represent every blocked item.
-    /// The lock is released even if this method returns an error.
+    /// Use [`QuickAccessManager::unlock_and_cleanup`] when new Recent `.lnk`
+    /// files created while locked should also be removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WincentError::ManagerNotLocked`] if no lock is held.
+    pub fn unlock(&self) -> WincentResult<()> {
+        drop(self.take_lock()?);
+        Ok(())
+    }
+
+    /// Releases the lock and cleans up new Recent `.lnk` files.
+    ///
+    /// Cleanup is best-effort. Individual deletion failures are returned in
+    /// [`UnlockReport::cleanup_failures`] while successfully cleaned paths are
+    /// retained in the same report. The lock is released even when collecting
+    /// the Recent shortcut snapshot returns an error.
+    ///
+    /// The shortcut delta covers the entire Recent directory and is not limited
+    /// to the locked Quick Access category.
     ///
     /// # Errors
     ///
     /// Returns [`WincentError::ManagerNotLocked`] if no lock is held, or an
-    /// error if the Recent shortcuts cannot be processed.
-    pub fn unlock(&self) -> WincentResult<Vec<String>> {
+    /// error if the current Recent shortcuts cannot be enumerated.
+    pub fn unlock_and_cleanup(&self) -> WincentResult<UnlockReport> {
+        self.take_lock()?.unlock_and_cleanup()
+    }
+
+    fn take_lock(&self) -> WincentResult<QuickAccessLock> {
         let mut state = self
             .lock_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let lock = state.take().ok_or(WincentError::ManagerNotLocked)?;
-        lock.unlock()
+        match std::mem::replace(&mut *state, ManagerLockState::Unlocked) {
+            ManagerLockState::Locked(lock) => Ok(lock),
+            ManagerLockState::Acquiring => {
+                *state = ManagerLockState::Acquiring;
+                Err(WincentError::ManagerNotLocked)
+            }
+            ManagerLockState::Unlocked => Err(WincentError::ManagerNotLocked),
+        }
     }
 
     /// Notifies the Shell about Quick Access changes and refreshes matching
@@ -616,6 +663,10 @@ impl QuickAccessManager {
     /// [`WincentError::QuickAccessLocked`] before clearing either category
     /// when a cooperating lock denies the request.
     ///
+    /// The configured timeout bounds native Recent Files work and Explorer
+    /// refreshes. Frequent Folders filesystem cleanup is synchronous and is
+    /// not cancelled when that timeout elapses.
+    ///
     /// # Examples
     ///
     /// ```rust,no_run
@@ -628,16 +679,6 @@ impl QuickAccessManager {
     /// # }
     /// ```
     pub fn empty_items(&self, qa_type: QuickAccess) -> WincentResult<()> {
-        let target = match qa_type {
-            QuickAccess::RecentFiles => QuickAccessLockTarget::RecentFiles,
-            QuickAccess::FrequentFolders => QuickAccessLockTarget::FrequentFolders,
-            QuickAccess::All => QuickAccessLockTarget::All,
-        };
-        let _admission = self
-            .backend
-            .uses_system_mutation_gate()
-            .then(|| MutationPermit::acquire(target))
-            .transpose()?;
         empty::empty_items_with_backend(qa_type, self.timeout, self.backend.as_ref())
     }
 
@@ -704,20 +745,28 @@ impl QuickAccessManager {
         visible::set_visible(target, visible)
     }
 
-    fn ensure_not_present(&self, path: &str, qa_type: QuickAccess) -> WincentResult<()> {
-        // This preflight check is best-effort; Explorer state may still change
-        // before the shell operation runs.
-        match self.contains_path(path, qa_type) {
-            Ok(true) => Err(WincentError::already_exists(path, qa_type)),
-            Ok(false) => Ok(()),
-            Err(WincentError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+    fn resolve_path_category(&self, path: &str) -> WincentResult<QuickAccess> {
+        let path_type = self.backend.path_type(path)?;
+        match path_type {
+            crate::path::PathType::File => Ok(QuickAccess::RecentFiles),
+            crate::path::PathType::Directory => Ok(QuickAccess::FrequentFolders),
         }
     }
 
+    fn ensure_not_present(&self, path: &str, qa_type: QuickAccess) -> WincentResult<()> {
+        // Best-effort preflight: Explorer state may change before the shell
+        // operation runs. A missing backing file is exposed by the backend as
+        // an empty category, so the add may initialize it.
+        if self.contains_path(path, qa_type)? {
+            return Err(WincentError::already_exists(path, qa_type));
+        }
+        Ok(())
+    }
+
     fn ensure_present(&self, path: &str, qa_type: QuickAccess) -> WincentResult<()> {
-        // This preflight check is best-effort; Explorer state may still change
-        // before the shell operation runs.
+        // Best-effort preflight: Explorer state may change before the shell
+        // operation runs. A missing backing file is an empty category and
+        // therefore produces `NotInQuickAccess`.
         if !self.contains_path(path, qa_type)? {
             return Err(WincentError::not_in_quick_access(path, qa_type));
         }
@@ -729,93 +778,91 @@ impl QuickAccessManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::sync::Mutex;
 
-    fn lock_fixture() -> WincentResult<(tempfile::TempDir, PathBuf)> {
-        let dir = tempfile::tempdir().map_err(WincentError::Io)?;
-        let destinations = dir.path().join("AutomaticDestinations");
-        fs::create_dir(&destinations).map_err(WincentError::Io)?;
-        for file in [
-            crate::lock::RECENT_FILES_AUTOMATIC_DESTINATION,
-            crate::lock::FREQUENT_FOLDERS_AUTOMATIC_DESTINATION,
-        ] {
-            fs::write(destinations.join(file), b"lock").map_err(WincentError::Io)?;
-        }
-        let path = dir.path().to_path_buf();
-        Ok((dir, path))
-    }
-
     #[test]
-    fn manager_and_clones_share_lock_and_unlock() -> WincentResult<()> {
-        let (_dir, recent_folder) = lock_fixture()?;
+    fn manager_lock_state_stays_available_during_backing_file_io() {
         let manager = QuickAccessManager::new();
-        let clone = manager.clone();
-        let lock = QuickAccessLock::lock_target_in_recent_folder(
-            QuickAccessLockTarget::RecentFiles,
-            recent_folder.clone(),
-        )?;
-        *manager
-            .lock_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(lock);
+        let target = QuickAccessLockTarget::RecentFiles;
+        let error = manager
+            .lock_with_target(target, |_| {
+                Err(WincentError::SystemError(
+                    "expected acquisition failure".into(),
+                ))
+            })
+            .unwrap_err();
+        assert!(matches!(error, WincentError::SystemError(_)));
 
-        assert!(matches!(
-            manager.lock(QuickAccess::RecentFiles),
-            Err(WincentError::ManagerAlreadyLocked)
+        let recent_folder = std::env::temp_dir().join(format!(
+            "wincent-manager-lock-{}-{}",
+            std::process::id(),
+            LOCK_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        assert!(matches!(
-            clone.lock(QuickAccess::FrequentFolders),
-            Err(WincentError::ManagerAlreadyLocked)
-        ));
-
-        let new_link = recent_folder.join("new.lnk");
-        fs::write(&new_link, b"new").map_err(WincentError::Io)?;
-        assert_eq!(
-            clone.unlock()?,
-            vec![new_link.to_string_lossy().into_owned()]
-        );
-        assert!(!new_link.exists());
-        assert!(matches!(
-            manager.unlock(),
-            Err(WincentError::ManagerNotLocked)
-        ));
-        assert!(QuickAccessLock::lock_target_in_recent_folder(
-            QuickAccessLockTarget::RecentFiles,
-            recent_folder,
+        let automatic_destinations = recent_folder.join("AutomaticDestinations");
+        std::fs::create_dir_all(&automatic_destinations).unwrap();
+        std::fs::write(
+            automatic_destinations.join(crate::lock::RECENT_FILES_AUTOMATIC_DESTINATION),
+            [],
         )
-        .is_ok());
-        Ok(())
+        .unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let acquiring_manager = manager.clone();
+        let acquire_folder = recent_folder.clone();
+        let acquisition = std::thread::spawn(move || {
+            acquiring_manager.lock_with_target(target, move |target| {
+                let _ = started_tx.send(());
+                continue_rx
+                    .recv()
+                    .map_err(|error| WincentError::SystemError(error.to_string()))?;
+                QuickAccessLock::lock_target_in_recent_folder(target, acquire_folder)
+            })
+        });
+        let started = started_rx.recv_timeout(Duration::from_secs(2));
+
+        let (lock_tx, lock_rx) = std::sync::mpsc::channel();
+        let lock_manager = manager.clone();
+        let lock_probe = std::thread::spawn(move || {
+            let _ = lock_tx.send(lock_manager.lock(QuickAccess::RecentFiles));
+        });
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let unlock_manager = manager.clone();
+        let unlock_probe = std::thread::spawn(move || {
+            let _ = unlock_tx.send(unlock_manager.unlock());
+        });
+        let (cleanup_tx, cleanup_rx) = std::sync::mpsc::channel();
+        let cleanup_manager = manager.clone();
+        let cleanup_probe = std::thread::spawn(move || {
+            let _ = cleanup_tx.send(cleanup_manager.unlock_and_cleanup());
+        });
+        let lock_result = lock_rx.recv_timeout(Duration::from_secs(2));
+        let unlock_result = unlock_rx.recv_timeout(Duration::from_secs(2));
+        let cleanup_result = cleanup_rx.recv_timeout(Duration::from_secs(2));
+        let _ = continue_tx.send(());
+
+        assert!(started.is_ok(), "acquisition did not reach the I/O pause");
+        assert!(matches!(
+            lock_result,
+            Ok(Err(WincentError::ManagerAlreadyLocked))
+        ));
+        assert!(matches!(
+            unlock_result,
+            Ok(Err(WincentError::ManagerNotLocked))
+        ));
+        assert!(matches!(
+            cleanup_result,
+            Ok(Err(WincentError::ManagerNotLocked))
+        ));
+        assert!(acquisition.join().unwrap().is_ok());
+        lock_probe.join().unwrap();
+        unlock_probe.join().unwrap();
+        cleanup_probe.join().unwrap();
+        manager.unlock().unwrap();
+        std::fs::remove_dir_all(recent_folder).unwrap();
     }
 
-    #[test]
-    fn last_manager_clone_drop_releases_lock() -> WincentResult<()> {
-        let (_dir, recent_folder) = lock_fixture()?;
-        let manager = QuickAccessManager::new();
-        let clone = manager.clone();
-        *manager
-            .lock_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            Some(QuickAccessLock::lock_target_in_recent_folder(
-                QuickAccessLockTarget::RecentFiles,
-                recent_folder.clone(),
-            )?);
-
-        drop(manager);
-        assert!(QuickAccessLock::lock_target_in_recent_folder(
-            QuickAccessLockTarget::RecentFiles,
-            recent_folder.clone(),
-        )
-        .is_err());
-        drop(clone);
-        assert!(QuickAccessLock::lock_target_in_recent_folder(
-            QuickAccessLockTarget::RecentFiles,
-            recent_folder,
-        )
-        .is_ok());
-        Ok(())
-    }
+    static LOCK_TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     #[derive(Default)]
     struct FakeBackend {
@@ -881,14 +928,14 @@ mod tests {
     }
 
     impl crate::backend::QuickAccessBackend for FakeBackend {
-        fn path_type(&self, path: &str) -> WincentResult<crate::utils::PathType> {
+        fn path_type(&self, path: &str) -> WincentResult<crate::path::PathType> {
             if let Some(error) = self.validate_path_error.lock().unwrap().take() {
                 return Err(error);
             }
             if Path::new(path).extension().is_some() {
-                Ok(crate::utils::PathType::File)
+                Ok(crate::path::PathType::File)
             } else {
-                Ok(crate::utils::PathType::Directory)
+                Ok(crate::path::PathType::Directory)
             }
         }
 
@@ -965,7 +1012,7 @@ mod tests {
             Ok(())
         }
 
-        fn clear_frequent_folders_jumplist(&self, _timeout: Duration) -> WincentResult<()> {
+        fn clear_frequent_folders_jumplist(&self) -> WincentResult<()> {
             self.record("clear_frequent_folders_jumplist");
             Ok(())
         }
@@ -1244,21 +1291,18 @@ mod tests {
     }
 
     #[test]
-    fn add_item_allows_missing_destlist_during_duplicate_preflight() -> WincentResult<()> {
+    fn add_item_propagates_backend_query_errors() {
         let backend = Arc::new(FakeBackend::default());
         backend.fail_get_items_with(WincentError::Io(std::io::Error::from(
-            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
         )));
         let manager =
             QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend.clone());
 
-        manager.add_item("C:\\report.docx")?;
+        let result = manager.add_item("C:\\report.docx");
 
-        assert_eq!(
-            backend.calls(),
-            vec!["add_recent_file:C:\\report.docx".to_string()]
-        );
-        Ok(())
+        assert!(matches!(result, Err(WincentError::Io(_))));
+        assert!(backend.calls().is_empty());
     }
 
     #[test]
@@ -1317,6 +1361,7 @@ mod tests {
             backend.calls(),
             vec!["remove_unpinned_frequent_folder:C:\\Projects:10".to_string()]
         );
+        assert!(backend.get_item_timeouts().is_empty());
         Ok(())
     }
 

@@ -66,20 +66,17 @@
 //!
 
 mod backend;
-mod com;
-mod com_thread;
 mod empty;
 pub mod error;
-mod explorer_window;
-mod handle;
 mod lock;
 pub mod manager;
-mod query;
+mod path;
 mod recent_links;
+mod shell;
 pub mod standalone;
 #[cfg(test)]
 mod test_utils;
-pub(crate) mod utils;
+mod windows;
 
 pub mod visible;
 
@@ -87,24 +84,22 @@ pub mod destlist;
 
 pub mod status;
 
-#[allow(unused)]
 /// Convenient re-exports for common Quick Access operations.
 pub mod prelude {
     pub use crate::error::WincentError;
-    pub use crate::lock::QuickAccessLockTarget;
+    pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
     pub use crate::manager::{QuickAccessManager, QuickAccessManagerBuilder};
     pub use crate::standalone::{
         add_to_recent_files, empty_frequent_folders, empty_recent_files, get_frequent_folders,
         get_recent_files, is_folder_pinned, lock_frequent_folders, lock_recent_files,
         pin_to_frequent_folders, refresh_quick_access, remove_from_frequent_folders,
-        remove_from_recent_files, unlock_frequent_folders, unlock_recent_files,
-        FrequentFoldersLock, RecentFilesLock,
+        remove_from_recent_files, FrequentFoldersLock, RecentFilesLock,
     };
     pub use crate::status::{FrequentFolderSlot, QuickAccessStatus};
 
     pub use crate::visible::{is_visible, set_visible, VisibilityTarget};
 
-    pub use crate::utils::{get_windows_version, WindowsVersion};
+    pub use crate::windows::{get_windows_version, WindowsVersion};
 
     pub use crate::{QuickAccess, WincentResult};
 
@@ -123,13 +118,12 @@ pub mod prelude {
 
 use crate::error::WincentError;
 
-pub use crate::lock::QuickAccessLockTarget;
+pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
 pub use crate::standalone::{
     add_to_recent_files, empty_frequent_folders, empty_recent_files, get_frequent_folders,
     get_recent_files, is_folder_pinned, lock_frequent_folders, lock_recent_files,
     pin_to_frequent_folders, refresh_quick_access, remove_from_frequent_folders,
-    remove_from_recent_files, unlock_frequent_folders, unlock_recent_files, FrequentFoldersLock,
-    RecentFilesLock,
+    remove_from_recent_files, FrequentFoldersLock, RecentFilesLock,
 };
 pub use crate::visible::VisibilityTarget;
 

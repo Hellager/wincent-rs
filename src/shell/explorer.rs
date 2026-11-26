@@ -5,11 +5,34 @@ use windows::Win32::System::Com::{
     CoCreateInstance, IDispatch, IServiceProvider, CLSCTX_LOCAL_SERVER,
 };
 use windows::Win32::UI::Shell::{
-    IShellBrowser, IShellWindows, IWebBrowser2, SID_STopLevelBrowser, ShellWindows,
+    Folder2, IShellBrowser, IShellFolderViewDual, IShellWindows, IWebBrowser2, SHChangeNotify,
+    SID_STopLevelBrowser, ShellWindows, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
 };
 
+const NON_RECENT_NAMESPACE_IDS: [&str; 6] = [
+    "20d04fe0-3aea-1069-a2d8-08002b30309d",
+    "645ff040-5081-101b-9f08-00aa002f954e",
+    "21ec2020-3aea-1069-a2dd-08002b30309d",
+    "26ee0668-a00a-44d7-9371-beb064c98683",
+    "208d2c60-3aea-1069-a2d7-08002b30309d",
+    "f02c1a0d-be21-4350-88b0-7367fc96ef3c",
+];
+
+pub(crate) fn notify_shell_change() {
+    // SAFETY: SHCNE_ASSOCCHANGED with SHCNF_IDLIST accepts null item pointers.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn refresh_quick_access(timeout: Duration) -> WincentResult<()> {
+    notify_shell_change();
+    refresh_shell_views_with_timeout(timeout)
+}
+
 pub(crate) fn refresh_shell_views_with_timeout(timeout: Duration) -> WincentResult<()> {
-    crate::com_thread::run_on_sta_thread(refresh_shell_views_on_sta, timeout)
+    crate::shell::thread::run_on_sta_thread(refresh_shell_views_on_sta, timeout)
 }
 
 fn refresh_shell_views_on_sta() -> WincentResult<()> {
@@ -52,6 +75,7 @@ struct RefreshResult {
 pub(crate) struct ExplorerLocation {
     pub(crate) location_name: String,
     pub(crate) location_url: String,
+    pub(crate) location_path: String,
 }
 
 fn refresh_recent_access_shell_views(
@@ -112,10 +136,28 @@ fn browser_location(web_browser: &IWebBrowser2) -> ExplorerLocation {
             .map(|value| value.to_string())
             .unwrap_or_else(|_| String::new())
     };
+    let location_path = browser_location_path(web_browser);
 
     ExplorerLocation {
         location_name,
         location_url,
+        location_path,
+    }
+}
+
+fn browser_location_path(web_browser: &IWebBrowser2) -> String {
+    // SAFETY: These automation interfaces belong to the live Explorer window
+    // and are queried synchronously on the same STA thread.
+    unsafe {
+        web_browser
+            .Document()
+            .and_then(|document| document.cast::<IShellFolderViewDual>())
+            .and_then(|view| view.Folder())
+            .and_then(|folder| folder.cast::<Folder2>())
+            .and_then(|folder| folder.Self_())
+            .and_then(|item| item.Path())
+            .map(|value| value.to_string())
+            .unwrap_or_default()
     }
 }
 
@@ -153,9 +195,20 @@ fn refresh_shell_view(dispatch: &IDispatch) -> WincentResult<()> {
 fn is_recent_access_location(location: &ExplorerLocation) -> bool {
     // Home/Quick Access display names are localized. On some Windows builds,
     // ShellWindows also reports their LocationURL as empty, so a non-empty
-    // display name with no URL is the language-neutral fallback.
+    // display name with no URL remains the fallback after excluding common
+    // unrelated virtual folders by their language-neutral namespace paths.
     is_home_or_recent_url(&location.location_url)
-        || location.location_url.is_empty() && !location.location_name.is_empty()
+        || is_home_or_recent_url(&location.location_path)
+        || location.location_url.is_empty()
+            && !location.location_name.is_empty()
+            && !is_known_non_recent_namespace(&location.location_path)
+}
+
+fn is_known_non_recent_namespace(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    NON_RECENT_NAMESPACE_IDS
+        .iter()
+        .any(|namespace_id| lower.contains(namespace_id))
 }
 
 #[cfg(test)]
@@ -175,47 +228,6 @@ fn is_home_or_recent_url(url: &str) -> bool {
 }
 
 #[cfg(test)]
-fn list_detected_explorer_locations() -> WincentResult<Vec<ExplorerLocation>> {
-    crate::com_thread::run_on_sta_thread(
-        || {
-            let (shell_windows, count) = shell_windows_with_count()?;
-            let mut locations = Vec::new();
-
-            for index in 0..count {
-                // SAFETY: `shell_windows` is a live COM collection; individual
-                // access failures are ignored while collecting diagnostics.
-                let dispatch = match unsafe { shell_windows.Item(&index.into()) } {
-                    Ok(dispatch) => dispatch,
-                    Err(_) => continue,
-                };
-                let web_browser = match dispatch.cast::<IWebBrowser2>() {
-                    Ok(web_browser) => web_browser,
-                    Err(_) => continue,
-                };
-                let location = browser_location(&web_browser);
-                if is_probable_explorer_location(&location) {
-                    locations.push(location);
-                }
-            }
-
-            Ok(locations)
-        },
-        Duration::from_secs(10),
-    )
-}
-
-#[cfg(test)]
-fn refresh_detected_recent_access_locations() -> WincentResult<RefreshResult> {
-    crate::com_thread::run_on_sta_thread(
-        || {
-            let (shell_windows, count) = shell_windows_with_count()?;
-            refresh_recent_access_shell_views(&shell_windows, count)
-        },
-        Duration::from_secs(10),
-    )
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -224,23 +236,41 @@ mod tests {
         assert!(is_recent_access_location(&ExplorerLocation {
             location_name: String::new(),
             location_url: "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}".to_string(),
+            location_path: String::new(),
         }));
         assert!(is_recent_access_location(&ExplorerLocation {
             location_name: "Quick Access".to_string(),
             location_url: String::new(),
+            location_path: String::new(),
         }));
         assert!(is_recent_access_location(&ExplorerLocation {
             location_name: "\u{5feb}\u{901f}\u{8bbf}\u{95ee}".to_string(),
             location_url: String::new(),
+            location_path: String::new(),
+        }));
+        assert!(is_recent_access_location(&ExplorerLocation {
+            location_name: "Localized Home".to_string(),
+            location_url: String::new(),
+            location_path: "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}".to_string(),
         }));
         assert!(!is_recent_access_location(&ExplorerLocation {
             location_name: String::new(),
             location_url: String::new(),
+            location_path: String::new(),
         }));
         assert!(!is_recent_access_location(&ExplorerLocation {
             location_name: "Documents".to_string(),
             location_url: "file:///C:/Users/example/Documents".to_string(),
+            location_path: "C:\\Users\\example\\Documents".to_string(),
         }));
+
+        for namespace_id in NON_RECENT_NAMESPACE_IDS {
+            assert!(!is_recent_access_location(&ExplorerLocation {
+                location_name: "Localized virtual folder".to_string(),
+                location_url: String::new(),
+                location_path: format!("shell:::{{{namespace_id}}}"),
+            }));
+        }
     }
 
     #[test]
@@ -248,49 +278,17 @@ mod tests {
         assert!(is_probable_explorer_location(&ExplorerLocation {
             location_name: "Documents".to_string(),
             location_url: "file:///C:/Users/example/Documents".to_string(),
+            location_path: "C:\\Users\\example\\Documents".to_string(),
         }));
         assert!(is_probable_explorer_location(&ExplorerLocation {
             location_name: "Home".to_string(),
             location_url: String::new(),
+            location_path: String::new(),
         }));
         assert!(!is_probable_explorer_location(&ExplorerLocation {
             location_name: String::new(),
             location_url: "https://example.com".to_string(),
+            location_path: String::new(),
         }));
-    }
-
-    #[test]
-    #[ignore = "Requires an interactive desktop session with Explorer windows"]
-    fn test_list_detected_explorer_windows() -> WincentResult<()> {
-        let locations = list_detected_explorer_locations()?;
-        println!("Detected Explorer windows: {}", locations.len());
-        for (index, location) in locations.iter().enumerate() {
-            println!(
-                "#{index}: name=\"{}\" url=\"{}\" recent_access={}",
-                location.location_name,
-                location.location_url,
-                is_recent_access_location(location)
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Requires an interactive desktop session with a Quick Access/Home Explorer window"]
-    fn test_refresh_detected_recent_access_windows() -> WincentResult<()> {
-        let result = refresh_detected_recent_access_locations()?;
-        println!(
-            "Detected Quick Access/Home Explorer windows: {}, refreshed: {}",
-            result.matched, result.refreshed
-        );
-
-        if result.matched > 0 {
-            assert!(
-                result.refreshed > 0,
-                "detected Quick Access/Home windows but refreshed none"
-            );
-        }
-
-        Ok(())
     }
 }

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::error::WincentError;
-use crate::utils::paths_equal;
+use crate::path::paths_equal;
 use crate::{QuickAccess, WincentResult};
 
 use super::parser::{

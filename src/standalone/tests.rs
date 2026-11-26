@@ -1,8 +1,5 @@
 use super::*;
-use std::fs;
-use std::fs::OpenOptions;
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::io::ErrorKind;
 use std::sync::Mutex;
 
 const TIMEOUT: Duration = Duration::from_millis(1379);
@@ -16,6 +13,7 @@ struct Backend {
     pin_error: Option<ErrorKind>,
     fail_mutation: bool,
     calls: Mutex<Vec<(&'static str, Duration)>>,
+    pin_status_queries: Mutex<usize>,
 }
 
 impl Backend {
@@ -28,6 +26,7 @@ impl Backend {
             pin_error: None,
             fail_mutation: false,
             calls: Mutex::new(Vec::new()),
+            pin_status_queries: Mutex::new(0),
         }
     }
 
@@ -68,6 +67,7 @@ impl QuickAccessBackend for Backend {
     }
 
     fn frequent_folder_pin_status(&self, _path: &str) -> WincentResult<FrequentFolderPinStatus> {
+        *self.pin_status_queries.lock().expect("pin query counter") += 1;
         if let Some(kind) = self.pin_error {
             return Err(std::io::Error::from(kind).into());
         }
@@ -98,8 +98,8 @@ impl QuickAccessBackend for Backend {
         self.record("clear_recent", timeout)
     }
 
-    fn clear_frequent_folders_jumplist(&self, timeout: Duration) -> WincentResult<()> {
-        self.record("clear_frequent", timeout)
+    fn clear_frequent_folders_jumplist(&self) -> WincentResult<()> {
+        self.record("clear_frequent", Duration::ZERO)
     }
 
     fn notify_shell_change(&self) {
@@ -219,9 +219,26 @@ fn pin_uses_only_pin_state_and_allows_existing_unpinned_entries() -> WincentResu
 }
 
 #[test]
-fn missing_pin_file_is_absent_but_other_errors_propagate() -> WincentResult<()> {
+fn folder_removal_uses_one_pin_status_query_without_listing_items() -> WincentResult<()> {
     let mut backend = Backend::new(PathType::Directory);
-    backend.pin_error = Some(ErrorKind::NotFound);
+    backend.pin = FrequentFolderPinStatus::Unpinned;
+
+    mutate(Path::new(PATH), TIMEOUT, Mutation::RemoveFolder, &backend)?;
+
+    assert_eq!(backend.calls(), vec![("remove_unpinned", TIMEOUT)]);
+    assert_eq!(
+        *backend
+            .pin_status_queries
+            .lock()
+            .expect("pin query counter"),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn pin_status_uses_domain_absence_and_propagates_backend_errors() -> WincentResult<()> {
+    let mut backend = Backend::new(PathType::Directory);
     assert_eq!(
         pin_status(&backend, PATH)?,
         FrequentFolderPinStatus::NotFound
@@ -265,9 +282,8 @@ fn duplicate_and_missing_membership_keep_category_errors() {
 }
 
 #[test]
-fn adding_allows_missing_backing_file_but_not_other_query_errors() -> WincentResult<()> {
+fn adding_allows_an_empty_category_but_not_query_errors() -> WincentResult<()> {
     let mut backend = Backend::new(PathType::File);
-    backend.query_error = Some(ErrorKind::NotFound);
     mutate(Path::new(PATH), TIMEOUT, Mutation::AddRecent, &backend)?;
     backend.query_error = Some(ErrorKind::PermissionDenied);
     assert!(matches!(
@@ -300,17 +316,21 @@ fn mutations_do_not_retry_a_timeout() {
 }
 
 #[test]
-fn scoped_clears_forward_timeout_and_refresh_only_after_success() -> WincentResult<()> {
-    for (category, expected) in [
-        (QuickAccess::RecentFiles, "clear_recent"),
-        (QuickAccess::FrequentFolders, "clear_frequent"),
+fn scoped_clears_use_timeout_only_for_supported_steps() -> WincentResult<()> {
+    for (category, expected, clear_timeout) in [
+        (QuickAccess::RecentFiles, "clear_recent", TIMEOUT),
+        (
+            QuickAccess::FrequentFolders,
+            "clear_frequent",
+            Duration::ZERO,
+        ),
     ] {
         let mut backend = Backend::new(PathType::File);
         empty_category(category, TIMEOUT, &backend)?;
         assert_eq!(
             backend.calls(),
             vec![
-                (expected, TIMEOUT),
+                (expected, clear_timeout),
                 ("notify", Duration::ZERO),
                 ("refresh", TIMEOUT)
             ]
@@ -321,95 +341,7 @@ fn scoped_clears_forward_timeout_and_refresh_only_after_success() -> WincentResu
             empty_category(category, TIMEOUT, &backend),
             Err(WincentError::Timeout(_))
         ));
-        assert_eq!(backend.calls(), vec![(expected, TIMEOUT)]);
-    }
-    Ok(())
-}
-
-fn lock_fixture() -> WincentResult<(tempfile::TempDir, PathBuf)> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().to_path_buf();
-    let destinations = root.join("AutomaticDestinations");
-    fs::create_dir(&destinations)?;
-    for name in [
-        crate::lock::RECENT_FILES_AUTOMATIC_DESTINATION,
-        crate::lock::FREQUENT_FOLDERS_AUTOMATIC_DESTINATION,
-    ] {
-        fs::write(destinations.join(name), b"lock fixture")?;
-    }
-    Ok((directory, root))
-}
-
-#[test]
-fn typed_guards_can_coexist_and_drop_does_not_delete_shortcuts() -> WincentResult<()> {
-    let (_directory, root) = lock_fixture()?;
-    let recent = RecentFilesLock {
-        inner: QuickAccessLock::lock_target_in_recent_folder(
-            QuickAccessLockTarget::RecentFiles,
-            root.clone(),
-        )?,
-    };
-    let frequent = FrequentFoldersLock {
-        inner: QuickAccessLock::lock_target_in_recent_folder(
-            QuickAccessLockTarget::FrequentFolders,
-            root.clone(),
-        )?,
-    };
-    let link = root.join("keep-on-drop.lnk");
-    fs::write(&link, b"fixture")?;
-    drop(recent);
-    drop(frequent);
-    assert!(link.exists());
-    let all = QuickAccessLock::lock_target_in_recent_folder(QuickAccessLockTarget::All, root)?;
-    all.unlock()?;
-    Ok(())
-}
-
-#[test]
-fn both_unlock_functions_clean_the_entire_recent_shortcut_delta() -> WincentResult<()> {
-    for category in [
-        QuickAccessLockTarget::RecentFiles,
-        QuickAccessLockTarget::FrequentFolders,
-    ] {
-        let (_directory, root) = lock_fixture()?;
-        let inner = QuickAccessLock::lock_target_in_recent_folder(category, root.clone())?;
-        let link = root.join("new-shortcut.lnk");
-        fs::write(&link, b"fixture")?;
-        let paths = if category == QuickAccessLockTarget::RecentFiles {
-            unlock_recent_files(RecentFilesLock { inner })?
-        } else {
-            unlock_frequent_folders(FrequentFoldersLock { inner })?
-        };
-        assert_eq!(paths, vec![link.to_string_lossy()]);
-        assert!(!link.exists());
-        drop(QuickAccessLock::lock_target_in_recent_folder(
-            category, root,
-        )?);
-    }
-    Ok(())
-}
-
-#[test]
-fn unlock_cleanup_failure_still_releases_both_guard_types() -> WincentResult<()> {
-    for category in [
-        QuickAccessLockTarget::RecentFiles,
-        QuickAccessLockTarget::FrequentFolders,
-    ] {
-        let (_directory, root) = lock_fixture()?;
-        let inner = QuickAccessLock::lock_target_in_recent_folder(category, root.clone())?;
-        let link = root.join("deny-delete.lnk");
-        fs::write(&link, b"fixture")?;
-        let deny_delete = OpenOptions::new().read(true).share_mode(1).open(&link)?;
-        let result = if category == QuickAccessLockTarget::RecentFiles {
-            unlock_recent_files(RecentFilesLock { inner })
-        } else {
-            unlock_frequent_folders(FrequentFoldersLock { inner })
-        };
-        assert!(result.is_err());
-        drop(QuickAccessLock::lock_target_in_recent_folder(
-            category, root,
-        )?);
-        drop(deny_delete);
+        assert_eq!(backend.calls(), vec![(expected, clear_timeout)]);
     }
     Ok(())
 }

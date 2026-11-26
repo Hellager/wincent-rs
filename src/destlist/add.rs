@@ -17,13 +17,14 @@ use windows::Win32::UI::Shell::{IShellLinkDataList, IShellLinkW, SHChangeNotify,
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::com_thread::run_on_sta_thread;
+use crate::shell::thread::run_on_sta_thread;
 use crate::destlist::parser::{
     parse_bytes_with_kind, AutomaticDestinations, DestListEntry, DestListKind,
 };
 use crate::error::WincentError;
 use crate::recent_links::resolve_lnk_target;
-use crate::utils::{get_windows_recent_folder, normalize_path_lightweight, paths_equal};
+use crate::path::{normalize_path_lightweight, paths_equal};
+use crate::windows::get_windows_recent_folder;
 use crate::{QuickAccess, WincentResult};
 
 const DEST_LIST_HEADER_LEN: usize = 0x20;
@@ -156,7 +157,7 @@ fn choose_link_path(recent_folder: &Path, stem: &str, target: &str) -> WincentRe
         if !candidate.exists() {
             return Ok(candidate);
         }
-        if resolve_lnk_target(&candidate, std::time::Duration::ZERO)?
+        if resolve_lnk_target(&candidate)?
             .as_deref()
             .is_some_and(|existing| paths_equal(existing, target))
         {

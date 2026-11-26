@@ -1,80 +1,63 @@
 //! Helpers for cleaning Windows Recent folder shortcuts.
 
+mod shell_link;
+
 use crate::error::WincentError;
-use crate::utils::{get_windows_recent_folder, paths_equal};
+#[cfg(test)]
+use crate::path::normalize_path_lightweight;
+use crate::path::paths_equal;
+use crate::windows::get_windows_recent_folder;
 use crate::WincentResult;
+pub(crate) use shell_link::{is_lnk_file, resolve_lnk_target};
+#[cfg(test)]
+use shell_link::{
+    parse_shell_link_summary, COMMON_NETWORK_RELATIVE_LINK_AND_PATH_SUFFIX, HAS_LINK_INFO,
+    HAS_LINK_TARGET_ID_LIST, HAS_NAME, HAS_RELATIVE_PATH, IS_UNICODE, LINK_CLSID,
+    SHELL_LINK_HEADER_SIZE, VOLUME_ID_AND_LOCAL_BASE_PATH,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-const SHELL_LINK_HEADER_SIZE: u32 = 0x4c;
-const LINK_CLSID: [u8; 16] = [
-    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
-];
-const HAS_LINK_TARGET_ID_LIST: u32 = 0x0000_0001;
-const HAS_LINK_INFO: u32 = 0x0000_0002;
-const FORCE_NO_LINK_INFO: u32 = 0x0000_0200;
-const HAS_NAME: u32 = 0x0000_0004;
-const HAS_RELATIVE_PATH: u32 = 0x0000_0008;
-const HAS_WORKING_DIR: u32 = 0x0000_0010;
-const HAS_ARGUMENTS: u32 = 0x0000_0020;
-const HAS_ICON_LOCATION: u32 = 0x0000_0040;
-const IS_UNICODE: u32 = 0x0000_0080;
-const VOLUME_ID_AND_LOCAL_BASE_PATH: u32 = 0x0000_0001;
-const COMMON_NETWORK_RELATIVE_LINK_AND_PATH_SUFFIX: u32 = 0x0000_0002;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ShellLinkSummary {
-    target_path: Option<String>,
-    file_attributes: u32,
-    relative_path: Option<String>,
-    target_is_network: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LinkInfoSummary {
-    size: usize,
-    local_base_path: Option<String>,
-    common_path_suffix: Option<String>,
-    network_path: Option<String>,
-    resolved_path: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NetworkLinkSummary {
-    net_name: Option<String>,
-}
 
 /// Deletes Recent-folder `.lnk` files whose resolved target matches any target.
-pub(crate) fn delete_recent_links_for_targets(
-    targets: &[String],
-    timeout: Duration,
-) -> WincentResult<Vec<PathBuf>> {
+///
+/// Shortcuts that cannot be resolved are skipped so one inaccessible or
+/// malformed link does not block cleanup of the remaining Recent entries.
+pub(crate) fn delete_recent_links_for_targets(targets: &[String]) -> WincentResult<Vec<PathBuf>> {
     let recent_folder = PathBuf::from(get_windows_recent_folder()?);
-    delete_recent_links_for_targets_in(&recent_folder, targets, timeout, resolve_lnk_target)
+    delete_recent_links_for_targets_in(&recent_folder, targets, resolve_lnk_target)
 }
 
+/// Finds shortcuts in the Windows Recent folder whose resolved target equals `target`.
+///
+/// The comparison uses Windows path semantics: it is case-insensitive and treats forward
+/// slashes and backslashes as equivalent. Broken or unresolvable shortcuts are ignored.
+/// Shortcut targets are not accessed, so offline drives and network paths cannot block lookup.
 #[cfg(test)]
-fn delete_recent_links_for_target_in<F>(
-    recent_folder: &Path,
-    target: &str,
-    timeout: Duration,
-    resolver: F,
-) -> WincentResult<Vec<PathBuf>>
-where
-    F: FnMut(&Path, Duration) -> WincentResult<Option<String>>,
-{
-    delete_recent_links_for_targets_in(recent_folder, &[target.to_owned()], timeout, resolver)
+pub(crate) fn find_windows_recent_links_for_target(target: &str) -> WincentResult<Vec<PathBuf>> {
+    let recent_folder = PathBuf::from(get_windows_recent_folder()?);
+    let normalized_target = normalize_path_lightweight(target);
+    let mut matches = Vec::new();
+
+    for lnk_path in recent_lnk_paths(&recent_folder)? {
+        let Some(resolved_target) = resolve_lnk_target(&lnk_path)? else {
+            continue;
+        };
+
+        if normalize_path_lightweight(&resolved_target) == normalized_target {
+            matches.push(lnk_path);
+        }
+    }
+
+    Ok(matches)
 }
 
 fn delete_recent_links_for_targets_in<F>(
     recent_folder: &Path,
     targets: &[String],
-    timeout: Duration,
     mut resolver: F,
 ) -> WincentResult<Vec<PathBuf>>
 where
-    F: FnMut(&Path, Duration) -> WincentResult<Option<String>>,
+    F: FnMut(&Path) -> WincentResult<Option<String>>,
 {
     let mut deleted = Vec::new();
 
@@ -86,14 +69,12 @@ where
             continue;
         }
 
-        let Some(resolved_target) = resolver(&path, timeout)? else {
-            continue;
+        let resolved_target = match resolver(&path) {
+            Ok(Some(resolved_target)) => resolved_target,
+            Ok(None) | Err(_) => continue,
         };
 
-        if targets
-            .iter()
-            .any(|target| paths_equal(&resolved_target, target))
-        {
+        if resolved_target_matches(&resolved_target, targets) {
             fs::remove_file(&path).map_err(WincentError::Io)?;
             deleted.push(path);
         }
@@ -102,368 +83,37 @@ where
     Ok(deleted)
 }
 
+fn resolved_target_matches(resolved_target: &str, targets: &[String]) -> bool {
+    targets
+        .iter()
+        .any(|target| paths_equal(resolved_target, target))
+}
+
+fn sorted_lnk_file_paths(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = entries
+        .into_iter()
+        .filter_map(|(path, is_file)| (is_file && is_lnk_file(&path)).then_some(path))
+        .collect();
+    paths.sort();
+    paths
+}
+
 pub(crate) fn recent_lnk_paths(recent_folder: &Path) -> WincentResult<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+    let mut entries = Vec::new();
 
     for entry in fs::read_dir(recent_folder).map_err(WincentError::Io)? {
         let entry = entry.map_err(WincentError::Io)?;
         let path = entry.path();
         let file_type = entry.file_type().map_err(WincentError::Io)?;
-        if file_type.is_file() && is_lnk_file(&path) {
-            paths.push(path);
-        }
+        entries.push((path, file_type.is_file()));
     }
 
-    paths.sort();
-    Ok(paths)
-}
-
-pub(crate) fn resolve_lnk_target(
-    lnk_path: &Path,
-    _timeout: Duration,
-) -> WincentResult<Option<String>> {
-    let Some(summary) = read_shell_link_summary(lnk_path)? else {
-        return Ok(None);
-    };
-
-    Ok(summary.target_path.or(summary.relative_path))
-}
-
-fn read_shell_link_summary(lnk_path: &Path) -> WincentResult<Option<ShellLinkSummary>> {
-    let data = match fs::read(lnk_path) {
-        Ok(data) => data,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(WincentError::Io(error)),
-    };
-
-    Ok(parse_shell_link_summary(&data))
-}
-
-fn parse_shell_link_summary(data: &[u8]) -> Option<ShellLinkSummary> {
-    if !looks_like_lnk(data) {
-        return None;
-    }
-
-    let flags = read_u32(data, 0x14).ok()?;
-    let file_attributes = read_u32(data, 0x18).unwrap_or_default();
-    let mut offset = SHELL_LINK_HEADER_SIZE as usize;
-
-    if flags & HAS_LINK_TARGET_ID_LIST != 0 {
-        let id_list_size = read_u16(data, offset).ok()? as usize;
-        offset = offset.checked_add(2)?.checked_add(id_list_size)?;
-        if offset > data.len() {
-            return None;
-        }
-    }
-
-    let mut link_info = None;
-    if flags & HAS_LINK_INFO != 0
-        && flags & FORCE_NO_LINK_INFO == 0
-        && offset.checked_add(28).is_some_and(|end| end <= data.len())
-    {
-        link_info = parse_link_info(data, offset);
-        if let Some(info) = &link_info {
-            offset = offset.saturating_add(info.size).min(data.len());
-        }
-    }
-
-    let mut relative_path = None;
-    if flags & HAS_NAME != 0 {
-        let (_, next) = read_lnk_string(data, offset, flags);
-        offset = next;
-    }
-    if flags & HAS_RELATIVE_PATH != 0 {
-        let (value, next) = read_lnk_string(data, offset, flags);
-        relative_path = value;
-        offset = next;
-    }
-    if flags & HAS_WORKING_DIR != 0 {
-        let (_, next) = read_lnk_string(data, offset, flags);
-        offset = next;
-    }
-    if flags & HAS_ARGUMENTS != 0 {
-        let (_, next) = read_lnk_string(data, offset, flags);
-        offset = next;
-    }
-    if flags & HAS_ICON_LOCATION != 0 {
-        let (_, _next) = read_lnk_string(data, offset, flags);
-    }
-
-    let target_path = link_info.as_ref().and_then(|info| {
-        info.resolved_path
-            .clone()
-            .or_else(|| info.local_base_path.clone())
-            .or_else(|| info.network_path.clone())
-            .or_else(|| info.common_path_suffix.clone())
-    });
-
-    let target_is_network = link_info
-        .as_ref()
-        .is_some_and(|info| info.network_path.is_some())
-        || target_path.as_deref().is_some_and(looks_like_unc_path)
-        || relative_path.as_deref().is_some_and(looks_like_unc_path);
-
-    Some(ShellLinkSummary {
-        target_path,
-        file_attributes,
-        relative_path,
-        target_is_network,
-    })
-}
-
-fn looks_like_lnk(data: &[u8]) -> bool {
-    data.len() >= SHELL_LINK_HEADER_SIZE as usize
-        && read_u32(data, 0).ok() == Some(SHELL_LINK_HEADER_SIZE)
-        && data.get(4..20) == Some(&LINK_CLSID)
-}
-
-fn parse_link_info(data: &[u8], link_info_start: usize) -> Option<LinkInfoSummary> {
-    let link_info_size = read_u32(data, link_info_start).ok()? as usize;
-    let link_info_header_size = read_u32(data, link_info_start + 4).ok()? as usize;
-    let link_info_end = link_info_start.checked_add(link_info_size)?;
-    if link_info_size < 28
-        || link_info_header_size < 28
-        || link_info_header_size > link_info_size
-        || link_info_end > data.len()
-    {
-        return None;
-    }
-
-    let link_info_flags = read_u32(data, link_info_start + 8).ok()?;
-    let local_base_offset = read_u32(data, link_info_start + 16).ok()? as usize;
-    let network_offset = read_u32(data, link_info_start + 20).ok()? as usize;
-    let common_suffix_offset = read_u32(data, link_info_start + 24).ok()? as usize;
-    let local_base_unicode_offset = if link_info_header_size >= 0x24 {
-        read_u32(data, link_info_start + 28).ok()? as usize
-    } else {
-        0
-    };
-    let common_suffix_unicode_offset = if link_info_header_size >= 0x24 {
-        read_u32(data, link_info_start + 32).ok()? as usize
-    } else {
-        0
-    };
-
-    let local_base_path = if link_info_flags & VOLUME_ID_AND_LOCAL_BASE_PATH != 0 {
-        read_utf16_z_string_in_link_info(
-            data,
-            link_info_start,
-            link_info_size,
-            local_base_unicode_offset,
-        )
-        .or_else(|| {
-            read_c_string_in_link_info(data, link_info_start, link_info_size, local_base_offset)
-        })
-    } else {
-        None
-    };
-    let common_path_suffix = read_utf16_z_string_in_link_info(
-        data,
-        link_info_start,
-        link_info_size,
-        common_suffix_unicode_offset,
-    )
-    .or_else(|| {
-        read_c_string_in_link_info(data, link_info_start, link_info_size, common_suffix_offset)
-    });
-    let network = if link_info_flags & COMMON_NETWORK_RELATIVE_LINK_AND_PATH_SUFFIX != 0 {
-        parse_common_network_relative_link(data, link_info_start, link_info_size, network_offset)
-    } else {
-        None
-    };
-    let network_path = network.and_then(|network| network.net_name);
-
-    let local_resolved_path = match (&local_base_path, &common_path_suffix) {
-        (Some(base), Some(suffix)) if !base.is_empty() && !suffix.is_empty() => {
-            Some(join_windows_path(base, suffix))
-        }
-        (Some(base), _) if looks_like_windows_path(base) => Some(base.clone()),
-        (_, Some(suffix)) if looks_like_windows_path(suffix) => Some(suffix.clone()),
-        _ => None,
-    };
-    let network_resolved_path = match (&network_path, &common_path_suffix) {
-        (Some(base), Some(suffix)) if !base.is_empty() && !suffix.is_empty() => {
-            Some(join_windows_path(base, suffix))
-        }
-        (Some(base), _) if looks_like_unc_path(base) => Some(base.clone()),
-        _ => None,
-    };
-    let resolved_path = local_resolved_path.or(network_resolved_path);
-
-    Some(LinkInfoSummary {
-        size: link_info_size,
-        local_base_path,
-        common_path_suffix,
-        network_path,
-        resolved_path,
-    })
-}
-
-fn parse_common_network_relative_link(
-    data: &[u8],
-    link_info_start: usize,
-    link_info_size: usize,
-    relative_offset: usize,
-) -> Option<NetworkLinkSummary> {
-    if relative_offset == 0 || relative_offset + 20 > link_info_size {
-        return None;
-    }
-    let start = link_info_start.checked_add(relative_offset)?;
-    let size = read_u32(data, start).ok()? as usize;
-    if size < 20 || relative_offset + size > link_info_size {
-        return None;
-    }
-
-    let net_name_offset = read_u32(data, start + 8).ok()? as usize;
-    let net_name_unicode_offset = if net_name_offset > 0x14 {
-        read_u32(data, start + 20).unwrap_or_default() as usize
-    } else {
-        0
-    };
-    let net_name = read_utf16_z_string_in_link_info(data, start, size, net_name_unicode_offset)
-        .or_else(|| read_c_string_in_link_info(data, start, size, net_name_offset));
-
-    Some(NetworkLinkSummary { net_name })
-}
-
-fn read_c_string_in_link_info(
-    data: &[u8],
-    link_info_start: usize,
-    link_info_size: usize,
-    relative_offset: usize,
-) -> Option<String> {
-    if relative_offset == 0 || relative_offset >= link_info_size {
-        return None;
-    }
-    let absolute_offset = link_info_start.checked_add(relative_offset)?;
-    let link_info_end = link_info_start.checked_add(link_info_size)?;
-    read_c_string(data.get(..link_info_end)?, absolute_offset)
-}
-
-fn read_utf16_z_string_in_link_info(
-    data: &[u8],
-    link_info_start: usize,
-    link_info_size: usize,
-    relative_offset: usize,
-) -> Option<String> {
-    if relative_offset == 0 || relative_offset >= link_info_size {
-        return None;
-    }
-    let absolute_offset = link_info_start.checked_add(relative_offset)?;
-    let link_info_end = link_info_start.checked_add(link_info_size)?;
-    read_utf16_z_string(data.get(..link_info_end)?, absolute_offset)
-}
-
-fn read_lnk_string(data: &[u8], offset: usize, flags: u32) -> (Option<String>, usize) {
-    if offset + 2 > data.len() {
-        return (None, data.len());
-    }
-    let chars =
-        u16::from_le_bytes(data[offset..offset + 2].try_into().expect("2-byte chunk")) as usize;
-    let string_start = offset + 2;
-    if flags & IS_UNICODE != 0 {
-        let string_end = string_start.saturating_add(chars.saturating_mul(2));
-        if string_end > data.len() {
-            return (None, data.len());
-        }
-        (
-            Some(decode_utf16_lossy(&data[string_start..string_end])),
-            string_end,
-        )
-    } else {
-        let string_end = string_start.saturating_add(chars);
-        if string_end > data.len() {
-            return (None, data.len());
-        }
-        (
-            Some(String::from_utf8_lossy(&data[string_start..string_end]).to_string()),
-            string_end,
-        )
-    }
-}
-
-fn read_c_string(data: &[u8], offset: usize) -> Option<String> {
-    if offset >= data.len() {
-        return None;
-    }
-    let end = data[offset..].iter().position(|byte| *byte == 0)? + offset;
-    Some(String::from_utf8_lossy(&data[offset..end]).to_string())
-}
-
-fn read_utf16_z_string(data: &[u8], offset: usize) -> Option<String> {
-    if offset + 1 >= data.len() {
-        return None;
-    }
-
-    let mut end = offset;
-    while end + 1 < data.len() {
-        if data[end] == 0 && data[end + 1] == 0 {
-            break;
-        }
-        end += 2;
-    }
-
-    if end + 1 >= data.len() {
-        return None;
-    }
-
-    Some(decode_utf16_lossy(&data[offset..end]))
-}
-
-fn decode_utf16_lossy(bytes: &[u8]) -> String {
-    let words: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes(chunk.try_into().expect("2-byte chunk")))
-        .collect();
-    String::from_utf16_lossy(&words)
-}
-
-fn read_u16(data: &[u8], offset: usize) -> Result<u16, String> {
-    let bytes = data
-        .get(offset..offset + 2)
-        .ok_or_else(|| format!("unexpected end of data at offset {offset}"))?;
-    Ok(u16::from_le_bytes(bytes.try_into().expect("2-byte chunk")))
-}
-
-fn read_u32(data: &[u8], offset: usize) -> Result<u32, String> {
-    let bytes = data
-        .get(offset..offset + 4)
-        .ok_or_else(|| format!("unexpected end of data at offset {offset}"))?;
-    Ok(u32::from_le_bytes(bytes.try_into().expect("4-byte chunk")))
-}
-
-fn join_windows_path(base: &str, suffix: &str) -> String {
-    if looks_like_windows_path(suffix) || looks_like_unc_path(suffix) {
-        return suffix.to_string();
-    }
-    if base.ends_with('\\') || base.ends_with('/') || suffix.is_empty() {
-        format!("{base}{suffix}")
-    } else {
-        format!("{base}\\{suffix}")
-    }
-}
-
-fn looks_like_windows_path(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/')
-}
-
-fn looks_like_unc_path(value: &str) -> bool {
-    value.starts_with("\\\\") || value.starts_with("//")
-}
-
-pub(crate) fn is_lnk_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.eq_ignore_ascii_case("lnk"))
-        .unwrap_or(false)
+    Ok(sorted_lnk_file_paths(entries))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use tempfile::tempdir;
 
     #[test]
     fn lnk_extension_detection_is_case_insensitive() {
@@ -474,85 +124,12 @@ mod tests {
     }
 
     #[test]
-    fn deep_clean_deletes_only_matching_recent_links() -> WincentResult<()> {
-        let dir = tempdir().map_err(WincentError::Io)?;
-        let matching = dir.path().join("matching.lnk");
-        let other = dir.path().join("other.lnk");
-        let broken = dir.path().join("broken.lnk");
-        let non_lnk = dir.path().join("matching.txt");
-        fs::write(&matching, b"matching").map_err(WincentError::Io)?;
-        fs::write(&other, b"other").map_err(WincentError::Io)?;
-        fs::write(&broken, b"broken").map_err(WincentError::Io)?;
-        fs::write(&non_lnk, b"not a shortcut").map_err(WincentError::Io)?;
+    fn resolved_target_matching_uses_windows_path_semantics() {
+        let targets = vec!["C:\\One".to_string(), "c:/two/".to_string()];
 
-        let mut targets = HashMap::new();
-        targets.insert(matching.clone(), "C:\\Work\\Report.docx".to_string());
-        targets.insert(other.clone(), "C:\\Work\\Other.docx".to_string());
-
-        let deleted = delete_recent_links_for_target_in(
-            dir.path(),
-            "c:/work/report.docx",
-            Duration::from_secs(1),
-            |path, _| Ok(targets.get(path).cloned()),
-        )?;
-
-        assert_eq!(deleted, vec![matching.clone()]);
-        assert!(!matching.exists());
-        assert!(other.exists());
-        assert!(broken.exists());
-        assert!(non_lnk.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn deep_clean_matches_multiple_targets_in_one_scan() -> WincentResult<()> {
-        let dir = tempdir().map_err(WincentError::Io)?;
-        let first = dir.path().join("first.lnk");
-        let second = dir.path().join("second.lnk");
-        let other = dir.path().join("other.lnk");
-        for path in [&first, &second, &other] {
-            fs::write(path, b"shortcut").map_err(WincentError::Io)?;
-        }
-
-        let mut resolved = HashMap::new();
-        resolved.insert(first.clone(), "C:\\One".to_string());
-        resolved.insert(second.clone(), "c:/two/".to_string());
-        resolved.insert(other.clone(), "C:\\Other".to_string());
-
-        let deleted = delete_recent_links_for_targets_in(
-            dir.path(),
-            &["c:/one/".to_string(), "C:\\Two".to_string()],
-            Duration::from_secs(1),
-            |path, _| Ok(resolved.get(path).cloned()),
-        )?;
-
-        assert_eq!(deleted, vec![first.clone(), second.clone()]);
-        assert!(!first.exists());
-        assert!(!second.exists());
-        assert!(other.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn deep_clean_propagates_resolver_errors() -> WincentResult<()> {
-        let dir = tempdir().map_err(WincentError::Io)?;
-        let link = dir.path().join("matching.lnk");
-        fs::write(&link, b"matching").map_err(WincentError::Io)?;
-
-        let error = delete_recent_links_for_target_in(
-            dir.path(),
-            "c:/work/report.docx",
-            Duration::from_secs(1),
-            |_, _| Err(WincentError::Timeout("resolver timed out".to_string())),
-        )
-        .unwrap_err();
-
-        assert!(link.exists());
-        assert!(matches!(
-            error,
-            WincentError::Timeout(message) if message == "resolver timed out"
-        ));
-        Ok(())
+        assert!(resolved_target_matches("c:/one/", &targets));
+        assert!(resolved_target_matches("C:\\TWO", &targets));
+        assert!(!resolved_target_matches("C:\\Other", &targets));
     }
 
     #[test]
@@ -596,16 +173,111 @@ mod tests {
     }
 
     #[test]
-    fn recent_lnk_paths_returns_only_lnk_files_sorted() -> WincentResult<()> {
-        let dir = tempdir().map_err(WincentError::Io)?;
-        let a = dir.path().join("a.lnk");
-        let b = dir.path().join("b.LNK");
-        let txt = dir.path().join("c.txt");
-        fs::write(&b, b"b").map_err(WincentError::Io)?;
-        fs::write(&txt, b"txt").map_err(WincentError::Io)?;
-        fs::write(&a, b"a").map_err(WincentError::Io)?;
+    fn parse_shell_link_recovers_link_info_after_invalid_id_list() {
+        let mut lnk = lnk_with_link_info(
+            Some("C:\\Users\\Alice"),
+            Some("Documents\\report.docx"),
+            None,
+            FILE_ATTRIBUTE_ARCHIVE_FOR_TEST,
+        );
+        write_u32(
+            &mut lnk,
+            0x14,
+            HAS_LINK_TARGET_ID_LIST | HAS_LINK_INFO | IS_UNICODE,
+        );
 
-        assert_eq!(recent_lnk_paths(dir.path())?, vec![a, b]);
+        let summary = parse_shell_link_summary(&lnk).expect("lnk should parse");
+
+        assert_eq!(
+            summary.target_path.as_deref(),
+            Some("C:\\Users\\Alice\\Documents\\report.docx")
+        );
+    }
+
+    #[test]
+    fn parse_shell_link_recovers_relative_path_after_invalid_string_length() {
+        let mut lnk = lnk_with_link_info(None, None, None, 0);
+        write_u32(
+            &mut lnk,
+            0x14,
+            HAS_LINK_INFO | HAS_NAME | HAS_RELATIVE_PATH | IS_UNICODE,
+        );
+        lnk.extend_from_slice(&u16::MAX.to_le_bytes());
+        write_lnk_string(&mut lnk, "relative\\target");
+
+        let summary = parse_shell_link_summary(&lnk).expect("lnk should parse");
+
+        assert_eq!(summary.relative_path.as_deref(), Some("relative\\target"));
+    }
+
+    #[test]
+    fn resolve_shell_link_relative_path_against_link_directory() -> WincentResult<()> {
+        let recent_folder = tempfile::tempdir()?;
+        let lnk_path = recent_folder.path().join("target.lnk");
+        let mut lnk = vec![0u8; SHELL_LINK_HEADER_SIZE as usize];
+        write_u32(&mut lnk, 0, SHELL_LINK_HEADER_SIZE);
+        lnk[4..20].copy_from_slice(&LINK_CLSID);
+        write_u32(&mut lnk, 0x14, HAS_RELATIVE_PATH | IS_UNICODE);
+        write_lnk_string(&mut lnk, "target.txt");
+        fs::write(&lnk_path, lnk)?;
+
+        assert_eq!(
+            resolve_lnk_target(&lnk_path)?,
+            Some(
+                recent_folder
+                    .path()
+                    .join("target.txt")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recent_lnk_path_filter_is_pure_and_sorted() {
+        let a = PathBuf::from("a.lnk");
+        let b = PathBuf::from("b.LNK");
+        let txt = PathBuf::from("c.txt");
+        let directory = PathBuf::from("directory.lnk");
+
+        assert_eq!(
+            sorted_lnk_file_paths([
+                (b.clone(), true),
+                (txt, true),
+                (directory, false),
+                (a.clone(), true),
+            ]),
+            vec![a, b]
+        );
+    }
+
+    #[test]
+    fn recent_link_cleanup_skips_resolver_errors_and_continues() -> WincentResult<()> {
+        let recent_folder = tempfile::tempdir()?;
+        let bad_link = recent_folder.path().join("bad.lnk");
+        let matching_link = recent_folder.path().join("matching.lnk");
+        fs::write(&bad_link, b"unreadable shortcut")?;
+        fs::write(&matching_link, b"matching shortcut")?;
+        let target = "C:\\Work".to_string();
+
+        let deleted = delete_recent_links_for_targets_in(
+            recent_folder.path(),
+            std::slice::from_ref(&target),
+            |path| {
+                if path == bad_link {
+                    Err(WincentError::Io(std::io::Error::from(
+                        std::io::ErrorKind::PermissionDenied,
+                    )))
+                } else {
+                    Ok(Some(target.clone()))
+                }
+            },
+        )?;
+
+        assert_eq!(deleted, vec![matching_link.clone()]);
+        assert!(bad_link.exists());
+        assert!(!matching_link.exists());
         Ok(())
     }
 
@@ -673,6 +345,14 @@ mod tests {
             data.extend_from_slice(&word.to_le_bytes());
         }
         data.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    fn write_lnk_string(data: &mut Vec<u8>, value: &str) {
+        let words: Vec<u16> = value.encode_utf16().collect();
+        data.extend_from_slice(&(words.len() as u16).to_le_bytes());
+        for word in words {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
     }
 
     fn write_u32(data: &mut [u8], offset: usize, value: u32) {

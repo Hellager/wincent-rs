@@ -9,7 +9,7 @@
 # uses vmrun for file transfer, guest process control, marker polling and
 # screenshots; it never calls wincent on the host.
 #
-# Configuration is read from `.env` next to this script (see `.env.example`).
+# Configuration is read from the repository-root `.env` (see `.env.example`).
 # Explicit parameters override .env values. Both .env and command-line input are
 # optional only for non-secret defaults; VMX/vmrun/guest credentials must be
 # supplied somehow.
@@ -37,7 +37,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-if (-not $EnvFile) { $EnvFile = Join-Path $PSScriptRoot '.env' }
+$DefaultEnvFile = Join-Path $RepoRoot '.env'
+if (-not $EnvFile) { $EnvFile = $DefaultEnvFile }
 if ([System.IO.Path]::IsPathRooted($EnvFile) -eq $false) {
     $EnvFile = Join-Path $RepoRoot $EnvFile
 }
@@ -60,7 +61,7 @@ if (Test-Path -LiteralPath $EnvFile) {
         }
         $script:EnvValues[$key] = $value
     }
-} elseif ($EnvFile -ne (Join-Path $PSScriptRoot '.env')) {
+} elseif ($EnvFile -ne $DefaultEnvFile) {
     throw "environment file not found: $EnvFile"
 }
 
@@ -326,13 +327,12 @@ try {
 
     $result = Get-Content -LiteralPath (Join-Path $EvidenceDir 'result.json') -Raw | ConvertFrom-Json
     if ($result.platform -ne $Platform) { throw "result platform $($result.platform) != requested $Platform" }
-    $requiredScenarios = if ($Platform -eq 'win10') {
-        @('recent_full', 'frequent_full', 'recent_under', 'frequent_under')
-    } else {
-        @('frequent_native')
+    if ($result.fixture_mode -ne 'native') { throw 'result fixture_mode must be native' }
+    if (-not $result.fixture_capabilities.frequent) {
+        throw 'native Frequent Folders fixture is unavailable'
     }
-    $requiredScenarios = @($requiredScenarios)
-    if ($Platform -eq 'win11' -and $result.fixture_capabilities.recent) {
+    $requiredScenarios = @('frequent_native')
+    if ($result.fixture_capabilities.recent) {
         $requiredScenarios += 'recent_native'
     }
     foreach ($requiredScenario in $requiredScenarios) {

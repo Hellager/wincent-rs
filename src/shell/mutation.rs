@@ -16,12 +16,13 @@
 //! 2. Path validation before execution
 //! 3. Clean error propagation
 
+use super::SHARD_PATHW;
 use crate::{
     destlist::FrequentFolderPinStatus,
     error::WincentError,
     lock::MutationPermit,
-    query::{folder_items, item_path, shell_folder, FREQUENT_FOLDERS_NAMESPACE},
-    utils::{paths_equal, validate_path, PathType},
+    path::{paths_equal, validate_path, PathType},
+    shell::query::{folder_items, item_path, shell_folder, FREQUENT_FOLDERS_NAMESPACE},
     QuickAccess, WincentResult,
 };
 use std::ffi::OsString;
@@ -33,11 +34,42 @@ use windows::Win32::UI::Shell::{Folder3, SHAddToRecentDocs};
 
 const FREQUENT_FOLDER_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 const FREQUENT_FOLDER_VERIFICATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const FREQUENT_FOLDER_VERIFICATION_MAX_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const REMOVE_FROM_HOME_VERB: &str = "removefromhome";
 const UNPIN_FROM_HOME_VERB: &str = "unpinfromhome";
-/// SHARD_PATHW registers a wide-string path in the recent documents list.
-const SHARD_PATHW: u32 = 0x0000_0003;
-
+/// Invokes a Shell verb directly on a folder using the `Folder.Self` pattern.
+///
+/// This function invokes the verb through the Shell `Namespace(path).Self`
+/// pattern. It is more efficient than enumerating parent folder items to find
+/// the target.
+///
+/// # Threading Model
+///
+/// Runs on a dedicated STA thread to avoid the Windows 11 deadlock where
+/// `pintohome`/`unpinfromhome` verbs require cross-process calls to explorer.exe
+/// that need a message pump the calling thread does not have.
+///
+/// # Arguments
+///
+/// * `path` - The folder path to invoke the verb on
+/// * `verb` - The Shell verb to invoke (e.g., "pintohome", "unpinfromhome")
+///
+/// # Returns
+///
+/// `Ok(())` if the verb was successfully invoked, or an error if:
+/// - The folder namespace cannot be opened
+/// - The Folder3 interface cast fails
+/// - The verb invocation fails
+///
+/// # Windows 11 Compatibility
+///
+/// This function is specifically designed to work around Windows 11 deadlock issues
+/// by using a dedicated STA thread with a message pump.
+///
+/// # Safety
+///
+/// This function performs unsafe COM operations. The dedicated STA thread ensures
+/// proper COM initialization and message pump availability.
 fn invoke_verb_on_self_current_sta(path: &str, verb: &str) -> WincentResult<()> {
     let folder = shell_folder(path)?;
 
@@ -140,25 +172,60 @@ fn try_invoke_verb_on_frequent_folder_current_sta(path: &str, verb: &str) -> Win
     Ok(false)
 }
 
-fn remove_frequent_folder_with_verb_current_sta(path: &str, verb: &str) -> WincentResult<()> {
-    if !contains_frequent_folder_current_sta(path)? {
+fn remove_frequent_folder_with_verb(
+    path: &str,
+    verb: &str,
+    timeout: Duration,
+    permit: MutationPermit,
+) -> WincentResult<()> {
+    let started = Instant::now();
+    let worker_path = path.to_owned();
+    let worker_verb = verb.to_owned();
+    let (found, removed, permit) = crate::shell::thread::run_on_sta_thread(
+        move || {
+            let found = try_invoke_verb_on_frequent_folder_current_sta(&worker_path, &worker_verb)?;
+            let removed = found && !contains_frequent_folder_current_sta(&worker_path)?;
+            Ok((found, removed, permit))
+        },
+        timeout,
+    )?;
+
+    if !found {
         return Err(WincentError::not_in_quick_access(
             path,
             QuickAccess::FrequentFolders,
         ));
     }
-
-    if !try_invoke_verb_on_frequent_folder_current_sta(path, verb)? {
-        return Err(WincentError::SystemError(format!(
-            "Frequent Folders item disappeared before {verb}: {path}"
-        )));
+    if removed {
+        return Ok(());
     }
 
-    let mut contains = contains_frequent_folder_current_sta;
+    // Retain the mutation gate across verification, but leave the STA worker
+    // free between queries and during backoff sleeps.
+    let _permit = permit;
+    let verification_timeout =
+        FREQUENT_FOLDER_VERIFICATION_TIMEOUT.min(timeout.saturating_sub(started.elapsed()));
+    let mut contains = |candidate: &str| {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(WincentError::Timeout(format!(
+                "Frequent Folder removal verification timed out after {}s",
+                timeout.as_secs_f64()
+            )));
+        }
+        let candidate = candidate.to_owned();
+        match crate::shell::thread::run_on_sta_thread(
+            move || contains_frequent_folder_current_sta(&candidate),
+            remaining,
+        ) {
+            Err(error) if is_sta_worker_capacity_error(&error) => Ok(true),
+            result => result,
+        }
+    };
     let mut sleep = std::thread::sleep;
     if wait_for_frequent_folder_removed(
         path,
-        FREQUENT_FOLDER_VERIFICATION_TIMEOUT,
+        verification_timeout,
         FREQUENT_FOLDER_VERIFICATION_POLL_INTERVAL,
         &mut contains,
         &mut sleep,
@@ -171,47 +238,21 @@ fn remove_frequent_folder_with_verb_current_sta(path: &str, verb: &str) -> Wince
     )))
 }
 
-fn remove_unpinned_frequent_folder_current_sta(path: &str) -> WincentResult<()> {
-    remove_frequent_folder_with_verb_current_sta(path, REMOVE_FROM_HOME_VERB)
-}
-
-fn remove_pinned_frequent_folder_current_sta(path: &str) -> WincentResult<()> {
-    remove_frequent_folder_with_verb_current_sta(path, UNPIN_FROM_HOME_VERB)
-}
-
-/// Invokes a Shell verb directly on a folder using Folder.Self pattern
+/// Checks whether a folder is already pinned and invokes `pintohome` when it is not.
 ///
-/// This function invokes the verb through the Shell `Namespace(path).Self`
-/// pattern. It is more efficient than enumerating parent folder items to find
-/// the target.
-///
-/// # Threading Model
-///
-/// Runs on a dedicated STA thread to avoid the Windows 11 deadlock where
-/// `pintohome`/`unpinfromhome` verbs require cross-process calls to explorer.exe
-/// that need a message pump the calling thread does not have.
+/// The callbacks are kept generic so this logic can be tested independently of
+/// the Shell COM implementation.
 ///
 /// # Arguments
 ///
-/// * `path` - The folder path to invoke the verb on
-/// * `verb` - The Shell verb to invoke (e.g., "pintohome", "unpinfromhome")
+/// * `path` - The folder path to check and pin
+/// * `contains` - Checks whether the folder is already in Frequent Folders
+/// * `invoke_on_self` - Invokes a Shell verb on the folder
 ///
 /// # Returns
 ///
-/// `Ok(())` if the verb was successfully invoked, or an error if:
-/// - The folder namespace cannot be opened
-/// - The Folder3 interface cast fails
-/// - The verb invocation fails
-///
-/// # Windows 11 Compatibility
-///
-/// This function is specifically designed to work around Windows 11 deadlock issues
-/// by using a dedicated STA thread with a message pump.
-///
-/// # Safety
-///
-/// This function performs unsafe COM operations. The dedicated STA thread ensures
-/// proper COM initialization and message pump availability.
+/// `Ok(())` if the folder was not already pinned and `pintohome` was invoked.
+/// Returns an error if the folder is already pinned or either callback fails.
 fn run_pin_frequent_folder_checked<C, I>(
     path: &str,
     mut contains: C,
@@ -271,7 +312,7 @@ fn pin_frequent_folder_native(
     // "pintohome" can act as a toggle. The check prevents toggling an
     // existing folder off.
     let path = path.to_owned();
-    crate::com_thread::run_on_sta_thread_with_permit(
+    crate::shell::thread::run_on_sta_thread_with_permit(
         move || {
             run_pin_frequent_folder_checked(
                 &path,
@@ -287,36 +328,6 @@ fn pin_frequent_folder_native(
     )
 }
 
-fn wait_for_frequent_folder_presence_with<C, S>(
-    path: &str,
-    expected: bool,
-    verification_timeout: Duration,
-    poll_interval: Duration,
-    contains: &mut C,
-    sleep: &mut S,
-) -> WincentResult<bool>
-where
-    C: FnMut(&str) -> WincentResult<bool>,
-    S: FnMut(Duration),
-{
-    let start = Instant::now();
-
-    while start.elapsed() < verification_timeout {
-        if contains(path)? == expected {
-            return Ok(true);
-        }
-
-        let remaining = verification_timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            break;
-        }
-
-        sleep(std::cmp::min(poll_interval, remaining));
-    }
-
-    Ok(contains(path)? == expected)
-}
-
 fn wait_for_frequent_folder_removed<C, S>(
     path: &str,
     verification_timeout: Duration,
@@ -328,14 +339,36 @@ where
     C: FnMut(&str) -> WincentResult<bool>,
     S: FnMut(Duration),
 {
-    wait_for_frequent_folder_presence_with(
-        path,
-        false,
-        verification_timeout,
-        poll_interval,
-        contains,
-        sleep,
-    )
+    let start = Instant::now();
+    let mut poll_interval = poll_interval;
+
+    while start.elapsed() < verification_timeout {
+        let remaining = verification_timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+
+        sleep(std::cmp::min(poll_interval, remaining));
+        if start.elapsed() >= verification_timeout {
+            break;
+        }
+        poll_interval = next_frequent_folder_verification_poll_interval(poll_interval);
+        if !contains(path)? {
+            return Ok(true);
+        }
+    }
+
+    Ok(!contains(path)?)
+}
+
+fn next_frequent_folder_verification_poll_interval(current: Duration) -> Duration {
+    current
+        .saturating_mul(2)
+        .min(FREQUENT_FOLDER_VERIFICATION_MAX_POLL_INTERVAL)
+}
+
+fn is_sta_worker_capacity_error(error: &WincentError) -> bool {
+    matches!(error, WincentError::WorkerSaturated)
 }
 
 /// Inner: runs on the current STA thread. Only call from within `run_on_sta_thread`.
@@ -380,7 +413,7 @@ pub(crate) fn add_file_to_recent_native(
 ) -> WincentResult<()> {
     validate_path(path, PathType::File)?;
     let path = path.to_owned();
-    crate::com_thread::run_on_sta_thread_with_permits(
+    crate::shell::thread::run_on_sta_thread_with_permits(
         move || add_file_to_recent_native_current_sta(&path),
         timeout,
         permits,
@@ -452,7 +485,7 @@ fn remove_recent_file_native(
     permit: MutationPermit,
 ) -> WincentResult<()> {
     let path = path.to_owned();
-    crate::com_thread::run_on_sta_thread_with_permit(
+    crate::shell::thread::run_on_sta_thread_with_permit(
         move || {
             let recent_namespace = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}";
             let folder = shell_folder(recent_namespace)?;
@@ -565,11 +598,7 @@ pub(crate) fn remove_from_recent_files_with_timeout(
     timeout: std::time::Duration,
     permit: MutationPermit,
 ) -> WincentResult<()> {
-    if timeout.is_zero() {
-        return Err(WincentError::InvalidArgument(
-            "timeout must be greater than zero".to_string(),
-        ));
-    }
+    crate::shell::thread::validate_timeout(timeout)?;
     validate_path(path, PathType::File)?;
     remove_recent_file_native(path, timeout, permit)
 }
@@ -591,11 +620,7 @@ pub(crate) fn add_to_frequent_folders_with_timeout(
     timeout: std::time::Duration,
     permit: MutationPermit,
 ) -> WincentResult<()> {
-    if timeout.is_zero() {
-        return Err(WincentError::InvalidArgument(
-            "timeout must be greater than zero".to_string(),
-        ));
-    }
+    crate::shell::thread::validate_timeout(timeout)?;
     pin_frequent_folder(path, timeout, permit)
 }
 
@@ -606,18 +631,9 @@ pub(crate) fn remove_unpinned_frequent_folder_with_timeout(
     timeout: std::time::Duration,
     permit: MutationPermit,
 ) -> WincentResult<()> {
-    if timeout.is_zero() {
-        return Err(WincentError::InvalidArgument(
-            "timeout must be greater than zero".to_string(),
-        ));
-    }
+    crate::shell::thread::validate_timeout(timeout)?;
     validate_path(path, PathType::Directory)?;
-    let path = path.to_owned();
-    crate::com_thread::run_on_sta_thread_with_permit(
-        move || remove_unpinned_frequent_folder_current_sta(&path),
-        timeout,
-        permit,
-    )
+    remove_frequent_folder_with_verb(path, REMOVE_FROM_HOME_VERB, timeout, permit)
 }
 
 /// Removes a visible pinned Frequent Folders entry with the native
@@ -627,18 +643,9 @@ pub(crate) fn remove_pinned_frequent_folder_with_timeout(
     timeout: std::time::Duration,
     permit: MutationPermit,
 ) -> WincentResult<()> {
-    if timeout.is_zero() {
-        return Err(WincentError::InvalidArgument(
-            "timeout must be greater than zero".to_string(),
-        ));
-    }
+    crate::shell::thread::validate_timeout(timeout)?;
     validate_path(path, PathType::Directory)?;
-    let path = path.to_owned();
-    crate::com_thread::run_on_sta_thread_with_permit(
-        move || remove_pinned_frequent_folder_current_sta(&path),
-        timeout,
-        permit,
-    )
+    remove_frequent_folder_with_verb(path, UNPIN_FROM_HOME_VERB, timeout, permit)
 }
 
 #[cfg(test)]
@@ -714,49 +721,42 @@ mod tests {
             &mut |_| {
                 let current = checks.get();
                 checks.set(current + 1);
-                Ok(current == 0)
+                Ok(current > 0)
             },
-            &mut |_| {},
+            &mut std::thread::sleep,
         )?;
 
         assert!(removed);
-        assert!(checks.get() >= 2);
+        assert_eq!(checks.get(), 1);
         Ok(())
     }
 
     #[test]
-    fn timeout_aware_operations_reject_zero_timeout() {
-        let recent = "C:\\Windows\\notepad.exe";
-        let folder = "C:\\Windows";
-        let recent_folder = tempfile::tempdir().expect("temp Recent directory");
-        let permit = |target| {
-            MutationPermit::acquire_in_folder(target, recent_folder.path(), false)
-                .expect("test admission")
-                .pop()
-                .expect("category admission")
-        };
-        use crate::lock::QuickAccessLockTarget::{FrequentFolders, RecentFiles};
+    fn removal_verification_poll_interval_backs_off_and_caps() {
+        let intervals = std::iter::successors(
+            Some(FREQUENT_FOLDER_VERIFICATION_POLL_INTERVAL),
+            |interval| Some(next_frequent_folder_verification_poll_interval(*interval)),
+        )
+        .take(5)
+        .collect::<Vec<_>>();
 
-        for result in [
-            remove_from_recent_files_with_timeout(recent, Duration::ZERO, permit(RecentFiles)),
-            add_to_frequent_folders_with_timeout(folder, Duration::ZERO, permit(FrequentFolders)),
-            remove_unpinned_frequent_folder_with_timeout(
-                folder,
-                Duration::ZERO,
-                permit(FrequentFolders),
-            ),
-            remove_pinned_frequent_folder_with_timeout(
-                folder,
-                Duration::ZERO,
-                permit(FrequentFolders),
-            ),
-            add_file_to_recent_native(
-                recent,
-                Duration::ZERO,
-                vec![permit(RecentFiles), permit(FrequentFolders)],
-            ),
-        ] {
-            assert!(matches!(result, Err(WincentError::InvalidArgument(_))));
-        }
+        assert_eq!(
+            intervals,
+            [
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+                Duration::from_millis(400),
+                Duration::from_millis(400),
+                Duration::from_millis(400),
+            ]
+        );
+    }
+
+    #[test]
+    fn removal_verification_retries_when_sta_workers_are_temporarily_full() {
+        assert!(is_sta_worker_capacity_error(&WincentError::WorkerSaturated));
+        assert!(!is_sta_worker_capacity_error(&WincentError::Timeout(
+            "COM STA thread timed out after 1s".to_string()
+        )));
     }
 }

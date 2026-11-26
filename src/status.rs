@@ -36,16 +36,12 @@
 //! asynchronously and an open window may also need a refresh, so the rule-based
 //! result and the visible UI can temporarily differ.
 
-use std::io::ErrorKind;
-use std::path::PathBuf;
-
 use crate::destlist::parser::DestListRuleSet;
 use crate::destlist::{
-    frequent_folders_dest_path, parse_file, recent_files_dest_path, AutomaticDestinations,
-    DestListEntry, DEFAULT_RECENT_FILES_RESULT_LIMIT,
+    frequent_folders_dest_path, parse_file_if_exists, recent_files_dest_path,
+    AutomaticDestinations, DestListEntry, DEFAULT_RECENT_FILES_RESULT_LIMIT,
 };
-use crate::error::WincentError;
-use crate::utils::paths_equal;
+use crate::path::paths_equal;
 use crate::{QuickAccess, WincentResult};
 
 /// Position and pin state in a rule-based Frequent Folders query result.
@@ -202,18 +198,9 @@ pub(crate) fn status_for_parsed(
 
 /// Reads both backing files and evaluates the status of `path`.
 pub(crate) fn status_for_path(path: &str) -> WincentResult<QuickAccessStatus> {
-    let recent = load_list(recent_files_dest_path()?)?;
-    let frequent = load_list(frequent_folders_dest_path()?)?;
+    let recent = parse_file_if_exists(recent_files_dest_path()?)?;
+    let frequent = parse_file_if_exists(frequent_folders_dest_path()?)?;
     Ok(status_for_parsed(recent.as_ref(), frequent.as_ref(), path))
-}
-
-/// Parses one backing file, treating a missing file as an empty list.
-fn load_list(path: PathBuf) -> WincentResult<Option<AutomaticDestinations>> {
-    match parse_file(&path) {
-        Ok(parsed) => Ok(Some(parsed)),
-        Err(WincentError::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 #[cfg(test)]
@@ -265,22 +252,6 @@ mod tests {
         assert_eq!(locate(&visible, "c:/recent1.txt"), Some(1));
         assert_eq!(locate(&visible, "C:\\RECENT1.TXT"), Some(1));
         assert_eq!(locate(&visible, "C:\\Recent9.txt"), None);
-    }
-
-    #[test]
-    fn locate_matches_existing_equivalent_paths() -> WincentResult<()> {
-        let directory = tempfile::tempdir()?;
-        let nested = directory.path().join("nested");
-        std::fs::create_dir(&nested)?;
-        let target = directory.path().join("report.txt");
-        std::fs::write(&target, b"status fixture")?;
-        let equivalent = nested.join("..").join("report.txt");
-        let target = target.to_string_lossy();
-        let equivalent = equivalent.to_string_lossy();
-        let entries = vec![destlist_entry_for_test(&target, 1, 0, -1, 1, None)];
-
-        assert_eq!(locate(&entries, &equivalent), Some(0));
-        Ok(())
     }
 
     #[test]

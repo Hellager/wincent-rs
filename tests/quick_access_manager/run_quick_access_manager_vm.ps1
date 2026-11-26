@@ -9,13 +9,18 @@ param(
     [ValidateSet('', 'win10', 'win11')][string]$Platform = '',
     [string]$EvidenceDir = '',
     [string]$EnvFile = '',
+    [switch]$IncludeDestListUnitTests,
     [ValidateRange(1200, 7200)][int]$TimeoutSeconds = 1500
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-if (-not $EnvFile) { $EnvFile = Join-Path $PSScriptRoot '.env' }
+$DefaultEnvFile = Join-Path $RepoRoot '.env'
+if (-not $EnvFile) { $EnvFile = $DefaultEnvFile }
+if ([System.IO.Path]::IsPathRooted($EnvFile) -eq $false) {
+    $EnvFile = Join-Path $RepoRoot $EnvFile
+}
 $settings = @{}
 if (Test-Path -LiteralPath $EnvFile) {
     foreach ($line in Get-Content -LiteralPath $EnvFile) {
@@ -25,6 +30,8 @@ if (Test-Path -LiteralPath $EnvFile) {
         if ($parts.Count -ne 2) { throw 'Invalid .env entry (expected key=value)' }
         $settings[$parts[0].Trim()] = $parts[1].Trim().Trim('"').Trim("'")
     }
+} elseif ($EnvFile -ne $DefaultEnvFile) {
+    throw "environment file not found: $EnvFile"
 }
 function Setting([string]$Name) {
     if ($settings.ContainsKey($Name)) { return [string]$settings[$Name] }
@@ -76,7 +83,7 @@ function Guest-Exists([string]$Path) {
 function Pull-Evidence {
     foreach ($name in @(
         'environment.json', 'checks.tsv', 'result.json', 'final-state.json', 'test.log',
-        'unit-tests.log',
+        'unit-tests.log', 'unit-tests-list.txt', 'unit-tests-count.txt',
         'FAILURE.txt', 'RESTORE_FAILURE.txt', 'ARTIFACT_FAILURE.txt', 'evidence.zip'
     )) {
         if (Guest-Exists "$GuestRoot\$name") {
@@ -144,7 +151,7 @@ try {
         if ($artifacts.Count -ne 1) { throw 'Expected exactly one compiled test executable' }
         $exe = $artifacts[0].executable
         $unitMessages = & cargo test --release --lib --no-run --message-format=json
-        if ($LASTEXITCODE -ne 0) { throw 'Standalone unit test compilation failed' }
+        if ($LASTEXITCODE -ne 0) { throw 'Library unit test compilation failed' }
         $unitArtifacts = @($unitMessages | ForEach-Object { $_ | ConvertFrom-Json } |
             Where-Object { $_.reason -eq 'compiler-artifact' -and
                 $_.target.name -eq 'wincent' -and $_.executable })
@@ -190,14 +197,16 @@ try {
         platform = $Platform
         exe_sha256 = $hostHash
         unit_exe_sha256 = $unitHash
+        include_destlist_unit_tests = [bool]$IncludeDestListUnitTests
         source_commit = $commit
     }
     $config | ConvertTo-Json | Set-Content -LiteralPath "$EvidenceDir\config.json" -Encoding UTF8
     foreach ($pair in @(
         @($exe, "$GuestRoot\quick-access-manager.exe"),
-        @($unitExe, "$GuestRoot\standalone-unit-tests.exe"),
+        @($unitExe, "$GuestRoot\library-unit-tests.exe"),
         @("$PSScriptRoot\vm_quick_access_manager_guest.ps1", "$GuestRoot\guest.ps1"),
         @("$PSScriptRoot\vm_quick_access_manager_start.ps1", "$GuestRoot\start.ps1"),
+        @("$PSScriptRoot\vm_quick_access_manager_tests.ps1", "$GuestRoot\tests.ps1"),
         @("$EvidenceDir\config.json", "$GuestRoot\config.json")
     )) {
         Vm @('copyFileFromHostToGuest', $Vmx, $pair[0], $pair[1]) -Guest | Out-Null

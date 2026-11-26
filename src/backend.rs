@@ -1,27 +1,29 @@
 use crate::{
     destlist::{
-        frequent_folders_dest_path, parse_file, recent_files_dest_path, AutomaticDestinations,
-        DEFAULT_RECENT_FILES_RESULT_LIMIT,
-    },
-    empty,
-    handle::{
-        add_file_to_recent_native, add_to_frequent_folders_with_timeout,
-        remove_from_recent_files_with_timeout, remove_pinned_frequent_folder_with_timeout,
-        remove_unpinned_frequent_folder_with_timeout,
+        frequent_folders_dest_path, parse_file_if_exists, recent_files_dest_path,
+        AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT,
     },
     lock::{MutationPermit, QuickAccessLockTarget},
-    utils::PathType,
+    path::{PathComparisonCache, PathType},
+    shell::{
+        clear,
+        mutation::{
+            add_file_to_recent_native, add_to_frequent_folders_with_timeout,
+            remove_from_recent_files_with_timeout, remove_pinned_frequent_folder_with_timeout,
+            remove_unpinned_frequent_folder_with_timeout,
+        },
+    },
     QuickAccess, WincentResult,
 };
 use std::time::Duration;
 
+/// Owns system mutation admission for every backend mutation operation.
+///
+/// Facade layers may perform validation and membership preflights, but must not
+/// acquire [`MutationPermit`] handles before calling these mutation methods.
 pub(crate) trait QuickAccessBackend: Send + Sync {
-    fn uses_system_mutation_gate(&self) -> bool {
-        false
-    }
-
     fn path_type(&self, path: &str) -> WincentResult<PathType> {
-        crate::utils::detect_path_type(path)
+        crate::path::detect_path_type(path)
     }
 
     fn get_items(&self, qa_type: QuickAccess, timeout: Duration) -> WincentResult<Vec<String>>;
@@ -38,7 +40,17 @@ pub(crate) trait QuickAccessBackend: Send + Sync {
     fn remove_pinned_frequent_folder(&self, path: &str, timeout: Duration) -> WincentResult<()>;
     fn remove_unpinned_frequent_folder(&self, path: &str, timeout: Duration) -> WincentResult<()>;
     fn clear_recent_files(&self, timeout: Duration) -> WincentResult<()>;
-    fn clear_frequent_folders_jumplist(&self, timeout: Duration) -> WincentResult<()>;
+    fn clear_frequent_folders_jumplist(&self) -> WincentResult<()>;
+    fn clear_items(&self, qa_type: QuickAccess, timeout: Duration) -> WincentResult<()> {
+        match qa_type {
+            QuickAccess::RecentFiles => self.clear_recent_files(timeout),
+            QuickAccess::FrequentFolders => self.clear_frequent_folders_jumplist(),
+            QuickAccess::All => clear_all_items(
+                || self.clear_recent_files(timeout),
+                || self.clear_frequent_folders_jumplist(),
+            ),
+        }
+    }
     fn notify_shell_change(&self);
     fn refresh_shell_views(&self, timeout: Duration) -> WincentResult<()>;
 
@@ -48,6 +60,51 @@ pub(crate) trait QuickAccessBackend: Send + Sync {
     }
 }
 
+fn clear_all_items<FRecent, FFrequent>(
+    clear_recent_files: FRecent,
+    clear_frequent_folders: FFrequent,
+) -> WincentResult<()>
+where
+    FRecent: FnOnce() -> WincentResult<()>,
+    FFrequent: FnOnce() -> WincentResult<()>,
+{
+    let mut recent_files_cleared = false;
+    let frequent_folders_cleared;
+    let recent_error = match clear_recent_files() {
+        Ok(()) => {
+            recent_files_cleared = true;
+            None
+        }
+        Err(error) => Some(error),
+    };
+
+    let frequent_error = match clear_frequent_folders() {
+        Ok(()) => {
+            frequent_folders_cleared = true;
+            None
+        }
+        Err(error) => {
+            frequent_folders_cleared = false;
+            Some(error)
+        }
+    };
+
+    let source = match (recent_error, frequent_error) {
+        (Some(recent), Some(frequent)) => crate::WincentError::MultipleErrors {
+            first: Box::new(recent),
+            second: Box::new(frequent),
+        },
+        (Some(error), None) | (None, Some(error)) => error,
+        (None, None) => return Ok(()),
+    };
+
+    Err(crate::WincentError::PartialEmpty {
+        recent_files_cleared,
+        frequent_folders_cleared,
+        source: Box::new(source),
+    })
+}
+
 /// Parses the CFB DestList and applies Explorer's Quick Access UI rules.
 ///
 /// Ordering, metadata filtering, deduplication, and the Recent Files result
@@ -55,23 +112,35 @@ pub(crate) trait QuickAccessBackend: Send + Sync {
 /// from Explorer's Folder Options setting and the attributes serialized in the
 /// numeric Shell Link stream when the item was added.
 pub(crate) fn ui_visible_items(qa_type: QuickAccess) -> WincentResult<Vec<String>> {
-    let (parsed, apply_limit) = match qa_type {
-        QuickAccess::RecentFiles => (parse_file(recent_files_dest_path()?)?, true),
-        QuickAccess::FrequentFolders => (parse_file(frequent_folders_dest_path()?)?, false),
+    match qa_type {
+        QuickAccess::RecentFiles => ui_visible_items_from_path(recent_files_dest_path()?, true),
+        QuickAccess::FrequentFolders => {
+            ui_visible_items_from_path(frequent_folders_dest_path()?, false)
+        }
         QuickAccess::All => {
             let recent = ui_visible_items(QuickAccess::RecentFiles)?;
             let frequent = ui_visible_items(QuickAccess::FrequentFolders)?;
             let mut merged = recent;
+            let mut path_comparisons = PathComparisonCache::default();
             for path in frequent {
                 if !merged
                     .iter()
-                    .any(|existing| crate::utils::paths_equal(existing, &path))
+                    .any(|existing| path_comparisons.paths_equal(existing, &path))
                 {
                     merged.push(path);
                 }
             }
-            return Ok(merged);
+            Ok(merged)
         }
+    }
+}
+
+fn ui_visible_items_from_path(
+    path: impl AsRef<std::path::Path>,
+    apply_limit: bool,
+) -> WincentResult<Vec<String>> {
+    let Some(parsed) = parse_file_if_exists(path)? else {
+        return Ok(Vec::new());
     };
 
     let show_hidden_items = crate::visible::explorer_shows_hidden_items()?;
@@ -97,10 +166,6 @@ fn ui_item_paths(
 pub(crate) struct SystemQuickAccessBackend;
 
 impl QuickAccessBackend for SystemQuickAccessBackend {
-    fn uses_system_mutation_gate(&self) -> bool {
-        true
-    }
-
     /// Reads Quick Access items directly from Explorer's on-disk DestList and
     /// applies the recovered Quick Access UI visibility rules.
     fn get_items(&self, qa_type: QuickAccess, _timeout: Duration) -> WincentResult<Vec<String>> {
@@ -141,20 +206,48 @@ impl QuickAccessBackend for SystemQuickAccessBackend {
 
     fn clear_recent_files(&self, timeout: Duration) -> WincentResult<()> {
         let permit = MutationPermit::acquire_one(QuickAccessLockTarget::RecentFiles)?;
-        empty::empty_recent_files_with_api(timeout, permit)
+        clear::clear_recent_files(timeout, permit)
     }
 
-    fn clear_frequent_folders_jumplist(&self, timeout: Duration) -> WincentResult<()> {
+    fn clear_frequent_folders_jumplist(&self) -> WincentResult<()> {
         let _permit = MutationPermit::acquire_one(QuickAccessLockTarget::FrequentFolders)?;
-        empty::clear_frequent_folders_with_destlist_reset(timeout)
+        clear::clear_frequent_folders_filesystem()
+    }
+
+    fn clear_items(&self, qa_type: QuickAccess, timeout: Duration) -> WincentResult<()> {
+        match qa_type {
+            QuickAccess::RecentFiles => self.clear_recent_files(timeout),
+            QuickAccess::FrequentFolders => self.clear_frequent_folders_jumplist(),
+            QuickAccess::All => {
+                let mut permits = MutationPermit::acquire(QuickAccessLockTarget::All)?.into_iter();
+                let recent_permit = permits.next().ok_or_else(|| {
+                    crate::WincentError::InvalidArgument(
+                        "Quick Access All gate is missing the Recent Files permit".into(),
+                    )
+                })?;
+                let frequent_permit = permits.next().ok_or_else(|| {
+                    crate::WincentError::InvalidArgument(
+                        "Quick Access All gate is missing the Frequent Folders permit".into(),
+                    )
+                })?;
+
+                clear_all_items(
+                    || clear::clear_recent_files(timeout, recent_permit),
+                    || {
+                        let _permit = frequent_permit;
+                        clear::clear_frequent_folders_filesystem()
+                    },
+                )
+            }
+        }
     }
 
     fn notify_shell_change(&self) {
-        crate::utils::notify_shell_change();
+        crate::shell::explorer::notify_shell_change();
     }
 
     fn refresh_shell_views(&self, timeout: Duration) -> WincentResult<()> {
-        crate::utils::refresh_shell_views(timeout)
+        crate::shell::explorer::refresh_shell_views_with_timeout(timeout)
     }
 }
 

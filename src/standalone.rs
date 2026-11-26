@@ -6,8 +6,9 @@
 //! It does not cancel native work already running. Do not automatically retry
 //! a timed-out mutation; inspect the resulting state first.
 //!
-//! Lock functions return owned guards. Keep the guard alive until unlocking,
-//! or drop it to release the lock without cleaning up new Recent shortcuts.
+//! Lock functions return owned guards. Keep the guard alive until unlocking.
+//! Dropping it or calling `unlock` releases the lock without cleaning up new
+//! Recent shortcuts; `unlock_and_cleanup` also removes newly created shortcuts.
 //!
 //! # Examples
 //!
@@ -23,7 +24,7 @@
 //!
 //! let lock = lock_recent_files()?;
 //! // Keep the guard while Recent Files should be locked.
-//! let removed_shortcuts = unlock_recent_files(lock)?;
+//! let report = lock.unlock_and_cleanup()?;
 //! # Ok(())
 //! # }
 //! ```
@@ -32,11 +33,11 @@ use crate::backend::{self, QuickAccessBackend, SystemQuickAccessBackend};
 use crate::destlist::FrequentFolderPinStatus;
 use crate::empty;
 use crate::error::WincentError;
-use crate::lock::{MutationPermit, QuickAccessLock, QuickAccessLockTarget};
-use crate::utils::{paths_equal, PathType};
+use crate::lock::{QuickAccessLock, UnlockReport};
+use crate::path::{path_to_shell_string, PathComparisonCache, PathType};
+use crate::shell::thread::validate_timeout;
 use crate::{QuickAccess, WincentResult};
 use std::fmt;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
@@ -44,6 +45,7 @@ use std::time::Duration;
 ///
 /// Reads persisted data and applies the current Explorer visibility rules,
 /// including the Recent Files result limit. This is not a live window query.
+/// A missing Recent Files backing file returns an empty list.
 ///
 /// # Errors
 ///
@@ -54,7 +56,8 @@ pub fn get_recent_files() -> WincentResult<Vec<String>> {
 
 /// Returns Frequent Folders, including pinned folders, in Explorer query order.
 ///
-/// Uses the same persisted-data filtering as the manager's category query.
+/// Uses the same persisted-data filtering as the manager's category query. A
+/// missing Frequent Folders backing file returns an empty list.
 ///
 /// # Errors
 ///
@@ -75,7 +78,7 @@ pub fn get_frequent_folders() -> WincentResult<Vec<String>> {
 /// I/O or parsing error. Errors other than a missing backing file are not
 /// converted to `false`.
 pub fn is_folder_pinned<P: AsRef<Path>>(path: P) -> WincentResult<bool> {
-    let path = path_string(path.as_ref())?;
+    let path = path_to_shell_string(path.as_ref())?;
     Ok(matches!(
         pin_status(&SystemQuickAccessBackend, &path)?,
         FrequentFolderPinStatus::Pinned
@@ -168,11 +171,31 @@ pub fn remove_from_frequent_folders<P: AsRef<Path>>(
 
 /// An owned Recent Files lock, released when dropped.
 ///
-/// Does not implement `Clone`. Dropping only releases handles; use
-/// [`unlock_recent_files`] to also remove and report newly created shortcuts.
+/// Does not implement `Clone`. Dropping or calling [`RecentFilesLock::unlock`]
+/// only releases handles. Use [`RecentFilesLock::unlock_and_cleanup`] to also
+/// remove and report newly created shortcuts.
 #[must_use = "keep the guard alive to keep Recent Files locked"]
 pub struct RecentFilesLock {
     inner: QuickAccessLock,
+}
+
+impl RecentFilesLock {
+    /// Releases the lock without scanning or deleting Recent shortcuts.
+    pub fn unlock(self) {
+        drop(self);
+    }
+
+    /// Releases the lock and cleans up new shortcuts from the Recent directory.
+    ///
+    /// Cleanup is best-effort. Individual deletion failures are returned in
+    /// [`UnlockReport::cleanup_failures`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the current Recent shortcuts cannot be enumerated.
+    pub fn unlock_and_cleanup(self) -> WincentResult<UnlockReport> {
+        self.inner.unlock_and_cleanup()
+    }
 }
 
 impl fmt::Debug for RecentFilesLock {
@@ -183,11 +206,32 @@ impl fmt::Debug for RecentFilesLock {
 
 /// An owned Frequent Folders lock, released when dropped.
 ///
-/// Does not implement `Clone`. Dropping only releases handles; use
-/// [`unlock_frequent_folders`] to also remove and report newly created shortcuts.
+/// Does not implement `Clone`. Dropping or calling [`FrequentFoldersLock::unlock`]
+/// only releases handles. Use [`FrequentFoldersLock::unlock_and_cleanup`] to also
+/// remove and report newly created shortcuts.
 #[must_use = "keep the guard alive to keep Frequent Folders locked"]
 pub struct FrequentFoldersLock {
     inner: QuickAccessLock,
+}
+
+impl FrequentFoldersLock {
+    /// Releases the lock without scanning or deleting Recent shortcuts.
+    pub fn unlock(self) {
+        drop(self);
+    }
+
+    /// Releases the lock and cleans up new shortcuts from the Recent directory.
+    ///
+    /// The shortcut delta covers the entire Recent directory, not only folder
+    /// shortcuts. Cleanup is best-effort, with individual deletion failures in
+    /// [`UnlockReport::cleanup_failures`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the current Recent shortcuts cannot be enumerated.
+    pub fn unlock_and_cleanup(self) -> WincentResult<UnlockReport> {
+        self.inner.unlock_and_cleanup()
+    }
 }
 
 impl fmt::Debug for FrequentFoldersLock {
@@ -208,7 +252,7 @@ impl fmt::Debug for FrequentFoldersLock {
 /// overlapping locks or in-flight cooperating mutations.
 pub fn lock_recent_files() -> WincentResult<RecentFilesLock> {
     Ok(RecentFilesLock {
-        inner: QuickAccessLock::lock_target(QuickAccessLockTarget::RecentFiles)?,
+        inner: QuickAccessLock::lock_target(QuickAccess::RecentFiles.into())?,
     })
 }
 
@@ -223,33 +267,8 @@ pub fn lock_recent_files() -> WincentResult<RecentFilesLock> {
 /// overlapping locks or in-flight cooperating mutations.
 pub fn lock_frequent_folders() -> WincentResult<FrequentFoldersLock> {
     Ok(FrequentFoldersLock {
-        inner: QuickAccessLock::lock_target(QuickAccessLockTarget::FrequentFolders)?,
+        inner: QuickAccessLock::lock_target(QuickAccess::FrequentFolders.into())?,
     })
-}
-
-/// Consumes a Recent Files guard, removes new Recent `.lnk` files and releases it.
-///
-/// Returns deleted shortcut paths, not target paths or every blocked item.
-/// As with manager unlock, the delta covers the entire Recent directory.
-/// The lock is released even when shortcut enumeration or deletion fails.
-///
-/// # Errors
-///
-/// Returns an error if Recent shortcuts cannot be enumerated or removed.
-pub fn unlock_recent_files(lock: RecentFilesLock) -> WincentResult<Vec<String>> {
-    lock.inner.unlock()
-}
-
-/// Consumes a Frequent Folders guard, removes new Recent `.lnk` files and releases it.
-///
-/// The delta covers the entire Recent directory, not only folder shortcuts.
-/// Returns deleted shortcut paths. The lock is released even on cleanup error.
-///
-/// # Errors
-///
-/// Returns an error if Recent shortcuts cannot be enumerated or removed.
-pub fn unlock_frequent_folders(lock: FrequentFoldersLock) -> WincentResult<Vec<String>> {
-    lock.inner.unlock()
 }
 
 /// Notifies the Shell and refreshes open Quick Access/Home views.
@@ -282,7 +301,9 @@ pub fn empty_recent_files(timeout: Duration) -> WincentResult<()> {
 /// Clears recorded Frequent Folders and their shortcuts, then refreshes views.
 ///
 /// User pins are removed; Windows may recreate default pins. A refresh
-/// failure may be returned after cleanup has already succeeded.
+/// failure may be returned after cleanup has already succeeded. The timeout
+/// bounds only the Explorer refresh; filesystem cleanup is synchronous and
+/// cannot be cancelled through this API.
 ///
 /// # Errors
 ///
@@ -297,32 +318,11 @@ pub fn empty_frequent_folders(timeout: Duration) -> WincentResult<()> {
     )
 }
 
-fn validate_timeout(timeout: Duration) -> WincentResult<()> {
-    if timeout.is_zero() {
-        return Err(WincentError::InvalidArgument(
-            "timeout must be greater than zero".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn path_string(path: &Path) -> WincentResult<String> {
-    if path.as_os_str().is_empty() {
-        return Err(WincentError::invalid_path_reason("Empty path provided"));
-    }
-    Ok(path.to_string_lossy().into_owned())
-}
-
 fn pin_status(
     backend: &dyn QuickAccessBackend,
     path: &str,
 ) -> WincentResult<FrequentFolderPinStatus> {
-    match backend.frequent_folder_pin_status(path) {
-        Err(WincentError::Io(error)) if error.kind() == ErrorKind::NotFound => {
-            Ok(FrequentFolderPinStatus::NotFound)
-        }
-        result => result,
-    }
+    backend.frequent_folder_pin_status(path)
 }
 
 #[derive(Clone, Copy)]
@@ -340,23 +340,12 @@ fn mutate(
     backend: &dyn QuickAccessBackend,
 ) -> WincentResult<()> {
     validate_timeout(timeout)?;
-    let path = path_string(path)?;
-    let (expected, category, target) = match operation {
-        Mutation::AddRecent => (
-            PathType::File,
-            QuickAccess::RecentFiles,
-            QuickAccessLockTarget::All,
-        ),
-        Mutation::RemoveRecent => (
-            PathType::File,
-            QuickAccess::RecentFiles,
-            QuickAccessLockTarget::RecentFiles,
-        ),
-        Mutation::PinFolder | Mutation::RemoveFolder => (
-            PathType::Directory,
-            QuickAccess::FrequentFolders,
-            QuickAccessLockTarget::FrequentFolders,
-        ),
+    let path = path_to_shell_string(path)?;
+    let (expected, category) = match operation {
+        Mutation::AddRecent | Mutation::RemoveRecent => (PathType::File, QuickAccess::RecentFiles),
+        Mutation::PinFolder | Mutation::RemoveFolder => {
+            (PathType::Directory, QuickAccess::FrequentFolders)
+        }
     };
     if backend.path_type(&path)? != expected {
         return Err(WincentError::invalid_path(
@@ -364,13 +353,6 @@ fn mutate(
             format!("Expected a {expected:?} path"),
         ));
     }
-    // Hold admission through preflight too. Native workers retain their own
-    // admission handles if the caller times out, as in the manager workflow.
-    let _admission = backend
-        .uses_system_mutation_gate()
-        .then(|| MutationPermit::acquire(target))
-        .transpose()?;
-
     if matches!(operation, Mutation::PinFolder) {
         if matches!(pin_status(backend, &path)?, FrequentFolderPinStatus::Pinned) {
             return Err(WincentError::already_exists(&path, category));
@@ -378,15 +360,25 @@ fn mutate(
         return backend.add_frequent_folder(&path, timeout);
     }
 
-    let items = match backend.get_items(category, timeout) {
-        Err(WincentError::Io(error))
-            if matches!(operation, Mutation::AddRecent) && error.kind() == ErrorKind::NotFound =>
-        {
-            Vec::new()
-        }
-        result => result?,
-    };
-    let present = items.iter().any(|item| paths_equal(item, &path));
+    if matches!(operation, Mutation::RemoveFolder) {
+        return match pin_status(backend, &path)? {
+            FrequentFolderPinStatus::Pinned => {
+                backend.remove_pinned_frequent_folder(&path, timeout)
+            }
+            FrequentFolderPinStatus::Unpinned => {
+                backend.remove_unpinned_frequent_folder(&path, timeout)
+            }
+            FrequentFolderPinStatus::NotFound => {
+                Err(WincentError::not_in_quick_access(&path, category))
+            }
+        };
+    }
+
+    let items = backend.get_items(category, timeout)?;
+    let mut path_comparisons = PathComparisonCache::default();
+    let present = items
+        .iter()
+        .any(|item| path_comparisons.paths_equal(item, &path));
     if matches!(operation, Mutation::AddRecent) {
         if present {
             return Err(WincentError::already_exists(&path, category));
@@ -399,15 +391,7 @@ fn mutate(
     if matches!(operation, Mutation::RemoveRecent) {
         return backend.remove_recent_file(&path, timeout);
     }
-    match backend.frequent_folder_pin_status(&path)? {
-        FrequentFolderPinStatus::Pinned => backend.remove_pinned_frequent_folder(&path, timeout),
-        FrequentFolderPinStatus::Unpinned => {
-            backend.remove_unpinned_frequent_folder(&path, timeout)
-        }
-        FrequentFolderPinStatus::NotFound => {
-            Err(WincentError::not_in_quick_access(&path, category))
-        }
-    }
+    unreachable!("folder removal is handled before the Recent membership query")
 }
 
 fn empty_category(
@@ -416,15 +400,6 @@ fn empty_category(
     backend: &dyn QuickAccessBackend,
 ) -> WincentResult<()> {
     validate_timeout(timeout)?;
-    let target = match category {
-        QuickAccess::RecentFiles => QuickAccessLockTarget::RecentFiles,
-        QuickAccess::FrequentFolders => QuickAccessLockTarget::FrequentFolders,
-        QuickAccess::All => QuickAccessLockTarget::All,
-    };
-    let _admission = backend
-        .uses_system_mutation_gate()
-        .then(|| MutationPermit::acquire(target))
-        .transpose()?;
     empty::empty_items_with_backend(category, timeout, backend)
 }
 

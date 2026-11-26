@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::error::WincentError;
 use crate::recent_links::delete_recent_links_for_targets;
-use crate::utils::{normalize_path_lightweight, paths_equal};
+use crate::path::{normalize_path_lightweight, paths_equal};
 use crate::{QuickAccess, WincentResult};
 
 use super::parser::{
@@ -259,7 +259,7 @@ impl DestListEditSession {
         })?;
 
         if !deletes.is_empty() {
-            delete_recent_links_for_targets(&deletes, self.timeout).map_err(|source| {
+            delete_recent_links_for_targets(&deletes).map_err(|source| {
                 WincentError::DestListPostCommit {
                     step: "delete_recent_links",
                     source: Box::new(source),
