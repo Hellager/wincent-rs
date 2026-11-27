@@ -271,15 +271,13 @@ fn print_entries(entries: &[DestListEntry]) {
 
 fn print_entry(entry: &DestListEntry) {
     println!(
-        "id={} score={} pin_status={} rank={} count={} hide={:?} ordinary_candidate_hidden={:?} checksum_valid={} path={}",
+        "id={} score={} pin_status={} rank={} count={} hide={:?} path={}",
         entry.entry_id(),
         entry.score(),
         entry.pin_status(),
         entry.rank(),
         entry.count(),
         entry.hide(),
-        entry.ordinary_candidate_hidden(),
-        entry.checksum_valid(),
         entry.path()
     );
 }
