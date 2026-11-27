@@ -92,6 +92,18 @@ fn run(args: Vec<String>) -> WincentResult<()> {
             };
             print_entries(&entries);
         }
+        "contains-path" | "contains-keyword" | "find" => {
+            require_len(&args, 3)?;
+            let category = parse_query_category(&args[1])?;
+            match command {
+                "contains-path" => println!("{}", manager.contains_path(&args[2], category)?),
+                "contains-keyword" => {
+                    println!("{}", manager.contains_keyword(&args[2], category)?);
+                }
+                "find" => print_entries(&manager.find_items_containing(&args[2], category)?),
+                _ => unreachable!("query command already matched"),
+            }
+        }
         "add" => {
             require_len(&args, 3)?;
             print_entry(&manager.add_item(&args[2], parse_category(&args[1])?)?);
@@ -262,6 +274,14 @@ fn parse_category(value: &str) -> WincentResult<QuickAccess> {
     }
 }
 
+fn parse_query_category(value: &str) -> WincentResult<QuickAccess> {
+    if value == "all" {
+        Ok(QuickAccess::All)
+    } else {
+        parse_category(value)
+    }
+}
+
 fn print_entries(entries: &[DestListEntry]) {
     println!("count={}", entries.len());
     for entry in entries {
@@ -329,6 +349,12 @@ DestListManager (recent = files, frequent = folders):
     prints all raw DestList entries.
   ui <recent|frequent>
     prints entries selected by the Explorer UI rules; open views may need a refresh.
+  contains-path <recent|frequent|all> <path>
+    checks exact path membership among raw DestList entries.
+  contains-keyword <recent|frequent|all> <keyword>
+    checks for a case-insensitive substring in raw entries.
+  find <recent|frequent|all> <keyword>
+    prints matching raw DestList entries.
   add <recent|frequent> <path>
   remove <recent|frequent> <path>
   update <recent|frequent> <path> <name=value> [name=value ...]
@@ -354,7 +380,7 @@ Only Windows 10 DestList v4 is writable; v6 is read-only.
 
 fn usage_error<T>() -> WincentResult<T> {
     Err(WincentError::InvalidArgument(
-        "usage: advanced <items|ui|add|remove|update|empty|edit|clear> ... (see --help)"
+        "usage: advanced <items|ui|contains-path|contains-keyword|find|add|remove|update|empty|edit|clear> ... (see --help)"
             .to_string(),
     ))
 }
@@ -387,5 +413,27 @@ mod tests {
     fn split_command_line_rejects_unterminated_quote() {
         let error = split_command_line(r#"edit recent "D:\Temp"#).expect_err("unclosed quote");
         assert!(matches!(error, WincentError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn query_categories_support_all_without_enabling_all_for_writes() {
+        assert_eq!(
+            parse_query_category("recent").unwrap(),
+            QuickAccess::RecentFiles
+        );
+        assert_eq!(
+            parse_query_category("frequent").unwrap(),
+            QuickAccess::FrequentFolders
+        );
+        assert_eq!(parse_query_category("all").unwrap(), QuickAccess::All);
+        assert!(parse_category("all").is_err());
+    }
+
+    #[test]
+    fn queries_reject_missing_or_invalid_categories_before_reading() {
+        for command in ["contains-path", "contains-keyword", "find"] {
+            assert!(run(vec![command.into(), "recent".into()]).is_err());
+            assert!(run(vec![command.into(), "invalid".into(), "needle".into()]).is_err());
+        }
     }
 }
