@@ -398,7 +398,7 @@ mod tests {
 
         assert_eq!(staged.len(), 1);
         assert_eq!(staged[0].score(), 9.0);
-        assert_eq!(staged[0].reserved_78(), Some(7));
+        assert_eq!(staged[0].hide(), Some(7));
         assert_eq!(fs::read(path).map_err(WincentError::Io)?, original);
         edit.discard();
         Ok(())

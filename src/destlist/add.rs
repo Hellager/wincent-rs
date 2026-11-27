@@ -184,7 +184,11 @@ fn next_entry_id(parsed: &AutomaticDestinations) -> WincentResult<u64> {
         )
         .checked_add(1)
         .ok_or_else(|| WincentError::DestListParse("entry id overflow".to_string()))?;
-    while parsed.cfb_info().stream(&format!("{id:x}")).is_some() {
+    while parsed
+        .cfb_info()
+        .stream(&format!("{:x}", id as u32))
+        .is_some()
+    {
         id = id
             .checked_add(1)
             .ok_or_else(|| WincentError::DestListParse("entry id overflow".to_string()))?;
@@ -241,7 +245,7 @@ fn build_destlist_v4(
         }
         old_dest.to_vec()
     };
-    let stream_name = format!("{entry_id:x}");
+    let stream_name = format!("{:x}", entry_id as u32);
     let path_bytes: Vec<u8> = target.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut entry = vec![0u8; ENTRY_FIXED_LEN + path_bytes.len() + 4];
     let tracker = tracker_offset(numeric_stream).ok_or_else(|| {
@@ -300,7 +304,7 @@ fn build_destlist_v4(
 
     if kind == DestListKind::FrequentFolders {
         for existing in entries {
-            let rank = existing.recent_rank();
+            let rank = existing.rank();
             write_i32(
                 &mut adjusted,
                 existing.entry_offset() + 0x70,
@@ -676,6 +680,24 @@ mod tests {
         assert_eq!(read_u32(&dest, ENTRY_COUNT_OFFSET)?, 1);
         assert_eq!(read_u64(&dest, LAST_ENTRY_ID_OFFSET)?, 1);
         assert_eq!(read_u64(&dest, ACTION_COUNT_OFFSET)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn high_entry_id_keeps_full_value_but_uses_low_bits_for_stream() -> WincentResult<()> {
+        let entry_id = 0x0000_0001_0000_0007;
+        let (dest, stream_name) = build_destlist_v4(
+            &[],
+            &empty_destlist(0.0, 0),
+            "C:\\Work\\report.txt",
+            &shell_link_with_tracker(),
+            DestListKind::RecentFiles,
+            entry_id,
+        )?;
+
+        assert_eq!(stream_name, "7");
+        assert_eq!(read_u64(&dest, LAST_ENTRY_ID_OFFSET)?, entry_id);
+        assert_eq!(read_u64(&dest, DEST_LIST_HEADER_LEN + 0x58)?, entry_id);
         Ok(())
     }
 

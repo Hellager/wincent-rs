@@ -66,12 +66,12 @@ pub struct DestListRuleSet {
     pub dedupe_windows_paths: bool,
     /// Keeps the best Jump List backing file as a Recent Files candidate.
     pub keep_jump_list_backing_file: bool,
-    /// Minimum \`access_count\` for an unpinned Frequent Folders entry.
+    /// Minimum \`count\` for an unpinned Frequent Folders entry.
     pub frequent_min_access_count: u32,
     /// Maximum number of unpinned Frequent Folders entries returned before
     /// pinned entries are prepended.
     pub frequent_normal_slots: i32,
-    /// Sorts Frequent Folders candidates by \`recent_rank\` ascending, then
+    /// Sorts Frequent Folders candidates by \`rank\` ascending, then
     /// newest interaction first, then highest entry number first.
     pub frequent_sort_by_rank: bool,
 }
@@ -707,12 +707,11 @@ pub struct DestListEntry {
     pub(crate) checksum: i64,
     /// Whether the stored CRC-64 matches the first 0x70 entry bytes.
     pub(crate) checksum_valid: bool,
-    /// Full Explorer entry id at entry offset `0x58`.
+    /// Full 64-bit Explorer entry id at entry offset `0x58`.
+    ///
+    /// Observed Windows 10 v4 queries use its low 32 bits for the numeric
+    /// stream name; the role of its high 32 bits remains unconfirmed.
     pub(crate) entry_id: u64,
-    /// Low 32 bits of [`DestListEntry::entry_id`].
-    pub(crate) entry_number: u32,
-    /// High 32 bits of [`DestListEntry::entry_id`].
-    pub(crate) entry_number_unknown: u32,
     /// Hostname recorded in the DestList entry.
     pub(crate) hostname: String,
     /// Volume Droid GUID.
@@ -743,39 +742,33 @@ pub struct DestListEntry {
     pub(crate) pin_status: i32,
     /// Pin order when the entry is pinned, if known.
     pub(crate) pin_order: Option<i32>,
-    /// Compatibility alias for [`DestListEntry::recent_rank`].
-    pub(crate) rank: i32,
     /// Raw rank at entry offset `0x70`.
     ///
     /// It is commonly `-1` in the Recent Files list and is actively updated
     /// as a sort rank in the Frequent Folders list.
-    pub(crate) recent_rank: i32,
-    /// Compatibility alias for [`DestListEntry::access_count`].
-    pub(crate) count: u32,
+    pub(crate) rank: i32,
     /// Access count reported by the DestList entry.
     ///
     /// In observed Windows 10 v4 Recent Files, a value of `0` does not hide an
     /// otherwise valid entry. Frequent Folders applies an access-count
     /// threshold to unpinned entries.
-    pub(crate) access_count: u32,
+    pub(crate) count: u32,
     /// Explorer score value reported by the DestList entry. Frequent Folders
     /// may recompute this value for every entry after one folder is accessed.
     /// A negative score invalidates the complete observed Windows 10 v4 query
     /// result; non-negative values do not independently control visibility.
     pub(crate) score: f32,
-    /// Compatibility alias for [`DestListEntry::last_interaction_filetime`].
-    pub(crate) last_access_filetime: Option<u64>,
     /// Last interaction timestamp as a raw Windows FILETIME value.
-    pub(crate) last_interaction_filetime: Option<u64>,
+    pub(crate) last_access_filetime: Option<u64>,
     /// Serialized property-store size when present.
     pub(crate) sps_size: Option<u32>,
-    /// Reserved field at entry offset `0x78` for v4/v6.
+    /// Field at entry offset `0x78` for v4/v6.
     ///
     /// In observed Windows 10 v4, a nonzero value hides Recent Files and
     /// unpinned Frequent Folders candidates. Pinned Frequent entries bypass
     /// this field check in both build 17763.1 and build 19045.6466. Its meaning
     /// in other DestList versions remains unconfirmed.
-    pub(crate) reserved_78: Option<u32>,
+    pub(crate) hide: Option<u32>,
     /// Reserved field at entry offset `0x7c` for v4/v6.
     pub(crate) reserved_7c: Option<u32>,
     /// Path candidates observed while resolving this entry.
@@ -820,22 +813,13 @@ impl DestListEntry {
         self.checksum_valid
     }
 
-    /// Full Explorer entry id at entry offset `0x58`.
+    /// Full 64-bit Explorer entry id at entry offset `0x58`.
+    ///
+    /// Observed Windows 10 v4 queries use its low 32 bits for the numeric
+    /// stream name; the role of its high 32 bits remains unconfirmed.
     #[must_use]
     pub fn entry_id(&self) -> u64 {
         self.entry_id
-    }
-
-    /// Low 32 bits of [`DestListEntry::entry_id`].
-    #[must_use]
-    pub fn entry_number(&self) -> u32 {
-        self.entry_number
-    }
-
-    /// High 32 bits of [`DestListEntry::entry_id`].
-    #[must_use]
-    pub fn entry_number_unknown(&self) -> u32 {
-        self.entry_number_unknown
     }
 
     /// Hostname recorded in the DestList entry.
@@ -918,31 +902,13 @@ impl DestListEntry {
         self.pin_order.is_some()
     }
 
-    /// Compatibility alias for [`DestListEntry::recent_rank`].
-    #[must_use]
-    pub fn rank(&self) -> i32 {
-        self.rank
-    }
-
     /// Raw rank at entry offset `0x70`.
     ///
     /// It is commonly `-1` in the Recent Files list and is actively updated
     /// as a sort rank in the Frequent Folders list.
     #[must_use]
-    pub fn recent_rank(&self) -> i32 {
-        self.recent_rank
-    }
-
-    /// Compatibility alias for [`DestListEntry::access_count`].
-    ///
-    /// In observed Windows 10 v4 Recent Files, a value of `0` does not hide an
-    /// entry by itself; the 2026-10-14 field matrix changed it to `0` and `100`
-    /// with no visibility or ordering change. It does matter for unpinned
-    /// Frequent Folders entries, which need at least
-    /// [`FREQUENT_FOLDERS_MIN_ACCESS_COUNT`].
-    #[must_use]
-    pub fn count(&self) -> u32 {
-        self.count
+    pub fn rank(&self) -> i32 {
+        self.rank
     }
 
     /// Access count reported by the DestList entry.
@@ -954,8 +920,8 @@ impl DestListEntry {
     /// from returning the entry. Frequent Folders is different: an unpinned
     /// entry needs at least [`FREQUENT_FOLDERS_MIN_ACCESS_COUNT`].
     #[must_use]
-    pub fn access_count(&self) -> u32 {
-        self.access_count
+    pub fn count(&self) -> u32 {
+        self.count
     }
 
     /// Explorer score value reported by the DestList entry. Frequent Folders
@@ -967,16 +933,10 @@ impl DestListEntry {
         self.score
     }
 
-    /// Compatibility alias for [`DestListEntry::last_interaction_filetime`].
+    /// Last interaction timestamp as a raw Windows FILETIME value.
     #[must_use]
     pub fn last_access_filetime(&self) -> Option<u64> {
         self.last_access_filetime
-    }
-
-    /// Last interaction timestamp as a raw Windows FILETIME value.
-    #[must_use]
-    pub fn last_interaction_filetime(&self) -> Option<u64> {
-        self.last_interaction_filetime
     }
 
     /// Serialized property-store size when present.
@@ -985,7 +945,7 @@ impl DestListEntry {
         self.sps_size
     }
 
-    /// Reserved field at entry offset `0x78` for v4/v6.
+    /// Field at entry offset `0x78` for v4/v6.
     ///
     /// Windows 10 v4 experiments independently varied this field and confirmed
     /// that `0` leaves an ordinary Recent or unpinned Frequent candidate
@@ -994,13 +954,13 @@ impl DestListEntry {
     /// not a complete UI visibility field. Its meaning in other DestList
     /// versions is unconfirmed.
     #[must_use]
-    pub fn reserved_78(&self) -> Option<u32> {
-        self.reserved_78
+    pub fn hide(&self) -> Option<u32> {
+        self.hide
     }
 
     /// Returns the observed Windows 10 v4 ordinary-candidate hidden state.
     ///
-    /// `Some(true)` means `reserved_78` is nonzero and filters an ordinary
+    /// `Some(true)` means `hide` is nonzero and filters an ordinary
     /// Recent or unpinned Frequent candidate. `Some(false)` means this field
     /// does not filter that candidate. This is not a complete UI visibility
     /// result: pinned Frequent entries bypass this field, while invalid
@@ -1009,7 +969,7 @@ impl DestListEntry {
     /// independently affect the final result.
     #[must_use]
     pub fn ordinary_candidate_hidden(&self) -> Option<bool> {
-        self.reserved_78.map(|value| value != 0)
+        self.hide.map(|value| value != 0)
     }
 
     /// Reserved field at entry offset `0x7c` for v4/v6.
@@ -1166,15 +1126,13 @@ fn frequent_folder_entries_v6(
     let mut normal: Vec<_> = entries
         .iter()
         .filter(|entry| {
-            entry.pin_order.is_none()
-                && entry.recent_rank >= 0
-                && entry.recent_rank < rules.frequent_normal_slots
+            entry.pin_order.is_none() && entry.rank >= 0 && entry.rank < rules.frequent_normal_slots
         })
         .cloned()
         .collect();
     // Windows 11 v6 stores lower-ranked normal entries later in the raw list;
     // the observed Quick Access order is the reverse rank order.
-    normal.sort_by_key(|entry| std::cmp::Reverse(entry.recent_rank));
+    normal.sort_by_key(|entry| std::cmp::Reverse(entry.rank));
     if rules.dedupe_windows_paths {
         normal.retain(|entry| used_paths.insert(visible_entry_path_key(&entry.path)));
     }
@@ -1254,21 +1212,17 @@ fn frequent_folder_entries_v4(
         .filter(|entry| {
             entry.pin_order.is_none()
                 && entry_is_v4_visible(entry, rules)
-                && entry.access_count >= rules.frequent_min_access_count
-                && entry.recent_rank >= 0
+                && entry.count >= rules.frequent_min_access_count
+                && entry.rank >= 0
         })
         .cloned()
         .collect();
     if rules.frequent_sort_by_rank {
         frequent_candidates.sort_by(|left, right| {
-            left.recent_rank
-                .cmp(&right.recent_rank)
-                .then_with(|| {
-                    right
-                        .last_interaction_filetime
-                        .cmp(&left.last_interaction_filetime)
-                })
-                .then_with(|| right.entry_number.cmp(&left.entry_number))
+            left.rank
+                .cmp(&right.rank)
+                .then_with(|| right.last_access_filetime.cmp(&left.last_access_filetime))
+                .then_with(|| (right.entry_id as u32).cmp(&(left.entry_id as u32)))
         });
     }
     if rules.dedupe_windows_paths {
@@ -1305,13 +1259,10 @@ fn recent_file_entries_v4(
     }
 
     if let Some(best_backing_file) = jump_list_backing_files.into_iter().max_by(|left, right| {
-        left.access_count
-            .cmp(&right.access_count)
-            .then_with(|| {
-                left.last_interaction_filetime
-                    .cmp(&right.last_interaction_filetime)
-            })
-            .then_with(|| left.entry_number.cmp(&right.entry_number))
+        left.count
+            .cmp(&right.count)
+            .then_with(|| left.last_access_filetime.cmp(&right.last_access_filetime))
+            .then_with(|| (left.entry_id as u32).cmp(&(right.entry_id as u32)))
     }) {
         if used_paths.insert(visible_entry_path_key(&best_backing_file.path)) {
             visible.push(best_backing_file);
@@ -1322,7 +1273,7 @@ fn recent_file_entries_v4(
 }
 
 fn entry_is_v4_visible(entry: &DestListEntry, rules: &DestListRuleSet) -> bool {
-    !rules.hide_entries_with_reserved_78 || entry.reserved_78.unwrap_or(0) == 0
+    !rules.hide_entries_with_reserved_78 || entry.hide.unwrap_or(0) == 0
 }
 
 fn is_automatic_destinations_path(path: &str) -> bool {
@@ -1608,14 +1559,12 @@ fn parse_dest_list_entry_v4_or_v6(
     }
 
     let entry_id = read_u64(dest_list, offset + 0x58)?;
-    let entry_number = entry_id as u32;
-    let entry_number_unknown = (entry_id >> 32) as u32;
     let score = f32::from_bits(read_u32(dest_list, offset + 0x60)?);
-    let last_interaction_filetime = read_u64(dest_list, offset + 0x64).ok();
+    let last_access_filetime = read_u64(dest_list, offset + 0x64).ok();
     let pin_status = read_i32(dest_list, offset + 0x6c)?;
-    let recent_rank = read_i32(dest_list, offset + 0x70)?;
-    let access_count = read_u32(dest_list, offset + 0x74)?;
-    let reserved_78 = read_u32(dest_list, offset + 0x78)?;
+    let rank = read_i32(dest_list, offset + 0x70)?;
+    let count = read_u32(dest_list, offset + 0x74)?;
+    let hide = read_u32(dest_list, offset + 0x78)?;
     let reserved_7c = read_u32(dest_list, offset + 0x7c)?;
     let path_chars = read_u16(dest_list, offset + 0x80)? as usize;
     let path_start = offset + 0x82;
@@ -1642,16 +1591,14 @@ fn parse_dest_list_entry_v4_or_v6(
         entry_end - offset,
         mru_position,
         entry_id,
-        entry_number,
-        entry_number_unknown,
         &dest_list[path_start..path_end],
         pin_status,
-        recent_rank,
-        access_count,
+        rank,
+        count,
         score,
-        last_interaction_filetime,
+        last_access_filetime,
         Some(sps_size),
-        Some(reserved_78),
+        Some(hide),
         Some(reserved_7c),
     )))
 }
@@ -1664,20 +1611,18 @@ fn build_entry(
     entry_len: usize,
     mru_position: usize,
     entry_id: u64,
-    entry_number: u32,
-    entry_number_unknown: u32,
     raw_path_bytes: &[u8],
     pin_status: i32,
-    recent_rank: i32,
-    access_count: u32,
+    rank: i32,
+    count: u32,
     score: f32,
-    last_interaction_filetime: Option<u64>,
+    last_access_filetime: Option<u64>,
     sps_size: Option<u32>,
-    reserved_78: Option<u32>,
+    hide: Option<u32>,
     reserved_7c: Option<u32>,
 ) -> DestListEntry {
     let raw_path = decode_utf16_lossy(raw_path_bytes);
-    let stream_name = format!("{entry_number:x}");
+    let stream_name = format!("{:x}", entry_id as u32);
     let mut resolved = resolve_path(cfb, &stream_name, &raw_path);
     let checksum = read_u64(dest_list, entry_offset).unwrap_or_default();
     let checksum_valid = entry_checksum(dest_list, entry_offset) == Some(checksum);
@@ -1695,8 +1640,6 @@ fn build_entry(
         checksum: checksum as i64,
         checksum_valid,
         entry_id,
-        entry_number,
-        entry_number_unknown,
         hostname: decode_hostname(&dest_list[entry_offset + 0x48..entry_offset + 0x58]),
         volume_droid: format_guid_from_le_bytes(
             &dest_list[entry_offset + 0x08..entry_offset + 0x18],
@@ -1714,15 +1657,12 @@ fn build_entry(
         path: resolved.best_path,
         pin_status,
         pin_order: (pin_status >= 0).then_some(pin_status),
-        rank: recent_rank,
-        recent_rank,
-        count: access_count,
-        access_count,
+        rank,
+        count,
         score,
-        last_access_filetime: last_interaction_filetime,
-        last_interaction_filetime,
+        last_access_filetime,
         sps_size,
-        reserved_78,
+        hide,
         reserved_7c,
         path_sources: resolved.path_sources,
         warnings: resolved.warnings,
@@ -2278,14 +2218,14 @@ mod tests {
 
         let entry = &dest.entries()[0];
         assert_eq!(entry.entry_id(), 0x0000_0063_0000_002a);
-        assert_eq!(entry.entry_number(), 42);
-        assert_eq!(entry.entry_number_unknown(), 99);
+        assert_eq!(entry.entry_id() as u32, 42);
+        assert_eq!(entry.entry_id() >> 32, 99);
         assert_eq!(entry.stream_name(), "2a");
         assert_eq!(entry.checksum(), -7);
         assert_eq!(entry.hostname(), "HOST");
         assert_eq!(entry.volume_droid(), "33221100-5544-7766-8899-aabbccddeeff");
         assert_eq!(entry.file_droid_mac(), "aa:bb:cc:dd:ee:01");
-        assert_eq!(entry.reserved_78(), Some(0x1111_2222));
+        assert_eq!(entry.hide(), Some(0x1111_2222));
         assert_eq!(entry.reserved_7c(), Some(0x3333_4444));
     }
 
@@ -2406,7 +2346,7 @@ mod tests {
     #[test]
     fn frequent_v4_pinned_entry_bypasses_reserved_78_filter() {
         let mut pinned = destlist_entry_for_test("C:\\Pinned", 1, 1, 0, 3, Some(0));
-        pinned.reserved_78 = Some(1);
+        pinned.hide = Some(1);
 
         assert_eq!(pinned.ordinary_candidate_hidden(), Some(true));
 
@@ -2422,7 +2362,7 @@ mod tests {
     #[test]
     fn frequent_v4_unpinned_entry_uses_reserved_78_filter() {
         let mut hidden = destlist_entry_for_test("C:\\Hidden", 1, 1, 0, 3, None);
-        hidden.reserved_78 = Some(1);
+        hidden.hide = Some(1);
 
         assert_eq!(hidden.ordinary_candidate_hidden(), Some(true));
 
@@ -2436,7 +2376,7 @@ mod tests {
     #[test]
     fn recent_v4_entry_uses_reserved_78_filter() {
         let mut hidden = destlist_entry_for_test("C:\\Hidden.txt", 1, 1, -1, 1, None);
-        hidden.reserved_78 = Some(1);
+        hidden.hide = Some(1);
 
         assert_eq!(hidden.ordinary_candidate_hidden(), Some(true));
 
@@ -2450,7 +2390,7 @@ mod tests {
     #[test]
     fn visible_entries_v4_recent_files_skips_hidden_and_dedupes() {
         let mut hidden = destlist_entry_for_test("C:\\Hidden.txt", 1, 1, 0, 0, None);
-        hidden.reserved_78 = Some(1);
+        hidden.hide = Some(1);
         let entries = vec![
             hidden,
             destlist_entry_for_test("C:\\Report.txt", 2, 2, 0, 1, None),
@@ -2475,7 +2415,7 @@ mod tests {
     #[test]
     fn recent_v4_visibility_uses_reserved_flag_and_score_not_access_count() {
         let mut hidden = destlist_entry_for_test("C:\\Hidden.txt", 1, 1, 0, 10, None);
-        hidden.reserved_78 = Some(1);
+        hidden.hide = Some(1);
         let mut zero_count = destlist_entry_for_test("C:\\Zero.txt", 2, 2, 0, 0, None);
         zero_count.score = 1.0;
         let visible = visible_entries_for_kind(
@@ -2523,9 +2463,9 @@ mod tests {
 
         assert_eq!(visible.len(), 24);
         assert_eq!(shell.len(), DEFAULT_RECENT_FILES_RESULT_LIMIT);
-        assert_eq!(shell[0].entry_number(), 1);
-        assert_eq!(shell[19].entry_number(), 20);
-        assert!(!visible.iter().any(|entry| entry.entry_number() == 25));
+        assert_eq!(shell[0].entry_id() as u32, 1);
+        assert_eq!(shell[19].entry_id() as u32, 20);
+        assert!(!visible.iter().any(|entry| entry.entry_id() as u32 == 25));
     }
 
     #[test]

@@ -184,8 +184,8 @@ fn mutable_entries(
                 raw_path_key: normalize_path_lightweight(entry.raw_path()),
                 score: entry.score(),
                 pin_status: entry.pin_status(),
-                rank: entry.recent_rank(),
-                access_count: entry.access_count(),
+                rank: entry.rank(),
+                access_count: entry.count(),
                 bytes,
             })
         })
@@ -436,7 +436,7 @@ fn validate_rewritten(
                     original.entry_id()
                 ))
             })?;
-        if current.last_interaction_filetime() != original.last_interaction_filetime() {
+        if current.last_access_filetime() != original.last_access_filetime() {
             return Err(WincentError::DestListParse(
                 "direct update changed last-interaction time".to_string(),
             ));
@@ -463,21 +463,21 @@ fn validate_rewritten(
         }
     }
     if let Some(rank) = update.rank_value() {
-        if target.recent_rank() != rank {
+        if target.rank() != rank {
             return Err(WincentError::DestListParse(
                 "updated target rank did not persist".to_string(),
             ));
         }
     }
     if let Some(access_count) = update.access_count_value() {
-        if target.access_count() != access_count {
+        if target.count() != access_count {
             return Err(WincentError::DestListParse(
                 "updated target access count did not persist".to_string(),
             ));
         }
     }
     if let Some(reserved_78) = update.reserved_78_value() {
-        if target.reserved_78() != Some(reserved_78) {
+        if target.hide() != Some(reserved_78) {
             return Err(WincentError::DestListParse(
                 "updated target reserved_78 did not persist".to_string(),
             ));
@@ -565,9 +565,9 @@ mod tests {
         let entries = parsed.dest_list().entries();
 
         assert_eq!(entries[0].entry_id(), 2);
-        assert_eq!(entries[0].reserved_78(), Some(1));
+        assert_eq!(entries[0].hide(), Some(1));
         assert_eq!(entries[0].score(), 2.0);
-        assert_eq!(entries[0].last_interaction_filetime(), Some(200));
+        assert_eq!(entries[0].last_access_filetime(), Some(200));
         assert!(parsed.cfb_info().stream("2").is_some());
         Ok(())
     }
@@ -592,8 +592,8 @@ mod tests {
         assert_eq!(parsed.dest_list().pinned_entry_count(), 2);
         assert_eq!(target.pin_order(), Some(0));
         assert_eq!(target.score(), 3.0);
-        assert_eq!(target.last_interaction_filetime(), Some(200));
-        assert_eq!(target.access_count(), 3);
+        assert_eq!(target.last_access_filetime(), Some(200));
+        assert_eq!(target.count(), 3);
         Ok(())
     }
 
@@ -617,10 +617,10 @@ mod tests {
         assert_eq!(parsed.dest_list().declared_entry_count(), 2);
         assert_eq!(parsed.dest_list().pinned_entry_count(), 0);
         assert!(!target.is_pinned());
-        assert_eq!(target.recent_rank(), 1);
-        assert_eq!(target.access_count(), 0);
+        assert_eq!(target.rank(), 1);
+        assert_eq!(target.count(), 0);
         assert_eq!(target.score(), 0.0);
-        assert_eq!(target.last_interaction_filetime(), Some(0));
+        assert_eq!(target.last_access_filetime(), Some(0));
         assert!(parsed.cfb_info().stream("1").is_some());
         Ok(())
     }
@@ -642,7 +642,7 @@ mod tests {
         let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
         let target = entry_by_id(parsed.dest_list().entries(), 1);
 
-        assert_eq!(target.reserved_78(), Some(7));
+        assert_eq!(target.hide(), Some(7));
         Ok(())
     }
 
@@ -666,7 +666,7 @@ mod tests {
         let target = entry_by_id(parsed.dest_list().entries(), 1);
 
         assert!(!target.is_pinned());
-        assert_eq!(target.reserved_78(), Some(1));
+        assert_eq!(target.hide(), Some(1));
         assert!(parsed.cfb_info().stream("1").is_some());
         Ok(())
     }
@@ -690,11 +690,11 @@ mod tests {
         let entries = parsed.dest_list().entries();
 
         assert_eq!(entries[1].entry_id(), 3);
-        assert_eq!(entries[1].recent_rank(), 0);
+        assert_eq!(entries[1].rank(), 0);
         assert_eq!(entries[2].entry_id(), 2);
-        assert_eq!(entries[2].recent_rank(), 1);
+        assert_eq!(entries[2].rank(), 1);
         assert_eq!(entries[1].score(), 3.0);
-        assert_eq!(entries[1].last_interaction_filetime(), Some(300));
+        assert_eq!(entries[1].last_access_filetime(), Some(300));
         Ok(())
     }
 

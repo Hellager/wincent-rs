@@ -56,7 +56,7 @@ pub(super) fn rewrite_cfb_bytes(
             stream_name: entry.stream_name().to_string(),
             pinned: entry.is_pinned(),
             pin_order: entry.pin_order(),
-            rank: entry.recent_rank(),
+            rank: entry.rank(),
             score: entry.score(),
         })
         .collect();
@@ -229,14 +229,14 @@ fn compact_frequent_ordering(
     }) {
         let rank_shift = removed
             .iter()
-            .filter(|removed| removed.rank < entry.recent_rank())
+            .filter(|removed| removed.rank < entry.rank())
             .count();
         let rank_shift = i32::try_from(rank_shift)
             .map_err(|_| WincentError::DestListParse("rank shift overflow".to_string()))?;
         write_i32_at(
             dest_bytes,
             entry.entry_offset() + 0x70,
-            entry.recent_rank() - rank_shift,
+            entry.rank() - rank_shift,
         )?;
 
         if let Some(pin_order) = entry.pin_order() {

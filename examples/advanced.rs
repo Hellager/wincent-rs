@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
@@ -9,18 +10,77 @@ use wincent::error::WincentError;
 use wincent::{QuickAccess, WincentResult};
 
 fn main() {
-    if let Err(error) = run(env::args().skip(1).collect()) {
-        eprintln!("error: {error}");
+    let args: Vec<String> = env::args().skip(1).collect();
+    let result = if args.is_empty() {
+        interactive_loop()
+    } else {
+        run(args)
+    };
+
+    if let Err(error) = result {
+        print_error(&error);
         std::process::exit(1);
     }
 }
 
-fn run(args: Vec<String>) -> WincentResult<()> {
-    let manager = DestListManager::new();
-    let Some(command) = args.first().map(String::as_str) else {
-        return usage_error();
-    };
+fn interactive_loop() -> WincentResult<()> {
+    println!("wincent advanced DestList example CLI");
+    println!("Type `help` to list commands, `exit` or `quit` to leave.");
 
+    loop {
+        print!("destlist> ");
+        io::stdout().flush().map_err(WincentError::Io)?;
+
+        let mut line = String::new();
+        let bytes = io::stdin().read_line(&mut line).map_err(WincentError::Io)?;
+        if bytes == 0 {
+            println!();
+            return Ok(());
+        }
+
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if matches!(line, "exit" | "quit") {
+            return Ok(());
+        }
+
+        let args = match split_command_line(line) {
+            Ok(args) => args,
+            Err(error) => {
+                print_error(&error);
+                continue;
+            }
+        };
+
+        if args.is_empty() {
+            continue;
+        }
+
+        if let Err(error) = run(args) {
+            print_error(&error);
+        }
+    }
+}
+
+fn run(args: Vec<String>) -> WincentResult<()> {
+    let Some(command) = args.first().map(String::as_str) else {
+        print_help();
+        return Ok(());
+    };
+    if matches!(command, "help" | "--help" | "-h") {
+        print_help();
+        return Ok(());
+    }
+    if command == "clear" {
+        if args.len() != 1 {
+            return usage_error();
+        }
+        return clear_screen();
+    }
+
+    let manager = DestListManager::new();
     match command {
         "items" | "ui" => {
             require_len(&args, 2)?;
@@ -62,6 +122,47 @@ fn run(args: Vec<String>) -> WincentResult<()> {
         _ => return usage_error(),
     }
     Ok(())
+}
+
+fn split_command_line(line: &str) -> WincentResult<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+
+    for ch in line.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => current.push(c),
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            (None, c) => current.push(c),
+        }
+    }
+
+    if let Some(q) = quote {
+        return Err(WincentError::InvalidArgument(format!(
+            "unterminated quote: {q}"
+        )));
+    }
+
+    if !current.is_empty() {
+        args.push(current);
+    }
+
+    Ok(args)
+}
+
+fn print_error(error: &WincentError) {
+    eprintln!("error: {error}");
+}
+
+fn clear_screen() -> WincentResult<()> {
+    print!("\x1b[2J\x1b[H");
+    io::stdout().flush().map_err(WincentError::Io)
 }
 
 fn run_edit_script(
@@ -139,8 +240,8 @@ fn parse_update_strs(fields: &[&str]) -> WincentResult<DestListItemUpdate> {
                 })?),
                 "pin_status" => update.with_pin_status(parse_i32(value, name)?),
                 "rank" => update.with_rank(parse_i32(value, name)?),
-                "access_count" => update.with_access_count(parse_u32(value, name)?),
-                "reserved_78" => update.with_reserved_78(parse_u32(value, name)?),
+                "count" => update.with_access_count(parse_u32(value, name)?),
+                "hide" => update.with_reserved_78(parse_u32(value, name)?),
                 _ => {
                     return Err(WincentError::InvalidArgument(format!(
                         "unknown update field: {name}"
@@ -170,13 +271,13 @@ fn print_entries(entries: &[DestListEntry]) {
 
 fn print_entry(entry: &DestListEntry) {
     println!(
-        "id={} score={} pin_status={} rank={} access_count={} reserved_78={:?} ordinary_candidate_hidden={:?} checksum_valid={} path={}",
+        "id={} score={} pin_status={} rank={} count={} hide={:?} ordinary_candidate_hidden={:?} checksum_valid={} path={}",
         entry.entry_id(),
         entry.score(),
         entry.pin_status(),
-        entry.recent_rank(),
-        entry.access_count(),
-        entry.reserved_78(),
+        entry.rank(),
+        entry.count(),
+        entry.hide(),
         entry.ordinary_candidate_hidden(),
         entry.checksum_valid(),
         entry.path()
@@ -209,8 +310,84 @@ fn parse_u64(value: &str, name: &str) -> WincentResult<u64> {
         .map_err(|_| WincentError::InvalidArgument(format!("invalid {name}: {value}")))
 }
 
+fn print_help() {
+    println!(
+        r#"wincent advanced DestList example
+
+Usage:
+  cargo run --example advanced
+  cargo run --example advanced -- <command> [args]
+  cargo run --example advanced -- --help
+
+Interactive:
+  help
+  clear
+    clears the terminal screen; use empty to remove DestList entries.
+  exit
+  quit
+
+DestListManager (recent = files, frequent = folders):
+  items <recent|frequent>
+    prints all raw DestList entries.
+  ui <recent|frequent>
+    prints entries selected by the Explorer UI rules; open views may need a refresh.
+  add <recent|frequent> <path>
+  remove <recent|frequent> <path>
+  update <recent|frequent> <path> <name=value> [name=value ...]
+    fields: score, pin_status, rank, count, hide
+  empty <recent|frequent>
+    removes all entries in the selected list, including pinned folders.
+  edit <recent|frequent> <script-path> [--commit]
+    stages script operations, validates and previews raw/UI entries.
+    Without --commit, discards the staged changes.
+
+Edit script (one operation per line; blank lines and # comments are ignored):
+  add|<path>
+  remove|<path>
+  update|<path>|<name=value>[|<name=value> ...]
+  empty
+  sleep|<seconds>
+
+Writes modify Explorer's DestList backing file and Recent shortcuts.
+Only Windows 10 DestList v4 is writable; v6 is read-only.
+"#
+    );
+}
+
 fn usage_error<T>() -> WincentResult<T> {
     Err(WincentError::InvalidArgument(
-        "usage: destlist_manager <items|ui|add|remove|update|empty|edit> ...".to_string(),
+        "usage: advanced <items|ui|add|remove|update|empty|edit|clear> ... (see --help)"
+            .to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_accepts_no_arguments() {
+        assert!(run(vec!["clear".to_string()]).is_ok());
+        assert!(run(vec!["clear".to_string(), "recent".to_string()]).is_err());
+    }
+
+    #[test]
+    fn split_command_line_preserves_quoted_windows_paths() {
+        let args = split_command_line(r#"add recent "D:\Temp\my files\report.txt""#)
+            .expect("valid command line");
+        assert_eq!(args, vec!["add", "recent", r"D:\Temp\my files\report.txt"]);
+    }
+
+    #[test]
+    fn split_command_line_preserves_trailing_backslash() {
+        let args =
+            split_command_line(r#"add frequent "D:\Temp\my folder\""#).expect("valid command line");
+        assert_eq!(args, vec!["add", "frequent", r"D:\Temp\my folder\"]);
+    }
+
+    #[test]
+    fn split_command_line_rejects_unterminated_quote() {
+        let error = split_command_line(r#"edit recent "D:\Temp"#).expect_err("unclosed quote");
+        assert!(matches!(error, WincentError::InvalidArgument(_)));
+    }
 }
