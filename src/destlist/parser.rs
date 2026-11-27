@@ -208,11 +208,10 @@ impl AutomaticDestinations {
 
     /// Returns stream-backed entries that satisfy the list's visibility rules.
     ///
-    /// Unlike the free [`quick_access_entries`] helper, this method uses the
-    /// list kind captured while parsing and drops entries whose expected
-    /// numeric Shell Link stream is absent or empty. It does not apply a
-    /// caller result limit; use [`AutomaticDestinations::shell_entries`] for a
-    /// Shell-query-shaped result.
+    /// This method uses the list kind captured while parsing and drops entries
+    /// whose expected numeric Shell Link stream is absent or empty. It does not
+    /// apply a caller result limit; use [`AutomaticDestinations::shell_entries`]
+    /// for a Shell-query-shaped result.
     #[must_use]
     pub fn visible_entries(&self) -> Vec<DestListEntry> {
         self.rule_entries()
@@ -1003,16 +1002,17 @@ impl DestListEntry {
 ///
 /// ```rust,no_run
 /// # fn main() -> wincent::WincentResult<()> {
-/// use wincent::destlist::{entries, parse_file, recent_files_dest_path};
+/// use wincent::destlist::DestListManager;
 ///
-/// let parsed = parse_file(recent_files_dest_path()?)?;
-/// for entry in entries(parsed.dest_list()) {
+/// let parsed = DestListManager::parse_file(DestListManager::recent_files_dest_path()?)?;
+/// for entry in parsed.cfb_entries() {
 ///     println!("{}", entry.path());
 /// }
 /// Ok(())
 /// # }
 /// ```
-pub fn entries(dest_list: &DestList) -> Vec<DestListEntry> {
+#[cfg(test)]
+fn entries(dest_list: &DestList) -> Vec<DestListEntry> {
     dest_list.entries.clone()
 }
 
@@ -1029,7 +1029,8 @@ pub fn entries(dest_list: &DestList) -> Vec<DestListEntry> {
 /// apply a caller-specific result limit. Explorer may therefore return fewer
 /// entries than this function.
 #[must_use]
-pub fn quick_access_entries(dest_list: &DestList, normal_slot_count: i32) -> Vec<DestListEntry> {
+#[cfg(test)]
+fn quick_access_entries(dest_list: &DestList, normal_slot_count: i32) -> Vec<DestListEntry> {
     quick_access_entries_for_kind(dest_list, DestListKind::Unknown, normal_slot_count)
 }
 
@@ -1041,7 +1042,7 @@ pub fn quick_access_entries(dest_list: &DestList, normal_slot_count: i32) -> Vec
 /// especially important for v6 Recent Files, whose normal entries use rank
 /// `-1` and must not be evaluated as Frequent Folders candidates.
 #[must_use]
-pub fn quick_access_entries_for_kind(
+fn quick_access_entries_for_kind(
     dest_list: &DestList,
     kind: DestListKind,
     normal_slot_count: i32,
@@ -1056,14 +1057,16 @@ pub fn quick_access_entries_for_kind(
 /// See [`quick_access_entries`] for limitations around missing Shell Link
 /// streams and caller-specific result limits.
 #[must_use]
-pub fn visible_entries(dest_list: &DestList) -> Vec<DestListEntry> {
+#[cfg(test)]
+fn visible_entries(dest_list: &DestList) -> Vec<DestListEntry> {
     quick_access_entries(dest_list, DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS)
 }
 
 /// Returns metadata-level visibility candidates for an explicit list kind
 /// using Explorer's default four unpinned Frequent Folders slots.
 #[must_use]
-pub fn visible_entries_for_kind(dest_list: &DestList, kind: DestListKind) -> Vec<DestListEntry> {
+#[cfg(test)]
+fn visible_entries_for_kind(dest_list: &DestList, kind: DestListKind) -> Vec<DestListEntry> {
     quick_access_entries_for_kind(dest_list, kind, DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS)
 }
 
@@ -1291,7 +1294,7 @@ fn visible_entry_path_key(path: &str) -> String {
 ///
 /// Returns an error if the current user's Windows Recent folder cannot be
 /// resolved.
-pub fn recent_files_dest_path() -> WincentResult<PathBuf> {
+pub(crate) fn recent_files_dest_path() -> WincentResult<PathBuf> {
     Ok(PathBuf::from(get_windows_recent_folder()?)
         .join("AutomaticDestinations")
         .join(RECENT_FILES_APPID))
@@ -1303,7 +1306,7 @@ pub fn recent_files_dest_path() -> WincentResult<PathBuf> {
 ///
 /// Returns an error if the current user's Windows Recent folder cannot be
 /// resolved.
-pub fn frequent_folders_dest_path() -> WincentResult<PathBuf> {
+pub(crate) fn frequent_folders_dest_path() -> WincentResult<PathBuf> {
     Ok(PathBuf::from(get_windows_recent_folder()?)
         .join("AutomaticDestinations")
         .join(FREQUENT_FOLDERS_APPID))
@@ -1323,14 +1326,14 @@ pub fn frequent_folders_dest_path() -> WincentResult<PathBuf> {
 ///
 /// ```rust,no_run
 /// # fn main() -> wincent::WincentResult<()> {
-/// use wincent::destlist::{parse_file, recent_files_dest_path};
+/// use wincent::destlist::DestListManager;
 ///
-/// let parsed = parse_file(recent_files_dest_path()?)?;
+/// let parsed = DestListManager::parse_file(DestListManager::recent_files_dest_path()?)?;
 /// println!("DestList version {}", parsed.dest_list().version());
 /// Ok(())
 /// # }
 /// ```
-pub fn parse_file(path: impl AsRef<Path>) -> WincentResult<AutomaticDestinations> {
+pub(crate) fn parse_file(path: impl AsRef<Path>) -> WincentResult<AutomaticDestinations> {
     let path = path.as_ref();
     let data = fs::read(path).map_err(WincentError::Io)?;
     parse_bytes_with_kind(data, dest_list_kind_from_path(path))
@@ -1350,20 +1353,6 @@ pub(crate) fn parse_file_if_exists(
     }
 }
 
-/// Parses a renamed or copied Automatic Destinations file with an explicit
-/// logical list kind.
-///
-/// # Errors
-///
-/// Returns the same errors as [`parse_file`].
-pub fn parse_file_with_kind(
-    path: impl AsRef<Path>,
-    kind: DestListKind,
-) -> WincentResult<AutomaticDestinations> {
-    let data = fs::read(path).map_err(WincentError::Io)?;
-    parse_bytes_with_kind(data, kind)
-}
-
 /// Parses an `.automaticDestinations-ms` file from an in-memory buffer.
 ///
 /// # Errors
@@ -1372,7 +1361,8 @@ pub fn parse_file_with_kind(
 /// container with a readable DestList stream, or
 /// [`WincentError::DestListUnsupportedVersion`] if the DestList version is not
 /// supported.
-pub fn parse_bytes(data: Vec<u8>) -> WincentResult<AutomaticDestinations> {
+#[cfg(test)]
+fn parse_bytes(data: Vec<u8>) -> WincentResult<AutomaticDestinations> {
     parse_bytes_with_kind(data, DestListKind::Unknown)
 }
 
@@ -1382,7 +1372,7 @@ pub fn parse_bytes(data: Vec<u8>) -> WincentResult<AutomaticDestinations> {
 /// # Errors
 ///
 /// Returns the same errors as [`parse_bytes`].
-pub fn parse_bytes_with_kind(
+pub(crate) fn parse_bytes_with_kind(
     data: Vec<u8>,
     kind: DestListKind,
 ) -> WincentResult<AutomaticDestinations> {

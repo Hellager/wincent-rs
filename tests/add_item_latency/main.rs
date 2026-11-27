@@ -31,10 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wincent::destlist::{
-    entries as dest_entries, frequent_folders_dest_path, parse_file, recent_files_dest_path,
-    DestListEntry,
-};
+use wincent::destlist::DestListEntry;
 use wincent::prelude::*;
 
 /// Maximum time a single Shell add may take before the manager returns a
@@ -353,12 +350,12 @@ fn add_item_shell_latency() {
 
 fn metadata_entries(recent: bool) -> WincentResult<Vec<DestListEntry>> {
     let path = if recent {
-        recent_files_dest_path()?
+        DestListManager::recent_files_dest_path()?
     } else {
-        frequent_folders_dest_path()?
+        DestListManager::frequent_folders_dest_path()?
     };
-    let parsed = parse_file(path)?;
-    Ok(dest_entries(parsed.dest_list()))
+    let parsed = DestListManager::parse_file(path)?;
+    Ok(parsed.cfb_entries().to_vec())
 }
 
 fn test_platform() -> &'static str {

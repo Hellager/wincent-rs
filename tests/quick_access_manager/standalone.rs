@@ -201,7 +201,7 @@ fn locks(
     file: &Path,
     folder: &Path,
 ) -> TestResult {
-    let backing = recent_files_dest_path()?;
+    let backing = DestListManager::recent_files_dest_path()?;
     let recent = backing
         .parent()
         .and_then(Path::parent)

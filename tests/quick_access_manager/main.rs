@@ -130,8 +130,8 @@ fn snapshot(root: &Path, name: &str, manager: &QuickAccessManager) -> TestResult
     let directory = root.join(name);
     fs::create_dir(&directory)?;
     for (label, path) in [
-        ("recent", recent_files_dest_path()?),
-        ("frequent", frequent_folders_dest_path()?),
+        ("recent", DestListManager::recent_files_dest_path()?),
+        ("frequent", DestListManager::frequent_folders_dest_path()?),
     ] {
         if path.exists() {
             fs::copy(&path, directory.join(format!("{label}.cfb")))?;
@@ -311,7 +311,7 @@ fn fixture(
         files.push(path);
     }
     let persisted = wait_for(|| {
-        let parsed = parse_dest_file(recent_files_dest_path()?)?;
+        let parsed = DestListManager::parse_file(DestListManager::recent_files_dest_path()?)?;
         Ok(files.iter().all(|path| {
             parsed
                 .cfb_entries()
@@ -405,14 +405,18 @@ fn queries(checks: &mut Checks, manager: &QuickAccessManager, root: &Path) -> Te
         )?;
     }
     for (category, file, visible) in [
-        (QuickAccess::RecentFiles, recent_files_dest_path()?, &recent),
+        (
+            QuickAccess::RecentFiles,
+            DestListManager::recent_files_dest_path()?,
+            &recent,
+        ),
         (
             QuickAccess::FrequentFolders,
-            frequent_folders_dest_path()?,
+            DestListManager::frequent_folders_dest_path()?,
             &frequent,
         ),
     ] {
-        let parsed = parse_dest_file(file)?;
+        let parsed = DestListManager::parse_file(file)?;
         fs::write(
             root.join(format!("raw-{category:?}.txt")),
             format!("{:#?}", parsed.dest_list()),
@@ -559,9 +563,9 @@ fn lock_checks(
             )?;
         }
         let backing = if category == QuickAccess::FrequentFolders {
-            frequent_folders_dest_path()?
+            DestListManager::frequent_folders_dest_path()?
         } else {
-            recent_files_dest_path()?
+            DestListManager::recent_files_dest_path()?
         };
         let write = OpenOptions::new().write(true).open(backing);
         checks.check(
@@ -626,7 +630,7 @@ fn lock_checks(
     separate.unlock()?;
     drop(survivor);
     manager.lock(QuickAccess::All)?;
-    let recent = recent_files_dest_path()?;
+    let recent = DestListManager::recent_files_dest_path()?;
     let recent_dir = recent
         .parent()
         .and_then(Path::parent)

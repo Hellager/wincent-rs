@@ -23,10 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use wincent::destlist::{
-    frequent_folders_dest_path, parse_file, recent_files_dest_path,
-    DEFAULT_RECENT_FILES_RESULT_LIMIT,
-};
+use wincent::destlist::DEFAULT_RECENT_FILES_RESULT_LIMIT;
 use wincent::prelude::*;
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -249,8 +246,8 @@ fn status_query() {
     let mut recent_fixture_status = "not_requested";
     let mut frequent_fixture_status = "not_requested";
 
-    let recent_path = recent_files_dest_path().expect("recent dest path");
-    let frequent_path = frequent_folders_dest_path().expect("frequent dest path");
+    let recent_path = DestListManager::recent_files_dest_path().expect("recent dest path");
+    let frequent_path = DestListManager::frequent_folders_dest_path().expect("frequent dest path");
 
     // ---- fixture build ---------------------------------------------------
     // The stock 22H2 profile can have an empty Recent list and no unpinned
@@ -274,7 +271,7 @@ fn status_query() {
             ),
         );
         let recent_ready = wait_until(fixture_timeout, || {
-            parse_file(&recent_path)
+            DestListManager::parse_file(&recent_path)
                 .map(|parsed| parsed.cfb_entries().len() >= recent_fixture.len())
                 .unwrap_or(false)
         });
@@ -334,8 +331,9 @@ fn status_query() {
     }
 
     // ---- baseline reads -------------------------------------------------
-    let recent = parse_file(&recent_path).expect("parse recent backing file");
-    let frequent = parse_file(&frequent_path).expect("parse frequent backing file");
+    let recent = DestListManager::parse_file(&recent_path).expect("parse recent backing file");
+    let frequent =
+        DestListManager::parse_file(&frequent_path).expect("parse frequent backing file");
 
     let recent_visible: Vec<String> = recent
         .shell_entries(DEFAULT_RECENT_FILES_RESULT_LIMIT)
@@ -563,12 +561,12 @@ fn status_query() {
 
     // ---- Timings ---------------------------------------------------------
     if let Some(stats) = measure(PARSE_ITERATIONS, || {
-        let _ = parse_file(&recent_path).expect("parse recent");
+        let _ = DestListManager::parse_file(&recent_path).expect("parse recent");
     }) {
         timings.insert("parse_recent".into(), stats);
     }
     if let Some(stats) = measure(PARSE_ITERATIONS, || {
-        let _ = parse_file(&frequent_path).expect("parse frequent");
+        let _ = DestListManager::parse_file(&frequent_path).expect("parse frequent");
     }) {
         timings.insert("parse_frequent".into(), stats);
     }

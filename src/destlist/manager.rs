@@ -1,6 +1,6 @@
 //! Direct manager for Explorer Quick Access DestList files.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::WincentError;
@@ -8,8 +8,8 @@ use crate::path::paths_equal;
 use crate::{QuickAccess, WincentResult};
 
 use super::parser::{
-    frequent_folders_dest_path, parse_file, recent_files_dest_path, AutomaticDestinations,
-    DestListEntry, DestListKind, DEFAULT_RECENT_FILES_RESULT_LIMIT,
+    frequent_folders_dest_path, parse_bytes_with_kind, parse_file, recent_files_dest_path,
+    AutomaticDestinations, DestListEntry, DestListKind, DEFAULT_RECENT_FILES_RESULT_LIMIT,
 };
 use super::{DestListEditSession, DestListItemUpdate};
 
@@ -32,6 +32,59 @@ impl DestListManager {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the Recent Files DestList backing-file path.
+    pub fn recent_files_dest_path() -> WincentResult<PathBuf> {
+        recent_files_dest_path()
+    }
+
+    /// Returns the Frequent Folders DestList backing-file path.
+    pub fn frequent_folders_dest_path() -> WincentResult<PathBuf> {
+        frequent_folders_dest_path()
+    }
+
+    /// Parses a backing file for raw CFB and DestList diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns file I/O or DestList parsing errors.
+    pub fn parse_file(path: impl AsRef<Path>) -> WincentResult<AutomaticDestinations> {
+        parse_file(path)
+    }
+
+    /// Parses a renamed backing file with an explicit logical list kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns file I/O or DestList parsing errors.
+    pub fn parse_file_with_kind(
+        path: impl AsRef<Path>,
+        kind: DestListKind,
+    ) -> WincentResult<AutomaticDestinations> {
+        let data = std::fs::read(path).map_err(WincentError::Io)?;
+        parse_bytes_with_kind(data, kind)
+    }
+
+    /// Parses an in-memory backing file without a known list kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns DestList parsing errors.
+    pub fn parse_bytes(data: Vec<u8>) -> WincentResult<AutomaticDestinations> {
+        parse_bytes_with_kind(data, DestListKind::Unknown)
+    }
+
+    /// Parses an in-memory backing file with an explicit logical list kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns DestList parsing errors.
+    pub fn parse_bytes_with_kind(
+        data: Vec<u8>,
+        kind: DestListKind,
+    ) -> WincentResult<AutomaticDestinations> {
+        parse_bytes_with_kind(data, kind)
     }
 
     /// Creates a manager with the specified nonzero Shell Link timeout.

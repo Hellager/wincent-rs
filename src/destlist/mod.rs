@@ -1,4 +1,4 @@
-//! Direct CFB parser for `.automaticDestinations-ms` Jump List backing files.
+//! Manager-based access to `.automaticDestinations-ms` Jump List backing files.
 //!
 //! This module provides rich per-entry metadata (access count, pin status, rank,
 //! score, FILETIME) that is not available through the COM/Shell API used by the
@@ -15,11 +15,11 @@
 //!
 //! ```rust,no_run
 //! # {
-//! use wincent::destlist::{parse_file, entries, recent_files_dest_path};
+//! use wincent::destlist::DestListManager;
+//! use wincent::QuickAccess;
 //!
-//! let path = recent_files_dest_path().unwrap();
-//! let parsed = parse_file(&path).unwrap();
-//! for entry in entries(parsed.dest_list()) {
+//! let manager = DestListManager::new();
+//! for entry in manager.items(QuickAccess::RecentFiles).unwrap() {
 //!     println!("{} (count={})", entry.path(), entry.count());
 //! }
 //! # }
@@ -34,7 +34,8 @@
 //! Frequent Folders still require different metadata rules: Recent entries
 //! commonly use rank `-1`, while unpinned Frequent entries use nonnegative
 //! ranks. V6 files may also contain a `DestListPropertyStore` stream, exposed
-//! through [`AutomaticDestinations::dest_list_property_store`].
+//! through [`AutomaticDestinations::dest_list_property_store`] when parsing a
+//! backing file with [`DestListManager::parse_file`].
 //! Explorer can also keep a zero-length `DestList` stream before the first
 //! item is recorded. The parser represents that uninitialized state as version
 //! `0`; it is not a persisted DestList format version.
@@ -44,44 +45,36 @@
 //! Shell Link stream for visible candidates. In observed Windows 10 v4 Recent
 //! Files, a missing stream caused only that candidate to be skipped; Explorer
 //! did not repair the stream, remove the dangling entry, or rebuild the file.
-//! [`visible_entries`] returns metadata-level candidates and does not validate
-//! stream availability or apply a caller-specific result limit. Parsed files
-//! expose [`AutomaticDestinations::rule_entries`] for the complete custom
-//! CAutoList rule result driven by the built-in version- and list-specific rules,
-//! [`AutomaticDestinations::shell_entries`] for a bounded, Shell-query-shaped
-//! result, and [`AutomaticDestinations::cfb_entries`] for the raw parsed
-//! DestList entries.
+//! [`DestListManager::items`] returns raw entries, while
+//! [`DestListManager::ui_items`] applies the observed UI rules.
 
 mod add;
 pub(super) mod cfb;
 mod edit;
 mod empty;
 mod manager;
-/// Parser for Explorer `.automaticDestinations-ms` Jump List files.
-pub mod parser;
+pub(crate) mod parser;
 mod remove;
 #[cfg(test)]
 pub(crate) mod test_support;
-/// FILETIME conversion helpers for DestList timestamps.
-pub mod time;
+#[cfg(test)]
+mod time;
 mod transaction;
 mod update;
 mod validation;
 
 pub use edit::{DestListCommitResult, DestListEditSession};
 pub use manager::DestListManager;
-pub(crate) use parser::parse_file_if_exists;
+pub(crate) use parser::{
+    frequent_folders_dest_path, parse_file, parse_file_if_exists, recent_files_dest_path,
+};
 pub use parser::{
-    entries, frequent_folders_dest_path, parse_bytes, parse_bytes_with_kind, parse_file,
-    parse_file_with_kind, quick_access_entries, quick_access_entries_for_kind,
-    recent_files_dest_path, visible_entries, visible_entries_for_kind, AutomaticDestinations,
-    CfbDirectoryEntry, CfbInfo, CfbStream, DestList, DestListEntry, DestListKind, Diagnostic,
-    DiagnosticSeverity, PathSource, DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS,
-    DEFAULT_RECENT_FILES_RESULT_LIMIT, DEST_LIST_PROPERTY_STORE_STREAM,
-    FREQUENT_FOLDERS_MIN_ACCESS_COUNT,
+    AutomaticDestinations, CfbDirectoryEntry, CfbInfo, CfbStream, DestList, DestListEntry,
+    DestListKind, DestListRuleSet, Diagnostic, DiagnosticSeverity, PathSource,
+    DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS, DEFAULT_RECENT_FILES_RESULT_LIMIT,
+    DEST_LIST_PROPERTY_STORE_STREAM, FREQUENT_FOLDERS_MIN_ACCESS_COUNT,
 };
 pub(crate) use parser::{frequent_folder_pin_status, FrequentFolderPinStatus};
-pub use time::filetime_to_system_time;
 
 /// Zero-based destination for a direct DestList item move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

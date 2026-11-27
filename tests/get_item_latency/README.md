@@ -48,7 +48,7 @@ Frequent fixture is required.
   Items or Frequent Folders namespace, enumerates `FolderItems`, filters
   files/folders and collects paths. COM initialization and namespace access are
   inside the timed interval.
-- **CFB parse**: `wincent::destlist::parse_file` opens the backing file, parses
+- **CFB parse**: `DestListManager::parse_file` opens the backing file, parses
   the CFB container and raw DestList entries, and counts `cfb_entries()`.
 - **Timed interval**: one retrieval call, from immediately before the call until
   it returns. Fixture build, Explorer restarts, raw verification and restore are

@@ -45,7 +45,7 @@ Win10 和 Win11 当前都使用 `native` fixture：通过系统 API 创建 20 �
 - **Shell 查询**：每次在一个新 worker 线程初始化 STA COM，打开 Recent Items 或
   Frequent Folders 命名空间，枚举 `FolderItems`，按文件/文件夹过滤并收集路径。COM
   初始化和命名空间访问都计入计时区间。
-- **CFB 解析**：`wincent::destlist::parse_file` 打开 backing 文件，解析 CFB 容器和 raw
+- **CFB 解析**：`DestListManager::parse_file` 打开 backing 文件，解析 CFB 容器和 raw
   DestList 条目，并统计 `cfb_entries()`。
 - **计时区间**：一次读取调用，从调用前到返回。夹具构造、Explorer 重启、raw 校验和恢复
   都不计入。

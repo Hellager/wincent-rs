@@ -23,7 +23,7 @@
 //!
 //! Everything else returns `None`, which means the rule-based query would omit
 //! the path. It does not distinguish "absent from the backing file" from
-//! "present but filtered". Use [`crate::destlist::entries`] on a parsed file for
+//! "present but filtered". Use [`crate::destlist::DestListManager::items`] to inspect
 //! that distinction.
 //!
 //! The window, slot count, and access-count threshold are the values observed

@@ -23,9 +23,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use wincent::destlist::{
-    frequent_folders_dest_path, parse_file, recent_files_dest_path, DestListEntry,
-};
+use wincent::destlist::DestListEntry;
 use wincent::prelude::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
@@ -302,8 +300,9 @@ fn raw_entries(
     _manager: &QuickAccessManager,
     kind: QuickAccess,
 ) -> Result<Vec<DestListEntry>, String> {
-    let parsed = parse_file(source_path(kind)?).map_err(|error| error.to_string())?;
-    Ok(wincent::destlist::entries(parsed.dest_list()))
+    let parsed =
+        DestListManager::parse_file(source_path(kind)?).map_err(|error| error.to_string())?;
+    Ok(parsed.cfb_entries().to_vec())
 }
 
 fn stop_explorer() -> Result<(), String> {
@@ -412,7 +411,7 @@ fn shell_sample(scenario: &Scenario) -> Result<(f64, usize), String> {
 
 fn cfb_sample(scenario: &Scenario, path: &Path) -> Result<(f64, usize), String> {
     let started = Instant::now();
-    let parsed = parse_file(path).map_err(|error| error.to_string())?;
+    let parsed = DestListManager::parse_file(path).map_err(|error| error.to_string())?;
     let count = parsed.cfb_entries().len();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     if count != scenario.expected_raw {
@@ -426,9 +425,11 @@ fn cfb_sample(scenario: &Scenario, path: &Path) -> Result<(f64, usize), String> 
 
 fn source_path(kind: QuickAccess) -> Result<PathBuf, String> {
     match kind {
-        QuickAccess::RecentFiles => recent_files_dest_path().map_err(|error| error.to_string()),
+        QuickAccess::RecentFiles => {
+            DestListManager::recent_files_dest_path().map_err(|error| error.to_string())
+        }
         QuickAccess::FrequentFolders => {
-            frequent_folders_dest_path().map_err(|error| error.to_string())
+            DestListManager::frequent_folders_dest_path().map_err(|error| error.to_string())
         }
         QuickAccess::All => Err("All has no single backing file".to_string()),
         _ => Err("unsupported Quick Access category".to_string()),

@@ -25,7 +25,6 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use wincent::destlist::{parse_file, recent_files_dest_path};
 use wincent::prelude::*;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
@@ -127,7 +126,7 @@ fn refresh_sync() {
         phase(&root, "80-complete", 100);
         return;
     }
-    let dest = recent_files_dest_path().expect("recent DestFiles path");
+    let dest = DestListManager::recent_files_dest_path().expect("recent DestFiles path");
     start_explorer_quick_access().expect("start Explorer Quick Access");
     if platform == TestPlatform::Win11 {
         fixture.a_visible = wait_shell_stable(20).expect("native baseline did not stabilize");
@@ -359,8 +358,8 @@ fn observe(manager: &QuickAccessManager, marker: &Path) -> Observation {
     let rule = manager
         .get_items(QuickAccess::RecentFiles)
         .unwrap_or_default();
-    let path = recent_files_dest_path().expect("recent path");
-    let parsed = parse_file(&path).expect("parse recent CFB");
+    let path = DestListManager::recent_files_dest_path().expect("recent path");
+    let parsed = DestListManager::parse_file(&path).expect("parse recent CFB");
     Observation {
         shell_count: shell.len(),
         shell_has_marker: shell
@@ -393,8 +392,9 @@ fn build_fixture(
         .refresh()
         .map_err(|error| format!("refresh native A: {error}"))?;
     std::thread::sleep(Duration::from_millis(800));
-    let a_bytes = fs::read(recent_files_dest_path().map_err(|error| error.to_string())?)
-        .map_err(|error| format!("read A: {error}"))?;
+    let a_bytes =
+        fs::read(DestListManager::recent_files_dest_path().map_err(|error| error.to_string())?)
+            .map_err(|error| format!("read A: {error}"))?;
     let a_raw = raw_count()?;
     let a_visible = visible_count()?;
 
@@ -405,8 +405,9 @@ fn build_fixture(
         .refresh()
         .map_err(|error| format!("refresh native B: {error}"))?;
     std::thread::sleep(Duration::from_millis(800));
-    let b_bytes = fs::read(recent_files_dest_path().map_err(|error| error.to_string())?)
-        .map_err(|error| format!("read B: {error}"))?;
+    let b_bytes =
+        fs::read(DestListManager::recent_files_dest_path().map_err(|error| error.to_string())?)
+            .map_err(|error| format!("read B: {error}"))?;
     let b_raw = raw_count()?;
     if b_raw <= a_raw {
         return Err(format!(
@@ -421,7 +422,7 @@ fn build_fixture(
     stop_explorer()?;
     // Leave A as the initial on-disk state.
     fs::write(
-        recent_files_dest_path().map_err(|error| error.to_string())?,
+        DestListManager::recent_files_dest_path().map_err(|error| error.to_string())?,
         &a_bytes,
     )
     .map_err(|error| format!("restore A: {error}"))?;
@@ -453,8 +454,8 @@ fn add_fixture_item(
 }
 
 fn raw_count() -> Result<usize, String> {
-    let path = recent_files_dest_path().map_err(|error| error.to_string())?;
-    let parsed = parse_file(&path).map_err(|error| error.to_string())?;
+    let path = DestListManager::recent_files_dest_path().map_err(|error| error.to_string())?;
+    let parsed = DestListManager::parse_file(&path).map_err(|error| error.to_string())?;
     Ok(parsed.cfb_entries().len())
 }
 
