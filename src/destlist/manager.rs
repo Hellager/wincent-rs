@@ -8,8 +8,8 @@ use crate::path::paths_equal;
 use crate::{QuickAccess, WincentResult};
 
 use super::parser::{
+    AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListKind,
     frequent_folders_dest_path, parse_bytes_with_kind, parse_file, recent_files_dest_path,
-    AutomaticDestinations, DestListEntry, DestListKind, DEFAULT_RECENT_FILES_RESULT_LIMIT,
 };
 use super::{DestListEditSession, DestListItemUpdate};
 
@@ -281,29 +281,65 @@ impl DestListManager {
         Ok(updated)
     }
 
-    /// Clears all entries and root numeric streams, including pinned folders.
+    /// Rebuilds a CFB with only its root entry, removing all streams and pinned folders.
     ///
-    /// Matching Recent-directory links are deleted for both files and folders.
+    /// Only Recent shortcuts whose targets match removed DestList entry paths are removed.
+    /// Numeric stream Shell Link targets are not consulted.
+    /// Orphan and unrelated shortcuts, including parent-directory links, are retained.
+    /// `All` clears Recent Files first, then Frequent Folders.
     ///
     /// # Errors
     ///
     /// Returns validation, concurrency, link-cleanup, or I/O errors.
     pub fn empty_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
+        self.empty_items_with_cleanup(qa_type, false)
+    }
+
+    /// Rebuilds an empty CFB and deletes all recognizable Recent shortcuts of its type.
+    ///
+    /// Unlike [`Self::empty_items`], this can delete unrelated applications' links,
+    /// user-created links, or orphan/parent-directory links. It classifies `.lnk`
+    /// files using the Shell Link header's directory attribute, which may be wrong
+    /// or missing in links made by third-party tools. Unreadable or unrecognized
+    /// links are skipped. `All` runs Recent first.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, concurrency, link-cleanup, or I/O errors.
+    pub fn empty_items_with_broad_link_cleanup(
+        &self,
+        qa_type: QuickAccess,
+    ) -> WincentResult<Vec<DestListEntry>> {
+        self.empty_items_with_cleanup(qa_type, true)
+    }
+
+    fn empty_items_with_cleanup(
+        &self,
+        qa_type: QuickAccess,
+        broad_link_cleanup: bool,
+    ) -> WincentResult<Vec<DestListEntry>> {
         match qa_type {
             QuickAccess::RecentFiles | QuickAccess::FrequentFolders => {
                 let mut edit = self.edit(qa_type)?;
-                let removed = edit.empty_items()?;
+                let removed = if broad_link_cleanup {
+                    edit.empty_items_with_broad_link_cleanup()?
+                } else {
+                    edit.empty_items()?
+                };
                 edit.commit()?;
                 Ok(removed)
             }
             QuickAccess::All => {
-                let mut removed = self.empty_items(QuickAccess::FrequentFolders)?;
-                match self.empty_items(QuickAccess::RecentFiles) {
-                    Ok(recent) => removed.extend(recent),
+                let mut removed =
+                    self.empty_items_with_cleanup(QuickAccess::RecentFiles, broad_link_cleanup)?;
+                match self
+                    .empty_items_with_cleanup(QuickAccess::FrequentFolders, broad_link_cleanup)
+                {
+                    Ok(frequent) => removed.extend(frequent),
                     Err(source) => {
                         return Err(WincentError::PartialEmpty {
-                            recent_files_cleared: false,
-                            frequent_folders_cleared: true,
+                            recent_files_cleared: true,
+                            frequent_folders_cleared: false,
                             source: Box::new(source),
                         });
                     }

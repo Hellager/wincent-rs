@@ -18,6 +18,82 @@ pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
     -Platform win10
 ```
 
+`DestListManager::empty_items` 压力与性能专项（仅在 `.env` 指定的 Win10 VM 内运行）：
+
+```powershell
+pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
+    -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
+```
+
+专项创建 210 个 Recent 文件、510 个 Frequent 目录，并把其中一个目录固定；对
+分类扫描与逐条目标比对分别运行三轮副本删除，记录 `timings.tsv`，并验证两者
+删除集合的包含关系。实际 `empty_items` 分类别和 `All` 的耗时记在
+`empty-timings.tsv`，还检查保留 CFB 头、无任何 stream、
+精确清空保留无 entry 对应的父目录 `.lnk`，广范围清空删除该链接、
+跨类别 `.lnk` 不被删除、重复清空、All 的 Recent-first 顺序。副本均在 guest
+本轮目录；完整 Recent 树备份与整机快照回滚仍由原 runner 负责。
+
+2026-11-30 Win10 22H2 VM 零 stream 轮结果：分类法文件链接 210/210、目录链接
+511/511；逐条比对为 210/210、510/511。独有的 `targets.lnk` 指向
+`C:\WincentTrack\qam-<run-id>\targets`，是 Recent 文件生成的父目录链接。
+后两轮热缓存计时（毫秒）：文件分类 2.59–2.64、逐条比对 21.70–24.92；
+目录分类 2.20–2.59、逐条比对 34.38–34.48。实际清空 210 文件
+163.7 ms、510 目录 154.3 ms、All 720 项 260.3 ms（单次计时，
+随系统负载波动）。22 项专项检查和 206 项单元测试通过，guest 文件恢复
+验收及整机回滚均通过。证据位于
+`temp/track_wincent/evidence/qam-win10-20261130-104050-96250f17/`。
+该组数字仅描述当时的旧实现；随后零 stream/系统重建专项结果为 30 项检查、
+122 项非 DestList 单元测试，证据位于
+`temp/track_wincent/evidence/qam-win10-20261130-123016-fcf54e60/`。
+当时的精确/类型清空分流验收：31 项专项检查通过，210 个文件精确清空
+约 176 ms、510 个目录约 183 ms、All 720 项约 393 ms；精确模式保留一个无
+entry 对应的父目录 `.lnk`，类型模式随后删除它。目标路径集合预处理后，
+热缓存副本中逐目标清理约 2.2–2.5 秒，与分类扫描约 1.9–2.6 秒接近；
+副本计时包括删除文件的开销，不等同于实际 `empty_items` 耗时。
+当时的测试脚本将 ignored 测试计入总数：该轮报告 `unit_checks=214`，
+实际 211 项执行通过、3 项 ignored。证据位于
+`temp/track_wincent/evidence/qam-win10-20261130-142306-081e29b9/`，
+guest 文件恢复及整机回滚均通过。后续脚本已改为只统计实际执行的单元测试。
+
+改名为 `empty_items_with_broad_link_cleanup`、精确模式采用净差异以及测试集合
+断言后，Win10 22H2 VM 复跑 31 项专项检查和 215 项实际执行的库单元测试，
+全部通过；guest 恢复与整机快照回滚通过。210 文件、510 目录和 All 720 项
+精确清空单轮分别约 192 ms、239 ms、378 ms。广范围清空在已经空的 CFB 上
+约 3 ms，这**不是**非空列表的清空基准。证据位于
+`temp/track_wincent/evidence/qam-win10-20261130-145803-cc2c898e/`。
+最终综合回归 259 项检查、206 项单元测试通过，guest 恢复和整机回滚成功；
+证据位于 `temp/track_wincent/evidence/qam-win10-20261130-104958-562f1727/`。
+
+### 直接清空与系统重建
+
+2026-11-30 的 Win10 22H2 VM 对照在同一轮中采集：`DestListManager` 直接清空后，
+Recent Files 和 Frequent Folders 均为 1,536 字节、零 stream、只有 root entry。
+静置三秒、独立 Shell 枚举、再次静置三秒后字节和修改时间均未变化；随后直接
+添加 210 个文件、510 个目录成功，不依赖系统预先重建。`QuickAccessManager`
+走另一条原生清理路径：Recent Files 使用 `SHAddToRecentDocs`，Frequent Folders
+删除 backing file 并刷新 Explorer。对直接清空后的文件执行该原生清理，立即
+得到如下系统格式：
+
+| CFB | 直接清空 | 原生清理后 |
+| --- | --- | --- |
+| Recent Files | 1,536 字节，root，无 stream | 2,560 字节，root + 32 字节 v4 DestList，声明 0 项 |
+| Frequent Folders | 1,536 字节，root，无 stream | 5,632 字节，root + DestList + 4 个数字 stream；v4 声明 4 项且均固定 |
+
+两种结果均为 CFB v3（512 字节 sector）。系统结果分配 MiniFAT 和 root mini
+stream，而直接空容器没有；本轮 header 前 512 字节只有 MiniFAT 起点和扇区数
+字段的 5 字节不同。原始证据为
+`temp/track_wincent/evidence/qam-win10-20261130-121131-1d35d1fe/`
+中的 `empty-rebuild-probe.tsv` 和 `evidence.zip` 内 `probe-*.cfb`；快照已恢复。
+
+完整 `tests/quick_access_manager` 流程调用的是 `QuickAccessManager::empty_items(All)`，
+首次添加前已观察到系统格式（Recent 2,560、Frequent 5,632 字节）；静置与
+Shell 枚举没有再次变化。首次运行在后段遇到 Windows 文件占用错误，已回滚；
+复跑 259 项检查、122 项非 DestList 单元测试通过，整机回滚成功。
+证据分别为 `temp/track_wincent/evidence/qam-win10-20261130-120121-e2786df2/`
+与 `temp/track_wincent/evidence/qam-win10-20261130-122007-712f2b96/`，
+可查 `empty-suite-probe.tsv` 及归档中的原始 CFB。不可将这个流程的系统
+初始化归因于 `DestListManager`。
+
 合并或修改 `src/destlist` 后，可加 `-IncludeDestListUnitTests` 在同一受保护 VM
 运行全部库单元测试（包括 DestList）；默认仍只运行非 DestList 单元测试。
 该开关不替代针对真实 DestList 编辑行为的专项集成验收。

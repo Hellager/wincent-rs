@@ -10,6 +10,7 @@ param(
     [string]$EvidenceDir = '',
     [string]$EnvFile = '',
     [switch]$IncludeDestListUnitTests,
+    [switch]$EmptyItemsStress,
     [ValidateRange(1200, 7200)][int]$TimeoutSeconds = 1500
 )
 
@@ -84,7 +85,9 @@ function Pull-Evidence {
     foreach ($name in @(
         'environment.json', 'checks.tsv', 'result.json', 'final-state.json', 'test.log',
         'unit-tests.log', 'unit-tests-list.txt', 'unit-tests-count.txt',
-        'FAILURE.txt', 'RESTORE_FAILURE.txt', 'ARTIFACT_FAILURE.txt', 'evidence.zip'
+        'FAILURE.txt', 'RESTORE_FAILURE.txt', 'ARTIFACT_FAILURE.txt', 'evidence.zip',
+        'timings.tsv', 'empty-timings.tsv', 'empty-rebuild-probe.tsv', 'empty-suite-probe.tsv',
+        'extra-links.tsv', 'benchmark.log'
     )) {
         if (Guest-Exists "$GuestRoot\$name") {
             Vm @('copyFileFromGuestToHost', $Vmx, "$GuestRoot\$name",
@@ -198,6 +201,7 @@ try {
         exe_sha256 = $hostHash
         unit_exe_sha256 = $unitHash
         include_destlist_unit_tests = [bool]$IncludeDestListUnitTests
+        empty_items_stress = [bool]$EmptyItemsStress
         source_commit = $commit
     }
     $config | ConvertTo-Json | Set-Content -LiteralPath "$EvidenceDir\config.json" -Encoding UTF8

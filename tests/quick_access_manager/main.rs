@@ -8,6 +8,7 @@
 mod shell;
 mod standalone;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -81,6 +82,366 @@ fn guarded_root() -> TestResult<PathBuf> {
         return Err("VM run directory or backup-ready marker is invalid".into());
     }
     Ok(root)
+}
+
+#[test]
+#[ignore = "VM-only destructive stress test"]
+fn empty_items_stress() -> TestResult {
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    let manager = DestListManager::new();
+    manager.empty_items_with_broad_link_cleanup(QuickAccess::All)?;
+    let targets = root.join("targets");
+    fs::create_dir(&targets)?;
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
+    for index in 0..210 {
+        let path = targets.join(format!("stress-file-{index:03}.txt"));
+        fs::write(&path, b"recent fixture")?;
+        files.push(path);
+    }
+    for index in 0..510 {
+        let path = targets.join(format!("stress-folder-{index:03}"));
+        fs::create_dir(&path)?;
+        folders.push(path);
+    }
+    let recent_path = DestListManager::recent_files_dest_path()?;
+    let frequent_path = DestListManager::frequent_folders_dest_path()?;
+    let recent_dir = recent_path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("backing file is not under Recent/AutomaticDestinations")?;
+    let link_counts = || -> TestResult<(usize, usize)> {
+        let mut counts = (0, 0);
+        for entry in fs::read_dir(recent_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file()
+                || !entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+            {
+                continue;
+            }
+            let data = fs::read(entry.path())?;
+            if data.len() >= 0x4c
+                && data[..4] == 0x4c_u32.to_le_bytes()
+                && data[4..20] == [1, 20, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
+            {
+                if u32::from_le_bytes(data[0x18..0x1c].try_into()?) & 0x10 != 0 {
+                    counts.1 += 1;
+                } else {
+                    counts.0 += 1;
+                }
+            }
+        }
+        Ok(counts)
+    };
+    let populate = |paths: &[PathBuf], category: QuickAccess| -> TestResult {
+        let mut edit = manager.edit(category)?;
+        for path in paths {
+            edit.add_item(path)?;
+        }
+        edit.commit()?;
+        Ok(())
+    };
+    let contains_fixture = |entries: &[DestListEntry], expected: &[PathBuf]| {
+        let actual: HashSet<_> = entries
+            .iter()
+            .map(|entry| normalized(entry.path()))
+            .collect();
+        expected
+            .iter()
+            .all(|path| actual.contains(&normalized(&path.to_string_lossy())))
+    };
+    let same_entry_set = |left: &[DestListEntry], right: &[DestListEntry]| {
+        let mut left_paths: Vec<_> = left.iter().map(|item| normalized(item.path())).collect();
+        let mut right_paths: Vec<_> = right.iter().map(|item| normalized(item.path())).collect();
+        left_paths.sort_unstable();
+        right_paths.sort_unstable();
+        left_paths == right_paths
+    };
+    populate(&files, QuickAccess::RecentFiles)?;
+    populate(&folders, QuickAccess::FrequentFolders)?;
+    let pinned = &folders[0];
+    manager.update_item(
+        pinned,
+        QuickAccess::FrequentFolders,
+        DestListItemUpdate::new().with_pin_status(0),
+    )?;
+    checks.require(
+        "fixture.recent_over_200",
+        manager.items(QuickAccess::RecentFiles)?.len() > 200
+            && contains_fixture(&manager.items(QuickAccess::RecentFiles)?, &files),
+        manager.items(QuickAccess::RecentFiles)?.len(),
+    )?;
+    checks.require(
+        "fixture.frequent_over_500",
+        manager.items(QuickAccess::FrequentFolders)?.len() > 500
+            && contains_fixture(&manager.items(QuickAccess::FrequentFolders)?, &folders),
+        manager.items(QuickAccess::FrequentFolders)?.len(),
+    )?;
+    checks.require(
+        "fixture.pinned",
+        manager
+            .items(QuickAccess::FrequentFolders)?
+            .iter()
+            .any(|item| item.is_pinned() && item.path() == pinned.to_string_lossy()),
+        true,
+    )?;
+    let (file_links, folder_links) = link_counts()?;
+    checks.require("fixture.file_links", file_links >= files.len(), file_links)?;
+    checks.require(
+        "fixture.folder_links",
+        folder_links >= folders.len(),
+        folder_links,
+    )?;
+    fs::write(
+        root.join("stress-files.txt"),
+        files
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )?;
+    fs::write(
+        root.join("stress-folders.txt"),
+        folders
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )?;
+    snapshot(&root, "stress-before", &QuickAccessManager::new())?;
+
+    let unit = root.join("library-unit-tests.exe");
+    let output = Command::new(unit)
+        .args([
+            "recent_links::tests::compare_clear_strategies_vm",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("WINCENT_QAM_ROOT", &root)
+        .env("WINCENT_QAM_RUN_ID", env::var("WINCENT_QAM_RUN_ID")?)
+        .env("WINCENT_QAM_VM_ACK", env::var("WINCENT_QAM_VM_ACK")?)
+        .output()?;
+    fs::write(
+        root.join("benchmark.log"),
+        [&output.stdout[..], &output.stderr[..]].concat(),
+    )?;
+    checks.require(
+        "benchmark.completed",
+        output.status.success(),
+        output.status,
+    )?;
+
+    let mut times = String::from("category\titems\telapsed_us\n");
+    let mut probe = String::from("category\tstage\tbytes\tmodified_ns\tstreams\tentries\n");
+    for (category, file, fixture_paths) in [
+        (QuickAccess::RecentFiles, &recent_path, &files),
+        (QuickAccess::FrequentFolders, &frequent_path, &folders),
+    ] {
+        let before = manager.items(category)?;
+        let start = Instant::now();
+        let removed = manager.empty_items(category)?;
+        let us = start.elapsed().as_micros();
+        times.push_str(&format!("{category:?}\t{}\t{us}\n", removed.len()));
+        let parsed = DestListManager::parse_file(file)?;
+        checks.require(
+            &format!("empty.{category:?}.count"),
+            removed.len() >= fixture_paths.len()
+                && contains_fixture(&removed, fixture_paths)
+                && same_entry_set(&removed, &before),
+            removed.len(),
+        )?;
+        checks.require(
+            &format!("empty.{category:?}.streams"),
+            parsed.cfb_info().streams().is_empty(),
+            parsed.cfb_info().streams().len(),
+        )?;
+        checks.require(
+            &format!("empty.{category:?}.directory"),
+            parsed.cfb_info().directory_entries().len() == 1
+                && parsed.cfb_info().directory_entries()[0].object_type() == 5,
+            parsed.cfb_info().directory_entries().len(),
+        )?;
+        checks.require(
+            &format!("empty.{category:?}.magic"),
+            fs::read(file)?.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]),
+            file,
+        )?;
+        let empty_bytes = fs::read(file)?;
+        capture_empty_probe(&root, category, file, "immediate", &mut probe)?;
+        std::thread::sleep(Duration::from_secs(3));
+        capture_empty_probe(&root, category, file, "idle", &mut probe)?;
+        let shell_items = shell::query(category)?;
+        fs::write(
+            root.join(format!("probe-{category:?}-shell.txt")),
+            shell_items.join("\n"),
+        )?;
+        capture_empty_probe(&root, category, file, "shell", &mut probe)?;
+        std::thread::sleep(Duration::from_secs(3));
+        capture_empty_probe(&root, category, file, "shell-idle", &mut probe)?;
+        checks.require(
+            &format!("empty.{category:?}.stable_after_shell"),
+            fs::read(file)? == empty_bytes,
+            file,
+        )?;
+        let remaining = link_counts()?;
+        let expected_links = if category == QuickAccess::RecentFiles {
+            (0, folder_links)
+        } else {
+            (0, folder_links - folders.len())
+        };
+        checks.require(
+            &format!("empty.{category:?}.links"),
+            remaining == expected_links,
+            remaining,
+        )?;
+        let repeated = manager.empty_items(category)?;
+        checks.require(
+            &format!("empty.{category:?}.repeat"),
+            repeated.is_empty() && link_counts()? == expected_links,
+            repeated.len(),
+        )?;
+    }
+    populate(&files, QuickAccess::RecentFiles)?;
+    capture_empty_probe(
+        &root,
+        QuickAccess::RecentFiles,
+        &recent_path,
+        "direct-add",
+        &mut probe,
+    )?;
+    populate(&folders, QuickAccess::FrequentFolders)?;
+    capture_empty_probe(
+        &root,
+        QuickAccess::FrequentFolders,
+        &frequent_path,
+        "direct-add",
+        &mut probe,
+    )?;
+    let recent_before = manager.items(QuickAccess::RecentFiles)?;
+    let frequent_before = manager.items(QuickAccess::FrequentFolders)?;
+    let start = Instant::now();
+    let removed = manager.empty_items(QuickAccess::All)?;
+    times.push_str(&format!(
+        "All\t{}\t{}\n",
+        removed.len(),
+        start.elapsed().as_micros()
+    ));
+    checks.require(
+        "empty.All.count",
+        removed.len() >= files.len() + folders.len()
+            && contains_fixture(&removed, &files)
+            && contains_fixture(&removed, &folders)
+            && same_entry_set(
+                &removed,
+                &[recent_before.as_slice(), frequent_before.as_slice()].concat(),
+            ),
+        removed.len(),
+    )?;
+    checks.require(
+        "empty.All.order",
+        same_paths(
+            &removed
+                .iter()
+                .map(|item| item.path().to_string())
+                .collect::<Vec<_>>(),
+            &recent_before
+                .iter()
+                .chain(&frequent_before)
+                .map(|item| item.path().to_string())
+                .collect::<Vec<_>>(),
+        ),
+        true,
+    )?;
+    for (category, file) in [
+        (QuickAccess::RecentFiles, &recent_path),
+        (QuickAccess::FrequentFolders, &frequent_path),
+    ] {
+        let parsed = DestListManager::parse_file(file)?;
+        checks.require(
+            &format!("empty.All.{category:?}.streams"),
+            parsed.cfb_info().streams().is_empty(),
+            file,
+        )?;
+        checks.require(
+            &format!("empty.All.{category:?}.directory"),
+            parsed.cfb_info().directory_entries().len() == 1
+                && parsed.cfb_info().directory_entries()[0].object_type() == 5,
+            file,
+        )?;
+    }
+    checks.require(
+        "empty.All.links",
+        link_counts()? == (0, folder_links - folders.len()),
+        link_counts()?,
+    )?;
+    for (category, file) in [
+        (QuickAccess::RecentFiles, &recent_path),
+        (QuickAccess::FrequentFolders, &frequent_path),
+    ] {
+        capture_empty_probe(&root, category, file, "direct-final", &mut probe)?;
+    }
+    let start = Instant::now();
+    let removed = manager.empty_items_with_broad_link_cleanup(QuickAccess::All)?;
+    times.push_str(&format!(
+        "All-broad-link-cleanup\t{}\t{}\n",
+        removed.len(),
+        start.elapsed().as_micros()
+    ));
+    checks.require(
+        "empty.All.broad_link_cleanup.orphan_links",
+        removed.is_empty() && link_counts()? == (0, 0),
+        link_counts()?,
+    )?;
+    let native = QuickAccessManager::new();
+    for (category, file) in [
+        (QuickAccess::RecentFiles, &recent_path),
+        (QuickAccess::FrequentFolders, &frequent_path),
+    ] {
+        native.empty_items(category)?;
+        // Frequent Folders deletes its backing file before Explorer recreates it.
+        let recreated = wait_for(|| Ok(file.is_file()));
+        checks.require(
+            &format!("native_rebuild.{category:?}.file_exists"),
+            recreated.is_ok(),
+            recreated,
+        )?;
+        capture_empty_probe(&root, category, file, "native-immediate", &mut probe)?;
+        std::thread::sleep(Duration::from_secs(3));
+        capture_empty_probe(&root, category, file, "native-idle", &mut probe)?;
+    }
+    fs::write(root.join("empty-timings.tsv"), times)?;
+    fs::write(root.join("empty-rebuild-probe.tsv"), probe)?;
+    checks.check("suite.completed", true, "stress checks completed")?;
+    Ok(())
+}
+
+fn capture_empty_probe(
+    root: &Path,
+    category: QuickAccess,
+    source: &Path,
+    stage: &str,
+    report: &mut String,
+) -> TestResult {
+    let data = fs::read(source)?;
+    let metadata = fs::metadata(source)?;
+    let modified_ns = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let parsed = DestListManager::parse_file(source)?;
+    report.push_str(&format!(
+        "{category:?}\t{stage}\t{}\t{modified_ns}\t{}\t{}\n",
+        data.len(),
+        parsed.cfb_info().streams().len(),
+        parsed.cfb_info().directory_entries().len(),
+    ));
+    fs::write(root.join(format!("probe-{category:?}-{stage}.cfb")), data)?;
+    Ok(())
 }
 
 fn normalized(path: &str) -> String {
@@ -293,6 +654,8 @@ fn fixture(
     checks: &mut Checks,
     manager: &QuickAccessManager,
     targets: &Path,
+    root: &Path,
+    probe: &mut String,
 ) -> TestResult<(Vec<PathBuf>, Vec<PathBuf>)> {
     let recent_directory = targets.join("Recent fixture");
     fs::create_dir(&recent_directory)?;
@@ -308,6 +671,15 @@ fn fixture(
         let path = recent_directory.join(format!("QAM-\u{4e2d}\u{6587}-{index:02}.txt"));
         fs::write(&path, b"native QuickAccessManager fixture")?;
         manager.add_item(&path)?;
+        if index == 0 {
+            capture_empty_probe(
+                root,
+                QuickAccess::RecentFiles,
+                &DestListManager::recent_files_dest_path()?,
+                "first-add",
+                probe,
+            )?;
+        }
         files.push(path);
     }
     let persisted = wait_for(|| {
@@ -325,6 +697,15 @@ fn fixture(
         let path = targets.join(name);
         fs::create_dir(&path)?;
         manager.add_item(&path)?;
+        if folders.is_empty() {
+            capture_empty_probe(
+                root,
+                QuickAccess::FrequentFolders,
+                &DestListManager::frequent_folders_dest_path()?,
+                "first-add",
+                probe,
+            )?;
+        }
         membership(
             checks,
             manager,
@@ -784,9 +1165,37 @@ fn suite(checks: &mut Checks, root: &Path) -> TestResult {
     let manager = QuickAccessManager::builder().try_timeout(WAIT)?.build();
     visibility(checks, &manager)?;
     manager.empty_items(QuickAccess::All)?;
+    let mut probe = String::from("category\tstage\tbytes\tmodified_ns\tstreams\tentries\n");
+    let files = [
+        (
+            QuickAccess::RecentFiles,
+            DestListManager::recent_files_dest_path()?,
+        ),
+        (
+            QuickAccess::FrequentFolders,
+            DestListManager::frequent_folders_dest_path()?,
+        ),
+    ];
+    for stage in ["immediate", "idle", "shell", "shell-idle"] {
+        if stage == "idle" || stage == "shell-idle" {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        if stage == "shell" {
+            for (category, _) in &files {
+                fs::write(
+                    root.join(format!("probe-suite-{category:?}-shell.txt")),
+                    shell::query(*category)?.join("\n"),
+                )?;
+            }
+        }
+        for (category, file) in &files {
+            capture_empty_probe(root, *category, file, stage, &mut probe)?;
+        }
+    }
     let targets = root.join("targets");
     fs::create_dir(&targets)?;
-    let (files, folders) = fixture(checks, &manager, &targets)?;
+    let (files, folders) = fixture(checks, &manager, &targets, root, &mut probe)?;
+    fs::write(root.join("empty-suite-probe.tsv"), probe)?;
     invalid_inputs(checks, &manager, &targets)?;
     queries(checks, &manager, root)?;
     snapshot(root, "fixture", &manager)?;

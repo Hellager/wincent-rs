@@ -2,19 +2,20 @@
 
 mod shell_link;
 
-use crate::error::WincentError;
-#[cfg(test)]
-use crate::path::normalize_path_lightweight;
-use crate::path::paths_equal;
-use crate::windows::get_windows_recent_folder;
 use crate::WincentResult;
-pub(crate) use shell_link::{is_lnk_file, resolve_lnk_target};
+use crate::destlist::DestListKind;
+use crate::error::WincentError;
+use crate::path::normalize_path_lightweight;
+use crate::windows::get_windows_recent_folder;
 #[cfg(test)]
 use shell_link::{
-    parse_shell_link_summary, COMMON_NETWORK_RELATIVE_LINK_AND_PATH_SUFFIX, HAS_LINK_INFO,
-    HAS_LINK_TARGET_ID_LIST, HAS_NAME, HAS_RELATIVE_PATH, IS_UNICODE, LINK_CLSID,
-    SHELL_LINK_HEADER_SIZE, VOLUME_ID_AND_LOCAL_BASE_PATH,
+    COMMON_NETWORK_RELATIVE_LINK_AND_PATH_SUFFIX, HAS_LINK_INFO, HAS_LINK_TARGET_ID_LIST, HAS_NAME,
+    HAS_RELATIVE_PATH, IS_UNICODE, LINK_CLSID, SHELL_LINK_HEADER_SIZE,
+    VOLUME_ID_AND_LOCAL_BASE_PATH, parse_shell_link_summary,
 };
+pub(crate) use shell_link::{is_lnk_file, resolve_lnk_target};
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,46 @@ use std::path::{Path, PathBuf};
 pub(crate) fn delete_recent_links_for_targets(targets: &[String]) -> WincentResult<Vec<PathBuf>> {
     let recent_folder = PathBuf::from(get_windows_recent_folder()?);
     delete_recent_links_for_targets_in(&recent_folder, targets, resolve_lnk_target)
+}
+
+/// Removes all recognizable shortcuts of one target type from Recent, including orphans.
+pub(crate) fn delete_recent_links_by_kind(kind: DestListKind) -> WincentResult<Vec<PathBuf>> {
+    let recent_folder = PathBuf::from(get_windows_recent_folder()?);
+    delete_recent_links_by_kind_in(&recent_folder, kind)
+}
+
+fn delete_recent_links_by_kind_in(
+    recent_folder: &Path,
+    kind: DestListKind,
+) -> WincentResult<Vec<PathBuf>> {
+    let directory = match kind {
+        DestListKind::RecentFiles => false,
+        DestListKind::FrequentFolders => true,
+        DestListKind::Unknown => {
+            return Err(WincentError::InvalidArgument(
+                "unknown link target kind".to_string(),
+            ));
+        }
+    };
+    delete_recent_links_by_kind_with(recent_folder, directory, shell_link::link_targets_directory)
+}
+
+fn delete_recent_links_by_kind_with<F>(
+    recent_folder: &Path,
+    directory: bool,
+    mut classify: F,
+) -> WincentResult<Vec<PathBuf>>
+where
+    F: FnMut(&Path) -> WincentResult<Option<bool>>,
+{
+    let mut deleted = Vec::new();
+    for path in recent_lnk_paths(recent_folder)? {
+        if matches!(classify(&path), Ok(Some(value)) if value == directory) {
+            fs::remove_file(&path).map_err(WincentError::Io)?;
+            deleted.push(path);
+        }
+    }
+    Ok(deleted)
 }
 
 /// Finds shortcuts in the Windows Recent folder whose resolved target equals `target`.
@@ -60,6 +101,7 @@ where
     F: FnMut(&Path) -> WincentResult<Option<String>>,
 {
     let mut deleted = Vec::new();
+    let matcher = TargetMatcher::new(targets);
 
     for entry in fs::read_dir(recent_folder).map_err(WincentError::Io)? {
         let entry = entry.map_err(WincentError::Io)?;
@@ -74,7 +116,7 @@ where
             Ok(None) | Err(_) => continue,
         };
 
-        if resolved_target_matches(&resolved_target, targets) {
+        if matcher.matches(&resolved_target) {
             fs::remove_file(&path).map_err(WincentError::Io)?;
             deleted.push(path);
         }
@@ -83,10 +125,54 @@ where
     Ok(deleted)
 }
 
-fn resolved_target_matches(resolved_target: &str, targets: &[String]) -> bool {
-    targets
-        .iter()
-        .any(|target| paths_equal(resolved_target, target))
+struct TargetMatcher<'a> {
+    targets: &'a [String],
+    raw: HashSet<String>,
+    canonical: OnceCell<HashSet<String>>,
+}
+
+impl<'a> TargetMatcher<'a> {
+    fn new(targets: &'a [String]) -> Self {
+        let raw = targets
+            .iter()
+            .map(|target| normalize_path_lightweight(target))
+            .collect();
+        Self {
+            targets,
+            raw,
+            canonical: OnceCell::new(),
+        }
+    }
+
+    fn matches(&self, target: &str) -> bool {
+        self.matches_with(target, normalized_canonical_path)
+    }
+
+    fn matches_with(&self, target: &str, canonicalize: impl Fn(&str) -> String) -> bool {
+        let normalized = normalize_path_lightweight(target);
+        if self.raw.contains(&normalized) {
+            return true;
+        }
+        if self.raw.is_empty() || normalized.starts_with("\\\\") {
+            return false;
+        }
+        let canonical = self.canonical.get_or_init(|| {
+            self.targets
+                .iter()
+                .filter(|path| !normalize_path_lightweight(path).starts_with("\\\\"))
+                .map(|path| canonicalize(path))
+                .collect()
+        });
+        !canonical.is_empty() && canonical.contains(&canonicalize(target))
+    }
+}
+
+fn normalized_canonical_path(path: &str) -> String {
+    let normalized = Path::new(path).canonicalize().map_or_else(
+        |_| path.to_string(),
+        |value| value.to_string_lossy().into_owned(),
+    );
+    normalize_path_lightweight(&normalized)
 }
 
 fn sorted_lnk_file_paths(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Vec<PathBuf> {
@@ -126,10 +212,58 @@ mod tests {
     #[test]
     fn resolved_target_matching_uses_windows_path_semantics() {
         let targets = vec!["C:\\One".to_string(), "c:/two/".to_string()];
+        let matcher = TargetMatcher::new(&targets);
 
-        assert!(resolved_target_matches("c:/one/", &targets));
-        assert!(resolved_target_matches("C:\\TWO", &targets));
-        assert!(!resolved_target_matches("C:\\Other", &targets));
+        assert!(matcher.matches("c:/one/"));
+        assert!(matcher.matches("C:\\TWO"));
+        assert!(!matcher.matches("C:\\Other"));
+    }
+
+    #[test]
+    fn target_matcher_preserves_canonical_path_fallback() -> WincentResult<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("nested"))?;
+        let targets = vec![
+            root.path()
+                .join("nested")
+                .join("..")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let matcher = TargetMatcher::new(&targets);
+        assert!(matcher.matches(&root.path().to_string_lossy()));
+        Ok(())
+    }
+
+    #[test]
+    fn target_matcher_defers_canonicalization_until_raw_miss() {
+        use std::cell::Cell;
+
+        let targets = vec!["C:\\Work\\file.txt".to_string()];
+        let matcher = TargetMatcher::new(&targets);
+        let calls = Cell::new(0);
+        let canonicalize = |path: &str| {
+            calls.set(calls.get() + 1);
+            normalize_path_lightweight(path)
+        };
+        assert!(matcher.matches_with("c:/work/file.txt", canonicalize));
+        assert_eq!(calls.get(), 0);
+        assert!(!matcher.matches_with("C:\\Other\\file.txt", canonicalize));
+        assert_eq!(calls.get(), 2);
+        assert!(!matcher.matches_with("C:\\Another\\file.txt", canonicalize));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn target_matcher_never_canonicalizes_unc_targets() {
+        let targets = vec![r"\\offline\share\file.txt".to_string()];
+        let matcher = TargetMatcher::new(&targets);
+        assert!(matcher.matches_with("//offline/share/file.txt", |_| {
+            panic!("UNC path must not be canonicalized")
+        }));
+        assert!(!matcher.matches_with("C:\\Unrelated.txt", |_| {
+            panic!("UNC path must not be canonicalized")
+        }));
     }
 
     #[test]
@@ -257,8 +391,10 @@ mod tests {
         let recent_folder = tempfile::tempdir()?;
         let bad_link = recent_folder.path().join("bad.lnk");
         let matching_link = recent_folder.path().join("matching.lnk");
+        let unrelated_link = recent_folder.path().join("unrelated.lnk");
         fs::write(&bad_link, b"unreadable shortcut")?;
         fs::write(&matching_link, b"matching shortcut")?;
+        fs::write(&unrelated_link, b"unrelated shortcut")?;
         let target = "C:\\Work".to_string();
 
         let deleted = delete_recent_links_for_targets_in(
@@ -269,6 +405,8 @@ mod tests {
                     Err(WincentError::Io(std::io::Error::from(
                         std::io::ErrorKind::PermissionDenied,
                     )))
+                } else if path == unrelated_link {
+                    Ok(Some("C:\\Other".to_string()))
                 } else {
                     Ok(Some(target.clone()))
                 }
@@ -277,7 +415,149 @@ mod tests {
 
         assert_eq!(deleted, vec![matching_link.clone()]);
         assert!(bad_link.exists());
+        assert!(unrelated_link.exists());
         assert!(!matching_link.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn type_cleanup_keeps_other_type_and_unrecognized_shortcuts() -> WincentResult<()> {
+        let recent = tempfile::tempdir()?;
+        for (name, attributes) in [("file.lnk", 0x20_u32), ("folder.LNK", 0x10)] {
+            let mut bytes = vec![0_u8; SHELL_LINK_HEADER_SIZE as usize];
+            write_u32(&mut bytes, 0, SHELL_LINK_HEADER_SIZE);
+            bytes[4..20].copy_from_slice(&LINK_CLSID);
+            write_u32(&mut bytes, 0x18, attributes);
+            fs::write(recent.path().join(name), bytes)?;
+        }
+        fs::write(recent.path().join("invalid.lnk"), b"not a link")?;
+        let removed = delete_recent_links_by_kind_in(recent.path(), DestListKind::RecentFiles)?;
+        assert_eq!(removed.len(), 1);
+        assert!(!recent.path().join("file.lnk").exists());
+        assert!(recent.path().join("folder.LNK").exists());
+        assert!(recent.path().join("invalid.lnk").exists());
+        let removed = delete_recent_links_by_kind_in(recent.path(), DestListKind::FrequentFolders)?;
+        assert_eq!(removed.len(), 1);
+        assert!(recent.path().join("invalid.lnk").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn type_cleanup_skips_unreadable_link_and_continues() -> WincentResult<()> {
+        let recent = tempfile::tempdir()?;
+        let unreadable = recent.path().join("unreadable.lnk");
+        let matching = recent.path().join("matching.lnk");
+        fs::write(&unreadable, b"link")?;
+        fs::write(&matching, b"link")?;
+        let removed = delete_recent_links_by_kind_with(recent.path(), false, |path| {
+            if path == unreadable {
+                Err(WincentError::Io(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                ))
+            } else {
+                Ok(Some(false))
+            }
+        })?;
+        assert_eq!(removed, vec![matching.clone()]);
+        assert!(unreadable.exists());
+        assert!(!matching.exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "VM-only benchmark invoked after guarded fixture creation"]
+    fn compare_clear_strategies_vm() -> WincentResult<()> {
+        use std::collections::HashSet;
+        use std::time::Instant;
+
+        let root = PathBuf::from(
+            std::env::var("WINCENT_QAM_ROOT")
+                .map_err(|error| WincentError::InvalidArgument(error.to_string()))?,
+        );
+        let run_id = std::env::var("WINCENT_QAM_RUN_ID")
+            .map_err(|error| WincentError::InvalidArgument(error.to_string()))?;
+        if root != Path::new(r"C:\WincentTrack").join(format!("qam-{run_id}"))
+            || std::env::var("WINCENT_QAM_VM_ACK").ok().as_deref() != Some(&run_id)
+            || !root.join("backup-ready.txt").exists()
+        {
+            return Err(WincentError::InvalidArgument(
+                "VM benchmark guard failed".to_string(),
+            ));
+        }
+        let recent = PathBuf::from(get_windows_recent_folder()?);
+        let source = recent_lnk_paths(&recent)?;
+        let file_targets = fs::read_to_string(root.join("stress-files.txt"))?
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let folder_targets = fs::read_to_string(root.join("stress-folders.txt"))?
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if file_targets.len() <= 200 || folder_targets.len() <= 500 {
+            return Err(WincentError::InvalidArgument(
+                "stress fixture too small".to_string(),
+            ));
+        }
+        let mut results = String::from("kind\tmethod\titeration\tlinks\tdeleted\telapsed_us\n");
+        let mut extra_links = String::from("kind\titeration\tname\ttarget\n");
+        for (kind, targets) in [
+            (DestListKind::RecentFiles, file_targets),
+            (DestListKind::FrequentFolders, folder_targets),
+        ] {
+            for iteration in 0..3 {
+                let mut deleted_sets = Vec::new();
+                for method in ["type", "target"] {
+                    let copy = root.join(format!("bench-{kind:?}-{iteration}-{method}"));
+                    fs::create_dir(&copy)?;
+                    for link in &source {
+                        fs::copy(
+                            link,
+                            copy.join(link.file_name().ok_or_else(|| {
+                                WincentError::InvalidArgument("invalid link name".to_string())
+                            })?),
+                        )?;
+                    }
+                    let start = Instant::now();
+                    let deleted = if method == "type" {
+                        delete_recent_links_by_kind_in(&copy, kind)?
+                    } else {
+                        delete_recent_links_for_targets_in(&copy, &targets, resolve_lnk_target)?
+                    };
+                    let elapsed = start.elapsed().as_micros();
+                    let names: HashSet<_> = deleted
+                        .iter()
+                        .filter_map(|p| p.file_name())
+                        .map(|n| n.to_os_string())
+                        .collect();
+                    results.push_str(&format!(
+                        "{kind:?}\t{method}\t{iteration}\t{}\t{}\t{elapsed}\n",
+                        source.len(),
+                        deleted.len()
+                    ));
+                    deleted_sets.push(names);
+                }
+                if !deleted_sets[1].is_subset(&deleted_sets[0]) {
+                    return Err(WincentError::SystemError(format!(
+                        "target matching removed a link outside the {kind:?} type set"
+                    )));
+                }
+                for name in deleted_sets[0].difference(&deleted_sets[1]) {
+                    let target = resolve_lnk_target(&recent.join(name))?.unwrap_or_default();
+                    extra_links.push_str(&format!(
+                        "{kind:?}\t{iteration}\t{}\t{target}\n",
+                        name.to_string_lossy()
+                    ));
+                }
+                results.push_str(&format!(
+                    "{kind:?}\textra_type_only\t{iteration}\t{}\t{}\t0\n",
+                    source.len(),
+                    deleted_sets[0].difference(&deleted_sets[1]).count()
+                ));
+            }
+        }
+        fs::write(root.join("timings.tsv"), results)?;
+        fs::write(root.join("extra-links.tsv"), extra_links)?;
         Ok(())
     }
 

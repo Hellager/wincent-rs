@@ -4,26 +4,26 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use windows::core::{Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{PROPERTYKEY, VARIANT_BOOL};
 use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, IPersistFile, IPersistStream, IStream, CLSCTX_INPROC_SERVER, STREAM_SEEK_SET,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, IPersistStream, IStream, STREAM_SEEK_SET,
 };
 use windows::Win32::System::Variant::VT_BOOL;
 use windows::Win32::UI::Shell::{IShellLinkDataList, IShellLinkW, SHChangeNotify, ShellLink};
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{GUID, Interface, PCWSTR};
 
-use crate::shell::thread::run_on_sta_thread;
 use crate::destlist::parser::{
-    parse_bytes_with_kind, AutomaticDestinations, DestListEntry, DestListKind,
+    AutomaticDestinations, DestListEntry, DestListKind, parse_bytes_with_kind,
 };
 use crate::error::WincentError;
-use crate::recent_links::resolve_lnk_target;
 use crate::path::{normalize_path_lightweight, paths_equal};
+use crate::recent_links::resolve_lnk_target;
+use crate::shell::thread::run_on_sta_thread;
 use crate::windows::get_windows_recent_folder;
 use crate::{QuickAccess, WincentResult};
 
@@ -80,9 +80,7 @@ pub(super) fn rewrite_add_bytes(
     let old_dest = parsed
         .cfb_info()
         .stream("DestList")
-        .ok_or_else(|| WincentError::DestListParse("missing DestList stream".to_string()))?
-        .data()
-        .to_vec();
+        .map_or_else(Vec::new, |stream| stream.data().to_vec());
     let (dest_bytes, stream_name) = build_destlist_v4(
         parsed.dest_list().entries(),
         &old_dest,
@@ -680,6 +678,36 @@ mod tests {
         assert_eq!(read_u32(&dest, ENTRY_COUNT_OFFSET)?, 1);
         assert_eq!(read_u64(&dest, LAST_ENTRY_ID_OFFSET)?, 1);
         assert_eq!(read_u64(&dest, ACTION_COUNT_OFFSET)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn initializes_v4_with_an_orphan_numeric_stream() -> WincentResult<()> {
+        let mut cfb =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))?;
+        cfb.create_stream("/DestList")?;
+        cfb.create_stream("/1")?.write_all(b"orphan")?;
+        cfb.flush()?;
+        let original = cfb.into_inner().into_inner();
+        let parsed = parse_bytes_with_kind(original.clone(), DestListKind::RecentFiles)?;
+        super::super::validation::validate_editor_input(&parsed, DestListKind::RecentFiles)?;
+        let entry_id = next_entry_id(&parsed)?;
+        assert_eq!(entry_id, 2);
+        let numeric = shell_link_with_tracker();
+        let (dest, stream_name) = build_destlist_v4(
+            &[],
+            &[],
+            "C:\\Work\\first.txt",
+            &numeric,
+            DestListKind::RecentFiles,
+            entry_id,
+        )?;
+        let rewritten = replace_cfb_streams(original, &dest, &stream_name, &numeric)?;
+        let result = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
+        assert_eq!(result.dest_list().version(), 4);
+        assert_eq!(result.dest_list().entries().len(), 1);
+        assert!(result.cfb_info().stream("1").is_some());
+        assert!(result.cfb_info().stream("2").is_some());
         Ok(())
     }
 

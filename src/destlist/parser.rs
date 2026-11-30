@@ -3,12 +3,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::WincentResult;
 use crate::error::WincentError;
 use crate::path::{normalize_path_lightweight, paths_equal};
 use crate::windows::get_windows_recent_folder;
-use crate::WincentResult;
 
-use super::cfb::{decode_utf16_lossy, read_i32, read_u16, read_u32, read_u64, CompoundFile};
+use super::cfb::{CompoundFile, decode_utf16_lossy, read_i32, read_u16, read_u32, read_u64};
 
 /// Explorer Recent Files automatic destination AppID hash.
 pub const RECENT_FILES_APPID: &str = "5f7b5f1e01b83767.automaticDestinations-ms";
@@ -593,15 +593,16 @@ impl DestList {
     /// DestList format version.
     ///
     /// Explorer can keep an initialized CFB with a zero-length `DestList`
-    /// stream before the first Recent item is recorded. Such an empty stream
-    /// is represented as version `0`; it is not a persisted DestList format.
+    /// stream before the first Recent item is recorded. A stream-free CFB
+    /// also has version `0`; it is not a persisted DestList format.
     #[must_use]
     pub fn version(&self) -> u32 {
         self.version
     }
 
-    /// Returns whether Explorer stored a zero-length, not-yet-initialized
-    /// `DestList` stream.
+    /// Returns whether the DestList is uninitialized (version `0`).
+    ///
+    /// This is also true for a stream-free CFB without a `DestList` stream.
     #[must_use]
     pub fn is_empty_stream(&self) -> bool {
         self.version == 0 && self.declared_entry_count == 0 && self.entries.is_empty()
@@ -1426,9 +1427,15 @@ fn dest_list_kind_from_path(path: &Path) -> DestListKind {
 }
 
 fn parse_dest_list(cfb: &CompoundFile) -> WincentResult<DestList> {
-    let dest_list = cfb
-        .stream("DestList")
-        .ok_or_else(|| WincentError::DestListParse("DestList stream not found".to_string()))?;
+    let dest_list = match cfb.stream("DestList") {
+        Some(stream) => stream,
+        None if cfb.streams.is_empty() => &[],
+        None => {
+            return Err(WincentError::DestListParse(
+                "DestList stream not found".to_string(),
+            ));
+        }
+    };
 
     if dest_list.is_empty() {
         return Ok(DestList {
@@ -1444,7 +1451,7 @@ fn parse_dest_list(cfb: &CompoundFile) -> WincentResult<DestList> {
             entries: Vec::new(),
             diagnostics: vec![Diagnostic::info(
                 "destlist",
-                "DestList stream is empty and has not been initialized",
+                "DestList stream is absent or empty and has not been initialized",
             )],
         });
     }
@@ -2356,11 +2363,13 @@ mod tests {
 
         assert_eq!(hidden.ordinary_candidate_hidden(), Some(true));
 
-        assert!(visible_entries_for_kind(
-            &dest_list_for_test(4, vec![hidden]),
-            DestListKind::FrequentFolders,
-        )
-        .is_empty());
+        assert!(
+            visible_entries_for_kind(
+                &dest_list_for_test(4, vec![hidden]),
+                DestListKind::FrequentFolders,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2370,11 +2379,13 @@ mod tests {
 
         assert_eq!(hidden.ordinary_candidate_hidden(), Some(true));
 
-        assert!(visible_entries_for_kind(
-            &dest_list_for_test(4, vec![hidden]),
-            DestListKind::RecentFiles,
-        )
-        .is_empty());
+        assert!(
+            visible_entries_for_kind(
+                &dest_list_for_test(4, vec![hidden]),
+                DestListKind::RecentFiles,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2418,11 +2429,13 @@ mod tests {
 
         let mut negative_score = destlist_entry_for_test("C:\\Negative.txt", 3, 3, 0, 10, None);
         negative_score.score = -1.0;
-        assert!(visible_entries_for_kind(
-            &dest_list_for_test(4, vec![negative_score]),
-            DestListKind::RecentFiles,
-        )
-        .is_empty());
+        assert!(
+            visible_entries_for_kind(
+                &dest_list_for_test(4, vec![negative_score]),
+                DestListKind::RecentFiles,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2499,9 +2512,11 @@ mod tests {
 
         assert_eq!(parsed.cfb_entries().len(), 2);
         assert!(parsed.rule_entries().is_empty());
-        assert!(parsed
-            .shell_entries(DEFAULT_RECENT_FILES_RESULT_LIMIT)
-            .is_empty());
+        assert!(
+            parsed
+                .shell_entries(DEFAULT_RECENT_FILES_RESULT_LIMIT)
+                .is_empty()
+        );
     }
 
     #[test]

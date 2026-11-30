@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::WincentError;
-use crate::recent_links::delete_recent_links_for_targets;
 use crate::path::{normalize_path_lightweight, paths_equal};
+use crate::recent_links::{delete_recent_links_by_kind, delete_recent_links_for_targets};
 use crate::{QuickAccess, WincentResult};
 
 use super::parser::{
-    parse_bytes_with_kind, AutomaticDestinations, DestListEntry, DestListKind,
-    DEFAULT_RECENT_FILES_RESULT_LIMIT,
+    AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListKind,
+    parse_bytes_with_kind,
 };
 use super::{DestListItemUpdate, DestListManager};
 
@@ -44,10 +44,17 @@ impl DestListCommitResult {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkCleanup {
+    None,
+    Exact,
+    ByKind,
+}
+
 /// In-memory multi-step editor for one Quick Access backing file.
 ///
 /// Operations update only staged bytes. [`Self::commit`] rechecks the original
-/// file snapshot, validates the final v4 table, atomically replaces the backing
+/// file snapshot, validates the final v4 or uninitialized state, replaces the backing
 /// file, and then applies the matching Recent-directory shortcut changes.
 pub struct DestListEditSession {
     path: PathBuf,
@@ -57,6 +64,7 @@ pub struct DestListEditSession {
     snapshot: super::transaction::BackingFileSnapshot,
     staged: Vec<u8>,
     dirty: bool,
+    link_cleanup: LinkCleanup,
 }
 
 impl std::fmt::Debug for DestListEditSession {
@@ -99,6 +107,7 @@ impl DestListEditSession {
             snapshot,
             staged,
             dirty: false,
+            link_cleanup: LinkCleanup::None,
         })
     }
 
@@ -190,12 +199,28 @@ impl DestListEditSession {
         self.entry_by_id(entry_id)
     }
 
-    /// Removes all staged entries and all root numeric streams.
+    /// Rebuilds an empty CFB and removes shortcuts matching the original entries.
     pub fn empty_items(&mut self) -> WincentResult<Vec<DestListEntry>> {
+        self.clear_items(LinkCleanup::Exact)
+    }
+
+    /// Rebuilds an empty CFB and broadly deletes Recent shortcuts of this type.
+    ///
+    /// This includes shortcuts unrelated to this DestList, such as orphan and
+    /// user-created links. Classification relies on the Shell Link header;
+    /// unreadable or unrecognized links are skipped.
+    pub fn empty_items_with_broad_link_cleanup(&mut self) -> WincentResult<Vec<DestListEntry>> {
+        self.clear_items(LinkCleanup::ByKind)
+    }
+
+    fn clear_items(&mut self, cleanup: LinkCleanup) -> WincentResult<Vec<DestListEntry>> {
         let removed = self.items()?;
         let rewritten = super::empty::rewrite_empty(self.staged.clone(), self.kind)?;
         self.dirty |= rewritten != self.staged;
         self.staged = rewritten;
+        if cleanup == LinkCleanup::ByKind || self.link_cleanup == LinkCleanup::None {
+            self.link_cleanup = cleanup;
+        }
         Ok(removed)
     }
 
@@ -208,7 +233,7 @@ impl DestListEditSession {
     /// Atomically applies the staged backing-file bytes and Recent-link effects.
     pub fn commit(self) -> WincentResult<DestListCommitResult> {
         self.validate()?;
-        if !self.dirty {
+        if !self.dirty && self.link_cleanup == LinkCleanup::None {
             return self.result();
         }
         let result = self.result()?;
@@ -218,20 +243,23 @@ impl DestListEditSession {
             self.kind,
         )?);
         let final_paths = entry_paths(self.parsed()?);
-        let deletes: Vec<_> = original_paths
-            .iter()
-            .filter(|(key, _)| !final_paths.contains_key(*key))
-            .map(|(_, path)| path.clone())
-            .collect();
-        let creates: Vec<_> = final_paths
-            .iter()
-            .filter(|(key, _)| !original_paths.contains_key(*key))
-            .map(|(_, path)| path.clone())
-            .collect();
+        let deletes = removed_link_targets(&original_paths, &final_paths);
+        let creates = new_link_targets(
+            &original_paths,
+            &final_paths,
+            self.link_cleanup == LinkCleanup::ByKind,
+        );
 
-        let guard = super::transaction::DirectWriteGuard::acquire(&self.path)?;
-        super::remove::replace_file_atomically(&self.path, &self.staged, &guard, &self.snapshot)?;
-        drop(guard);
+        if self.dirty {
+            let guard = super::transaction::DirectWriteGuard::acquire(&self.path)?;
+            super::remove::replace_file_atomically(
+                &self.path,
+                &self.staged,
+                &guard,
+                &self.snapshot,
+            )?;
+            drop(guard);
+        }
 
         let live = fs::read(&self.path).map_err(|error| WincentError::DestListPostCommit {
             step: "read_live_destlist",
@@ -251,14 +279,21 @@ impl DestListEditSession {
                 source: Box::new(source),
             }
         })?;
-        super::validation::validate_writer_input(&parsed, self.kind).map_err(|source| {
+        super::validation::validate_editor_input(&parsed, self.kind).map_err(|source| {
             WincentError::DestListPostCommit {
                 step: "validate_live_destlist",
                 source: Box::new(source),
             }
         })?;
 
-        if !deletes.is_empty() {
+        if self.link_cleanup == LinkCleanup::ByKind {
+            delete_recent_links_by_kind(self.kind).map_err(|source| {
+                WincentError::DestListPostCommit {
+                    step: "delete_recent_links_by_kind",
+                    source: Box::new(source),
+                }
+            })?;
+        } else if !deletes.is_empty() {
             delete_recent_links_for_targets(&deletes).map_err(|source| {
                 WincentError::DestListPostCommit {
                     step: "delete_recent_links",
@@ -325,6 +360,29 @@ fn entry_paths(parsed: AutomaticDestinations) -> BTreeMap<String, String> {
             .or_insert_with(|| entry.path().to_string());
     }
     paths
+}
+
+fn new_link_targets(
+    original: &BTreeMap<String, String>,
+    final_paths: &BTreeMap<String, String>,
+    links_cleared: bool,
+) -> Vec<String> {
+    final_paths
+        .iter()
+        .filter(|(key, _)| links_cleared || !original.contains_key(*key))
+        .map(|(_, path)| path.clone())
+        .collect()
+}
+
+fn removed_link_targets(
+    original: &BTreeMap<String, String>,
+    final_paths: &BTreeMap<String, String>,
+) -> Vec<String> {
+    original
+        .iter()
+        .filter(|(key, _)| !final_paths.contains_key(*key))
+        .map(|(_, path)| path.clone())
+        .collect()
 }
 
 fn result_from_parsed(
@@ -426,6 +484,76 @@ mod tests {
             edit.commit(),
             Err(WincentError::DestListConcurrentModification(changed)) if changed == path
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn clear_then_add_recreates_even_preexisting_link_targets() {
+        let original = BTreeMap::from([("a".to_string(), "C:\\Work\\a.txt".to_string())]);
+        let final_paths = BTreeMap::from([
+            ("a".to_string(), "C:\\Work\\a.txt".to_string()),
+            ("b".to_string(), "C:\\Work\\b.txt".to_string()),
+        ]);
+        assert_eq!(
+            new_link_targets(&original, &final_paths, false),
+            ["C:\\Work\\b.txt"]
+        );
+        assert_eq!(
+            new_link_targets(&original, &final_paths, true),
+            ["C:\\Work\\a.txt", "C:\\Work\\b.txt"]
+        );
+        assert!(removed_link_targets(&original, &final_paths).is_empty());
+    }
+
+    #[test]
+    fn precise_clear_then_readd_keeps_existing_shortcut_untouched() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("recent.automaticDestinations-ms");
+        fs::write(&path, build_test_cfb())?;
+        let manager = DestListManager::new();
+        let mut edit = DestListEditSession::open_at(
+            &manager,
+            path,
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+        )?;
+        edit.empty_items()?;
+        assert_eq!(edit.link_cleanup, LinkCleanup::Exact);
+        let original = entry_paths(parse_bytes_with_kind(
+            edit.snapshot.bytes().to_vec(),
+            edit.kind,
+        )?);
+        let final_paths = BTreeMap::from([(
+            normalize_path_lightweight("C:\\Work\\a.txt"),
+            "C:\\Work\\a.txt".to_string(),
+        )]);
+        assert_eq!(
+            removed_link_targets(&original, &final_paths),
+            ["C:\\Work\\b.txt"]
+        );
+        assert!(new_link_targets(&original, &final_paths, false).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clear_modes_keep_the_stronger_cleanup_request() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("recent.automaticDestinations-ms");
+        fs::write(&path, build_test_cfb())?;
+        let manager = DestListManager::new();
+        let mut edit = DestListEditSession::open_at(
+            &manager,
+            path,
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+        )?;
+        assert_eq!(edit.empty_items()?.len(), 2);
+        assert_eq!(edit.link_cleanup, LinkCleanup::Exact);
+        assert!(edit.empty_items_with_broad_link_cleanup()?.is_empty());
+        assert_eq!(edit.link_cleanup, LinkCleanup::ByKind);
+        assert!(edit.empty_items()?.is_empty());
+        assert_eq!(edit.link_cleanup, LinkCleanup::ByKind);
+        edit.discard();
         Ok(())
     }
 

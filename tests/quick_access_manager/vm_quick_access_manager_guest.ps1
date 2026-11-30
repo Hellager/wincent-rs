@@ -170,6 +170,7 @@ try {
     $runnerArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $TestRunner,
         '-Root', $Root)
     if ($config.include_destlist_unit_tests) { $runnerArgs += '-IncludeDestListUnitTests' }
+    if ($config.empty_items_stress) { $runnerArgs += '-EmptyItemsStress' }
     $process = Start-Process -FilePath 'powershell.exe' `
         -ArgumentList $runnerArgs `
         -PassThru -WindowStyle Hidden

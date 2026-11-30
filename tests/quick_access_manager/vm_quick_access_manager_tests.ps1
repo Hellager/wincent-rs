@@ -1,7 +1,8 @@
 # Windows PowerShell 5.1. Invoked only by the guarded VM guest runner.
 param(
     [Parameter(Mandatory = $true)][string]$Root,
-    [switch]$IncludeDestListUnitTests
+    [switch]$IncludeDestListUnitTests,
+    [switch]$EmptyItemsStress
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,10 +16,21 @@ $SuiteLog = Join-Path $Root 'test.log'
 try {
     $listed = @(& $UnitExe '--list' 2>&1)
     if ($LASTEXITCODE -ne 0) { throw "Listing library tests failed: $LASTEXITCODE" }
+    $ignored = @(& $UnitExe '--list' '--ignored' 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw "Listing ignored library tests failed: $LASTEXITCODE" }
+    $ignoredNames = @{}
+    foreach ($line in $ignored) {
+        if ([string]$line -match '^(?<name>.+): test$') {
+            $ignoredNames[$Matches.name] = $true
+        }
+    }
     $tests = @(
         $listed | ForEach-Object {
             if ([string]$_ -match '^(?<name>.+): test$') { $Matches.name }
-        } | Where-Object { $_ -and ($IncludeDestListUnitTests -or $_ -notmatch '^destlist::') }
+        } | Where-Object {
+            $_ -and -not $ignoredNames.ContainsKey($_) -and
+            ($IncludeDestListUnitTests -or $_ -notmatch '^destlist::')
+        }
     )
     if ($tests.Count -eq 0) { throw 'No non-destlist library tests were discovered' }
     $tests | Set-Content -LiteralPath $UnitList -Encoding UTF8
@@ -34,7 +46,8 @@ try {
     }
     Set-Content -LiteralPath $UnitCount -Value $passed -Encoding ASCII
 
-    $command = "`"$SuiteExe`" --ignored --exact quick_access_manager --nocapture >> `"$SuiteLog`" 2>&1"
+    $case = if ($EmptyItemsStress) { 'empty_items_stress' } else { 'quick_access_manager' }
+    $command = "`"$SuiteExe`" --ignored --exact $case --nocapture >> `"$SuiteLog`" 2>&1"
     & cmd.exe /d /c $command
     exit $LASTEXITCODE
 } catch {

@@ -1,8 +1,8 @@
 //! Validation matching Explorer's observed v4 DestList acceptance boundary.
 
+use crate::WincentResult;
 use crate::destlist::parser::{AutomaticDestinations, DestListKind};
 use crate::error::WincentError;
-use crate::WincentResult;
 
 /// Validates the table-level conditions checked by the observed Windows v4 parser.
 ///
@@ -54,7 +54,7 @@ pub(super) fn validate_writer_input(
     Ok(())
 }
 
-/// Accepts either a persisted v4 table or Explorer's zero-length uninitialized state.
+/// Accepts a persisted v4 table, a zero-length DestList, or a stream-free CFB.
 pub(super) fn validate_editor_input(
     parsed: &AutomaticDestinations,
     kind: DestListKind,
@@ -67,11 +67,13 @@ pub(super) fn validate_editor_input(
             "unknown DestList kind cannot be rewritten".to_string(),
         ));
     }
-    let dest_stream = parsed
-        .cfb_info()
-        .stream("DestList")
-        .ok_or_else(|| WincentError::DestListParse("missing DestList stream".to_string()))?;
-    if !dest_stream.is_empty() || !parsed.dest_list().entries().is_empty() {
+    let streams = parsed.cfb_info().streams();
+    let uninitialized = streams.is_empty()
+        || parsed
+            .cfb_info()
+            .stream("DestList")
+            .is_some_and(|stream| stream.is_empty());
+    if !uninitialized || !parsed.dest_list().entries().is_empty() {
         return Err(WincentError::DestListParse(
             "invalid uninitialized DestList state".to_string(),
         ));
@@ -115,6 +117,21 @@ mod tests {
             validate_writer_input(&parsed, DestListKind::RecentFiles)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn accepts_zero_length_destlist_with_orphan_streams() -> WincentResult<()> {
+        let mut cfb =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))?;
+        cfb.create_stream("/DestList")?;
+        cfb.create_stream("/1")?.write_all(b"orphan")?;
+        cfb.create_storage("/nested")?;
+        cfb.create_stream("/nested/2")?.write_all(b"orphan")?;
+        cfb.flush()?;
+        let parsed =
+            parse_bytes_with_kind(cfb.into_inner().into_inner(), DestListKind::RecentFiles)?;
+        assert_eq!(parsed.dest_list().version(), 0);
+        validate_editor_input(&parsed, DestListKind::RecentFiles)
     }
 
     #[test]

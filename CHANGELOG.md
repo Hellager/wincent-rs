@@ -31,6 +31,18 @@
 
 ## Unreleased
 
+### Changed
+- Direct `DestListManager::empty_items` now rebuilds a root-only CFB and deletes
+  only Recent links matching removed DestList entry paths (not numeric stream targets);
+  orphan, parent and re-added entry links remain. The new
+  `empty_items_with_broad_link_cleanup` deletes all recognizable links
+  of the selected type across Recent, including unrelated and user-created links,
+  based on the possibly inaccurate Shell Link header directory attribute.
+- Uninitialized zero-length DestList streams with orphan streams can be edited
+  and cleared. Type-based cleanup skips individual unreadable links.
+- Cached target-path matches for precise Recent link cleanup, with filesystem
+  canonicalization deferred until a raw path comparison misses.
+
 ## [0.3.3-alpha.2] - 2026-11-11
 
 ### Changed

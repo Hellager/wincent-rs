@@ -1,6 +1,7 @@
-use crate::error::WincentError;
 use crate::WincentResult;
+use crate::error::WincentError;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 pub(super) const SHELL_LINK_HEADER_SIZE: u32 = 0x4c;
@@ -10,6 +11,7 @@ pub(super) const LINK_CLSID: [u8; 16] = [
 pub(super) const HAS_LINK_TARGET_ID_LIST: u32 = 0x0000_0001;
 pub(super) const HAS_LINK_INFO: u32 = 0x0000_0002;
 const FORCE_NO_LINK_INFO: u32 = 0x0000_0200;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 pub(super) const HAS_NAME: u32 = 0x0000_0004;
 pub(super) const HAS_RELATIVE_PATH: u32 = 0x0000_0008;
 const HAS_WORKING_DIR: u32 = 0x0000_0010;
@@ -63,6 +65,22 @@ pub(crate) fn resolve_lnk_target(lnk_path: &Path) -> WincentResult<Option<String
     Ok(Some(
         parent.join(relative_path).to_string_lossy().into_owned(),
     ))
+}
+
+pub(super) fn link_targets_directory(lnk_path: &Path) -> WincentResult<Option<bool>> {
+    let mut file = fs::File::open(lnk_path).map_err(WincentError::Io)?;
+    let mut header = [0_u8; SHELL_LINK_HEADER_SIZE as usize];
+    if let Err(error) = file.read_exact(&mut header) {
+        return if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            Ok(None)
+        } else {
+            Err(WincentError::Io(error))
+        };
+    }
+    Ok(looks_like_lnk(&header).then(|| {
+        read_u32(&header, 0x18).expect("validated Shell Link header") & FILE_ATTRIBUTE_DIRECTORY
+            != 0
+    }))
 }
 
 fn read_shell_link_summary(lnk_path: &Path) -> WincentResult<Option<ShellLinkSummary>> {

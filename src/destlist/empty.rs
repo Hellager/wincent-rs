@@ -1,86 +1,153 @@
-//! Direct clearing of DestList entries and numeric streams.
+//! Rebuild an empty, valid DestList CFB container.
 
-use std::collections::BTreeSet;
-use std::io::{Cursor, Write};
-use std::path::Path;
+use std::io::Cursor;
 
-use crate::error::WincentError;
 use crate::WincentResult;
+use crate::error::WincentError;
 
-use super::parser::{parse_bytes_with_kind, DestListKind};
-
-const DEST_LIST_HEADER_LEN: usize = 0x20;
+use super::parser::{DestListKind, parse_bytes_with_kind};
 
 pub(super) fn rewrite_empty(original: Vec<u8>, kind: DestListKind) -> WincentResult<Vec<u8>> {
     let parsed = parse_bytes_with_kind(original.clone(), kind)?;
     super::validation::validate_editor_input(&parsed, kind)?;
-    let old_dest = parsed
-        .cfb_info()
-        .stream("DestList")
-        .ok_or_else(|| WincentError::DestListParse("missing DestList stream".to_string()))?
-        .data();
-    if old_dest.is_empty() {
+    let info = parsed.cfb_info();
+    if info.streams().is_empty()
+        && info.directory_entries().len() == 1
+        && info.directory_entries()[0].object_type() == 5
+    {
         return Ok(original);
     }
-    if old_dest.len() < DEST_LIST_HEADER_LEN {
-        return Err(WincentError::DestListParse(
-            "DestList stream is shorter than its v4 header".to_string(),
-        ));
-    }
 
-    let mut header = old_dest[..DEST_LIST_HEADER_LEN].to_vec();
-    write_u32(&mut header, 0x04, 0)?;
-    write_u32(&mut header, 0x08, 0)?;
-    write_u32(&mut header, 0x0c, 0)?;
-
-    let numeric_streams: BTreeSet<_> = parsed
-        .cfb_info()
-        .streams()
-        .iter()
-        .filter(|stream| stream.path().parent() == Some(Path::new("/")))
-        .filter_map(|stream| canonical_numeric_name(stream.name()))
-        .collect();
-
-    let mut compound = ::cfb::CompoundFile::open(Cursor::new(original)).map_err(|error| {
-        WincentError::DestListParse(format!("failed to open writable CFB image: {error}"))
-    })?;
-    {
-        let mut stream = compound.create_stream("/DestList").map_err(|error| {
-            WincentError::DestListParse(format!("failed to replace DestList stream: {error}"))
-        })?;
-        stream.write_all(&header).map_err(WincentError::Io)?;
-    }
-    for stream_name in numeric_streams {
-        compound
-            .remove_stream(format!("/{stream_name}"))
-            .map_err(|error| {
-                WincentError::DestListParse(format!(
-                    "failed to remove numeric stream {stream_name}: {error}"
-                ))
-            })?;
-    }
+    let version = match info.major_version() {
+        3 => ::cfb::Version::V3,
+        4 => ::cfb::Version::V4,
+        other => {
+            return Err(WincentError::DestListParse(format!(
+                "unsupported CFB version: {other}"
+            )));
+        }
+    };
+    // Removing streams in place can leave storage entries and allocated sectors behind.
+    let mut compound = ::cfb::CompoundFile::create_with_version(version, Cursor::new(Vec::new()))
+        .map_err(WincentError::Io)?;
     compound.flush().map_err(WincentError::Io)?;
     let rewritten = compound.into_inner().into_inner();
     let reparsed = parse_bytes_with_kind(rewritten.clone(), kind)?;
-    super::validation::validate_writer_input(&reparsed, kind)?;
-    if !reparsed.dest_list().entries().is_empty() {
+    super::validation::validate_editor_input(&reparsed, kind)?;
+    if !reparsed.dest_list().entries().is_empty()
+        || !reparsed.cfb_info().streams().is_empty()
+        || reparsed.cfb_info().directory_entries().len() != 1
+        || reparsed.cfb_info().directory_entries()[0].object_type() != 5
+    {
         return Err(WincentError::DestListParse(
-            "rewritten DestList is not empty".to_string(),
+            "rewritten CFB still contains non-root directory entries".to_string(),
         ));
     }
     Ok(rewritten)
 }
 
-fn canonical_numeric_name(name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    let value = u32::from_str_radix(&lower, 16).ok()?;
-    (format!("{value:x}") == lower).then_some(lower)
-}
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
 
-fn write_u32(data: &mut [u8], offset: usize, value: u32) -> WincentResult<()> {
-    let bytes = data.get_mut(offset..offset + 4).ok_or_else(|| {
-        WincentError::DestListParse(format!("missing u32 at DestList offset 0x{offset:x}"))
-    })?;
-    bytes.copy_from_slice(&value.to_le_bytes());
-    Ok(())
+    use super::*;
+
+    #[test]
+    fn clears_all_streams_including_nested_and_pinned_folder_streams() -> WincentResult<()> {
+        for kind in [DestListKind::RecentFiles, DestListKind::FrequentFolders] {
+            let mut cfb = ::cfb::CompoundFile::create_with_version(
+                ::cfb::Version::V3,
+                Cursor::new(Vec::new()),
+            )
+            .map_err(WincentError::Io)?;
+            let mut dest = vec![0_u8; 0x20];
+            dest[..4].copy_from_slice(&4_u32.to_le_bytes());
+            cfb.create_stream("/DestList")
+                .map_err(WincentError::Io)?
+                .write_all(&dest)
+                .map_err(WincentError::Io)?;
+            cfb.create_stream("/1")
+                .map_err(WincentError::Io)?
+                .write_all(b"pinned folder payload")
+                .map_err(WincentError::Io)?;
+            cfb.create_stream("/DestListPropertyStore")
+                .map_err(WincentError::Io)?
+                .write_all(b"extra payload")
+                .map_err(WincentError::Io)?;
+            cfb.create_storage("/nested").map_err(WincentError::Io)?;
+            cfb.create_stream("/nested/other")
+                .map_err(WincentError::Io)?
+                .write_all(b"nested payload")
+                .map_err(WincentError::Io)?;
+            cfb.flush().map_err(WincentError::Io)?;
+            let original = cfb.into_inner().into_inner();
+            let rewritten = rewrite_empty(original.clone(), kind)?;
+            assert_eq!(&rewritten[..8], &original[..8]);
+            let parsed = parse_bytes_with_kind(rewritten.clone(), kind)?;
+            assert_eq!(parsed.dest_list().version(), 0);
+            assert!(parsed.dest_list().entries().is_empty());
+            assert!(parsed.cfb_info().streams().is_empty());
+            assert_eq!(parsed.cfb_info().directory_entries().len(), 1);
+            assert_eq!(parsed.cfb_info().directory_entries()[0].object_type(), 5);
+            assert!(rewritten.len() < original.len());
+            assert_eq!(rewrite_empty(rewritten.clone(), kind)?, rewritten);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clears_zero_length_dest_list_and_orphan_storage() -> WincentResult<()> {
+        let mut cfb =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))
+                .map_err(WincentError::Io)?;
+        cfb.create_stream("/DestList").map_err(WincentError::Io)?;
+        cfb.create_storage("/orphan").map_err(WincentError::Io)?;
+        let rewritten = rewrite_empty(cfb.into_inner().into_inner(), DestListKind::RecentFiles)?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
+        assert_eq!(parsed.cfb_info().directory_entries().len(), 1);
+        assert_eq!(parsed.cfb_info().directory_entries()[0].object_type(), 5);
+        assert!(parsed.cfb_info().streams().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clears_zero_length_destlist_with_orphan_streams() -> WincentResult<()> {
+        let mut cfb =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))?;
+        cfb.create_stream("/DestList")?;
+        cfb.create_stream("/1")?.write_all(b"orphan")?;
+        cfb.flush()?;
+        let rewritten = rewrite_empty(cfb.into_inner().into_inner(), DestListKind::RecentFiles)?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
+        assert!(parsed.cfb_info().streams().is_empty());
+        assert_eq!(parsed.cfb_info().directory_entries().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stream_free_cfb_with_orphan_storage_is_rebuilt() -> WincentResult<()> {
+        let mut cfb =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))?;
+        cfb.create_storage("/orphan")?;
+        cfb.flush()?;
+        let rewritten = rewrite_empty(cfb.into_inner().into_inner(), DestListKind::RecentFiles)?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
+        assert_eq!(parsed.cfb_info().directory_entries().len(), 1);
+        assert!(parsed.cfb_info().streams().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn retains_v4_cfb_version_when_clearing() -> WincentResult<()> {
+        let mut cfb =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V4, Cursor::new(Vec::new()))
+                .map_err(WincentError::Io)?;
+        cfb.create_stream("/DestList").map_err(WincentError::Io)?;
+        let rewritten = rewrite_empty(cfb.into_inner().into_inner(), DestListKind::RecentFiles)?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
+        assert_eq!(parsed.cfb_info().major_version(), 4);
+        assert_eq!(parsed.cfb_info().directory_entries().len(), 1);
+        assert!(parsed.cfb_info().streams().is_empty());
+        Ok(())
+    }
 }

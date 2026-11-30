@@ -37,8 +37,9 @@
 //! through [`AutomaticDestinations::dest_list_property_store`] when parsing a
 //! backing file with [`DestListManager::parse_file`].
 //! Explorer can also keep a zero-length `DestList` stream before the first
-//! item is recorded. The parser represents that uninitialized state as version
-//! `0`; it is not a persisted DestList format version.
+//! item is recorded. An empty CFB may have no `DestList` stream at all.
+//! The parser represents either uninitialized state as version `0`; it is
+//! not a persisted DestList format version.
 //!
 //! A parsed entry is not necessarily visible in Explorer. Explorer also
 //! applies version- and list-specific metadata filters and loads the expected
@@ -65,16 +66,16 @@ mod validation;
 
 pub use edit::{DestListCommitResult, DestListEditSession};
 pub use manager::DestListManager;
+pub use parser::{
+    AutomaticDestinations, CfbDirectoryEntry, CfbInfo, CfbStream,
+    DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS, DEFAULT_RECENT_FILES_RESULT_LIMIT,
+    DEST_LIST_PROPERTY_STORE_STREAM, DestList, DestListEntry, DestListKind, DestListRuleSet,
+    Diagnostic, DiagnosticSeverity, FREQUENT_FOLDERS_MIN_ACCESS_COUNT, PathSource,
+};
+pub(crate) use parser::{FrequentFolderPinStatus, frequent_folder_pin_status};
 pub(crate) use parser::{
     frequent_folders_dest_path, parse_file, parse_file_if_exists, recent_files_dest_path,
 };
-pub use parser::{
-    AutomaticDestinations, CfbDirectoryEntry, CfbInfo, CfbStream, DestList, DestListEntry,
-    DestListKind, DestListRuleSet, Diagnostic, DiagnosticSeverity, PathSource,
-    DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS, DEFAULT_RECENT_FILES_RESULT_LIMIT,
-    DEST_LIST_PROPERTY_STORE_STREAM, FREQUENT_FOLDERS_MIN_ACCESS_COUNT,
-};
-pub(crate) use parser::{frequent_folder_pin_status, FrequentFolderPinStatus};
 
 /// Zero-based destination for a direct DestList item move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

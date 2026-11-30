@@ -1,8 +1,9 @@
 # QuickAccessManager VM acceptance suite
 
 End-to-end validation of the **current manager and standalone APIs** on a dedicated
-Windows 10 or Windows 11 VMware guest. This is a correctness suite, not a
-latency benchmark. See [README.cn.md](README.cn.md) for Chinese instructions.
+Windows 10 or Windows 11 VMware guest. The default run is a correctness suite;
+the optional `-EmptyItemsStress` mode also records clear timings (not a
+controlled latency benchmark). See [README.cn.md](README.cn.md) for Chinese instructions.
 
 ## Safety and execution
 
@@ -31,6 +32,10 @@ must permit VMware guest operations and restarting that user's Explorer.
    `-Platform win11` runs the same native fixtures on a Windows 11 guest.
    `-EvidenceDir <new-directory>` selects the local evidence directory.
    Encrypted VMs can provide `WINCENT_VM_PASSWORD` or `-VmPassword`.
+   `-EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200`
+   runs the guarded 210-file/510-folder clear and shortcut-strategy comparison
+   on the Win10 guest. It checks precise cleanup separately from the
+   broad `empty_items_with_broad_link_cleanup` type-based cleanup.
 
 Host execution is limited to compilation (`cargo test --no-run`), VMware
 orchestration, screenshots and evidence transfer. There is **no host test
