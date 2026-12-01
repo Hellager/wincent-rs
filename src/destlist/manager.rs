@@ -111,7 +111,7 @@ impl DestListManager {
     ///
     /// `QuickAccess::All` is rejected because Windows provides no atomic
     /// transaction spanning the Recent Files and Frequent Folders files.
-    pub fn edit(&self, qa_type: QuickAccess) -> WincentResult<DestListEditSession> {
+    pub(crate) fn edit(&self, qa_type: QuickAccess) -> WincentResult<DestListEditSession> {
         DestListEditSession::open(self, qa_type)
     }
 
@@ -255,7 +255,7 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns validation, concurrency, or I/O errors.
-    pub fn update_item<P: AsRef<Path>>(
+    pub(crate) fn update_item<P: AsRef<Path>>(
         &self,
         path: P,
         qa_type: QuickAccess,
@@ -269,7 +269,7 @@ impl DestListManager {
     }
 
     /// Updates one entry selected by its exact DestList entry id.
-    pub fn update_entry(
+    pub(crate) fn update_entry(
         &self,
         entry_id: u64,
         qa_type: QuickAccess,
