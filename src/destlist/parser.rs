@@ -673,6 +673,10 @@ impl DestList {
 
     /// Parsed DestList entries, including hidden or dangling entries that
     /// Explorer may omit from a query.
+    ///
+    /// This returns the entries of this already-parsed DestList. To query a
+    /// Quick Access category's backing file, use
+    /// [`crate::destlist::DestListManager::entries`].
     #[must_use]
     pub fn entries(&self) -> &[DestListEntry] {
         &self.entries

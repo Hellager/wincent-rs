@@ -35,7 +35,7 @@ must permit VMware guest operations and restarting that user's Explorer.
    `-EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200`
    runs the guarded 210-file/510-folder clear and shortcut-strategy comparison
    on the Win10 guest. It checks precise cleanup separately from the
-   broad `empty_items_with_broad_link_cleanup` type-based cleanup.
+   broad `empty_entries_with_broad_link_cleanup` type-based cleanup.
 
 Host execution is limited to compilation (`cargo test --no-run`), VMware
 orchestration, screenshots and evidence transfer. There is **no host test

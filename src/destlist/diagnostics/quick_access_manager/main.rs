@@ -90,7 +90,7 @@ fn empty_items_stress() -> TestResult {
     let root = guarded_root()?;
     let mut checks = Checks::new(&root)?;
     let manager = DestListManager::new();
-    manager.empty_items_with_broad_link_cleanup(QuickAccess::All)?;
+    manager.empty_entries_with_broad_link_cleanup(QuickAccess::All)?;
     let targets = root.join("targets");
     fs::create_dir(&targets)?;
     let mut files = Vec::new();
@@ -386,7 +386,7 @@ fn empty_items_stress() -> TestResult {
         capture_empty_probe(&root, category, file, "direct-final", &mut probe)?;
     }
     let start = Instant::now();
-    let removed = manager.empty_items_with_broad_link_cleanup(QuickAccess::All)?;
+    let removed = manager.empty_entries_with_broad_link_cleanup(QuickAccess::All)?;
     times.push_str(&format!(
         "All-broad-link-cleanup\t{}\t{}\n",
         removed.len(),

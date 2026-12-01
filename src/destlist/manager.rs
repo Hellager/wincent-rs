@@ -117,6 +117,10 @@ impl DestListManager {
 
     /// Returns every raw DestList entry without UI filtering or result limits.
     ///
+    /// Unlike [`crate::destlist::DestList::entries`], which returns the entries
+    /// of one already-parsed DestList, this reads the selected Quick Access
+    /// category's backing file and returns all persisted entries.
+    ///
     /// # Errors
     ///
     /// Returns file I/O or DestList parsing errors.
@@ -296,7 +300,7 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns validation, concurrency, link-cleanup, or I/O errors.
-    pub fn empty_items_with_broad_link_cleanup(
+    pub fn empty_entries_with_broad_link_cleanup(
         &self,
         qa_type: QuickAccess,
     ) -> WincentResult<Vec<DestListEntry>> {

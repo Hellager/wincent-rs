@@ -31,11 +31,27 @@
 
 ## Unreleased
 
+### Breaking
+
+- Removed `QuickAccessManager::get_items`; use `item_paths`, which returns
+  UI-visible items as `Vec<PathBuf>`.
+- Renamed `QuickAccessManager::get_item_paths` to `item_paths` and
+  `get_item_status` to `item_status`.
+- `QuickAccessManager::find_items_containing` now returns `Vec<PathBuf>`.
+- Renamed `DestListManager::items` to `entries` and `ui_items` to `ui_entries`;
+  removed the `get_items` and `get_ui_items` aliases.
+- Renamed `DestListManager::find_items_containing` to
+  `find_entries_containing`.
+- Renamed `DestListManager::empty_items` to `empty_entries` and
+  `empty_items_with_broad_link_cleanup` to
+  `empty_entries_with_broad_link_cleanup`.
+- `get_recent_files` and `get_frequent_folders` now return `Vec<PathBuf>`.
+
 ### Changed
-- Direct `DestListManager::empty_items` now rebuilds a root-only CFB and deletes
+- Direct `DestListManager::empty_entries` now rebuilds a root-only CFB and deletes
   only Recent links matching removed DestList entry paths (not numeric stream targets);
-  orphan, parent and re-added entry links remain. The new
-  `empty_items_with_broad_link_cleanup` deletes all recognizable links
+  orphan, parent and re-added entry links remain. The broad variant
+  `empty_entries_with_broad_link_cleanup` deletes all recognizable links
   of the selected type across Recent, including unrelated and user-created links,
   based on the possibly inaccurate Shell Link header directory attribute.
 - Uninitialized zero-length DestList streams with orphan streams can be edited

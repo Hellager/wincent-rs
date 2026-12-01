@@ -339,6 +339,8 @@ impl QuickAccessManager {
     /// membership. An empty keyword returns all queried items, matching
     /// [`str::contains`] behavior.
     ///
+    /// The matching items are returned as [`PathBuf`] values.
+    ///
     /// # Errors
     ///
     /// Returns query errors from [`Self::item_paths`].

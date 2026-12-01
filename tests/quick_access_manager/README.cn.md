@@ -55,7 +55,7 @@ entry 对应的父目录 `.lnk`，类型模式随后删除它。目标路径集�
 `temp/track_wincent/evidence/qam-win10-20261130-142306-081e29b9/`，
 guest 文件恢复及整机回滚均通过。后续脚本已改为只统计实际执行的单元测试。
 
-改名为 `empty_items_with_broad_link_cleanup`、精确模式采用净差异以及测试集合
+改名为 `empty_items_with_broad_link_cleanup`（现为 `empty_entries_with_broad_link_cleanup`）、精确模式采用净差异以及测试集合
 断言后，Win10 22H2 VM 复跑 31 项专项检查和 215 项实际执行的库单元测试，
 全部通过；guest 恢复与整机快照回滚通过。210 文件、510 目录和 All 720 项
 精确清空单轮分别约 192 ms、239 ms、378 ms。广范围清空在已经空的 CFB 上
