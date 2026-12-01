@@ -1,6 +1,6 @@
 # Status Query VM Validation
 
-Validates `QuickAccessManager::get_item_status()` against Explorer Shell query
+Validates `QuickAccessManager::item_status()` against Explorer Shell query
 results and measures its query cost.
 
 ## Run

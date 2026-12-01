@@ -152,7 +152,7 @@ fn empty_items_stress() -> TestResult {
             .collect();
         expected
             .iter()
-            .all(|path| actual.contains(&normalized(&path.to_string_lossy())))
+            .all(|path| actual.contains(&normalized(path)))
     };
     let same_entry_set = |left: &[DestListEntry], right: &[DestListEntry]| {
         let mut left_paths: Vec<_> = left.iter().map(|item| normalized(item.path())).collect();
@@ -171,20 +171,20 @@ fn empty_items_stress() -> TestResult {
     )?;
     checks.require(
         "fixture.recent_over_200",
-        manager.items(QuickAccess::RecentFiles)?.len() > 200
-            && contains_fixture(&manager.items(QuickAccess::RecentFiles)?, &files),
-        manager.items(QuickAccess::RecentFiles)?.len(),
+        manager.entries(QuickAccess::RecentFiles)?.len() > 200
+            && contains_fixture(&manager.entries(QuickAccess::RecentFiles)?, &files),
+        manager.entries(QuickAccess::RecentFiles)?.len(),
     )?;
     checks.require(
         "fixture.frequent_over_500",
-        manager.items(QuickAccess::FrequentFolders)?.len() > 500
-            && contains_fixture(&manager.items(QuickAccess::FrequentFolders)?, &folders),
-        manager.items(QuickAccess::FrequentFolders)?.len(),
+        manager.entries(QuickAccess::FrequentFolders)?.len() > 500
+            && contains_fixture(&manager.entries(QuickAccess::FrequentFolders)?, &folders),
+        manager.entries(QuickAccess::FrequentFolders)?.len(),
     )?;
     checks.require(
         "fixture.pinned",
         manager
-            .items(QuickAccess::FrequentFolders)?
+            .entries(QuickAccess::FrequentFolders)?
             .iter()
             .any(|item| item.is_pinned() && item.path() == pinned.to_string_lossy()),
         true,
@@ -242,9 +242,9 @@ fn empty_items_stress() -> TestResult {
         (QuickAccess::RecentFiles, &recent_path, &files),
         (QuickAccess::FrequentFolders, &frequent_path, &folders),
     ] {
-        let before = manager.items(category)?;
+        let before = manager.entries(category)?;
         let start = Instant::now();
-        let removed = manager.empty_items(category)?;
+        let removed = manager.empty_entries(category)?;
         let us = start.elapsed().as_micros();
         times.push_str(&format!("{category:?}\t{}\t{us}\n", removed.len()));
         let parsed = DestListManager::parse_file(file)?;
@@ -299,7 +299,7 @@ fn empty_items_stress() -> TestResult {
             remaining == expected_links,
             remaining,
         )?;
-        let repeated = manager.empty_items(category)?;
+        let repeated = manager.empty_entries(category)?;
         checks.require(
             &format!("empty.{category:?}.repeat"),
             repeated.is_empty() && link_counts()? == expected_links,
@@ -322,10 +322,10 @@ fn empty_items_stress() -> TestResult {
         "direct-add",
         &mut probe,
     )?;
-    let recent_before = manager.items(QuickAccess::RecentFiles)?;
-    let frequent_before = manager.items(QuickAccess::FrequentFolders)?;
+    let recent_before = manager.entries(QuickAccess::RecentFiles)?;
+    let frequent_before = manager.entries(QuickAccess::FrequentFolders)?;
     let start = Instant::now();
-    let removed = manager.empty_items(QuickAccess::All)?;
+    let removed = manager.empty_entries(QuickAccess::All)?;
     times.push_str(&format!(
         "All\t{}\t{}\n",
         removed.len(),
@@ -444,13 +444,15 @@ fn capture_empty_probe(
     Ok(())
 }
 
-fn normalized(path: &str) -> String {
-    path.replace('/', "\\")
+fn normalized(path: impl AsRef<Path>) -> String {
+    path.as_ref()
+        .to_string_lossy()
+        .replace('/', "\\")
         .trim_end_matches('\\')
         .to_lowercase()
 }
 
-fn same_paths(left: &[String], right: &[String]) -> bool {
+fn same_paths<L: AsRef<Path>, R: AsRef<Path>>(left: &[L], right: &[R]) -> bool {
     left.len() == right.len()
         && left
             .iter()
@@ -501,7 +503,7 @@ fn snapshot(root: &Path, name: &str, manager: &QuickAccessManager) -> TestResult
     for category in CATEGORIES {
         fs::write(
             directory.join(format!("{category:?}.txt")),
-            format!("{:#?}", manager.get_items(category)),
+            format!("{:#?}", manager.item_paths(category)),
         )?;
     }
     Ok(())
@@ -618,7 +620,7 @@ fn invalid_inputs(checks: &mut Checks, manager: &QuickAccessManager, targets: &P
             &missing,
         )?;
     }
-    let status = manager.get_item_status("");
+    let status = manager.item_status("");
     checks.check(
         "errors.status_empty",
         matches!(status, Err(WincentError::InvalidPath(_))),
@@ -626,7 +628,7 @@ fn invalid_inputs(checks: &mut Checks, manager: &QuickAccessManager, targets: &P
     )?;
     checks.check(
         "errors.status_missing",
-        manager.get_item_status(&missing)? == QuickAccessStatus::default(),
+        manager.item_status(&missing)? == QuickAccessStatus::default(),
         &missing,
     )?;
     for (name, directory, category) in [
@@ -688,7 +690,7 @@ fn fixture(
             parsed
                 .cfb_entries()
                 .iter()
-                .any(|entry| normalized(entry.path()) == normalized(&path.to_string_lossy()))
+                .any(|entry| normalized(entry.path()) == normalized(path))
         }))
     });
     checks.require("fixture.recent_25_persisted", persisted.is_ok(), persisted)?;
@@ -717,7 +719,7 @@ fn fixture(
         checks.require(
             &format!("fixture.pinned.{name}"),
             manager
-                .get_item_status(&path)?
+                .item_status(&path)?
                 .frequent_folder()
                 .is_some_and(|slot| slot.is_pinned()),
             &path,
@@ -728,8 +730,8 @@ fn fixture(
 }
 
 fn queries(checks: &mut Checks, manager: &QuickAccessManager, root: &Path) -> TestResult {
-    let recent = manager.get_items(QuickAccess::RecentFiles)?;
-    let frequent = manager.get_items(QuickAccess::FrequentFolders)?;
+    let recent = manager.item_paths(QuickAccess::RecentFiles)?;
+    let frequent = manager.item_paths(QuickAccess::FrequentFolders)?;
     let mut merged = recent.clone();
     for item in &frequent {
         if !merged.iter().any(|p| normalized(p) == normalized(item)) {
@@ -738,21 +740,19 @@ fn queries(checks: &mut Checks, manager: &QuickAccessManager, root: &Path) -> Te
     }
     checks.check(
         "query.all_recent_first_deduplicated",
-        same_paths(&manager.get_items(QuickAccess::All)?, &merged),
+        same_paths(&manager.item_paths(QuickAccess::All)?, &merged),
         &merged,
     )?;
     for category in CATEGORIES {
-        let items = manager.get_items(category)?;
-        let paths = manager.get_item_paths(category)?;
-        checks.check(
-            &format!("query.pathbuf.{category:?}"),
-            paths == items.iter().map(PathBuf::from).collect::<Vec<_>>(),
-            &items,
-        )?;
+        let items = manager.item_paths(category)?;
         for keyword in ["QaM", "", "no-such-wincent-keyword-999999"] {
             let expected: Vec<_> = items
                 .iter()
-                .filter(|item| item.to_lowercase().contains(&keyword.to_lowercase()))
+                .filter(|item| {
+                    item.to_string_lossy()
+                        .to_lowercase()
+                        .contains(&keyword.to_lowercase())
+                })
                 .cloned()
                 .collect();
             checks.check(
@@ -806,7 +806,7 @@ fn queries(checks: &mut Checks, manager: &QuickAccessManager, root: &Path) -> Te
             let expected = visible
                 .iter()
                 .position(|item| normalized(item) == normalized(entry.path()));
-            let status = manager.get_item_status(entry.path())?;
+            let status = manager.item_status(entry.path())?;
             let (position, pinned) = if category == QuickAccess::RecentFiles {
                 (status.recent_file(), true)
             } else {
@@ -842,7 +842,7 @@ fn path_and_duplicate_checks(
     category: QuickAccess,
 ) -> TestResult {
     let text = path.to_string_lossy();
-    let status = manager.get_item_status(path)?;
+    let status = manager.item_status(path)?;
     let mut variants = vec![
         text.to_uppercase(),
         text.replace('\\', "/"),
@@ -855,8 +855,7 @@ fn path_and_duplicate_checks(
     for (index, variant) in variants.iter().enumerate() {
         checks.check(
             &format!("path.variant.{category:?}.{index}"),
-            manager.contains_path(variant, category)?
-                && manager.get_item_status(variant)? == status,
+            manager.contains_path(variant, category)? && manager.item_status(variant)? == status,
             variant,
         )?;
     }
@@ -1074,7 +1073,7 @@ fn mutations_and_clear(
             category,
             false,
         )?;
-        let status = manager.get_item_status(path)?;
+        let status = manager.item_status(path)?;
         checks.check(
             &format!("mutation.status_removed.{category:?}"),
             !status.is_visible(),
@@ -1110,11 +1109,8 @@ fn mutations_and_clear(
         )?;
         manager.empty_items(clear)?;
         let cleared = wait_for(|| {
-            let file_visible = manager.get_item_status(&file)?.recent_file().is_some();
-            let folder_visible = manager
-                .get_item_status(&folder)?
-                .frequent_folder()
-                .is_some();
+            let file_visible = manager.item_status(&file)?.recent_file().is_some();
+            let folder_visible = manager.item_status(&folder)?.frequent_folder().is_some();
             Ok(file_visible == (clear == QuickAccess::FrequentFolders)
                 && folder_visible == (clear == QuickAccess::RecentFiles))
         });
@@ -1139,7 +1135,7 @@ fn mutations_and_clear(
                 let items = shell::query(category)?;
                 Ok(items
                     .iter()
-                    .any(|item| normalized(item) == normalized(&path.to_string_lossy()))
+                    .any(|item| normalized(item) == normalized(path))
                     == expected)
             });
             checks.require(
@@ -1212,7 +1208,7 @@ fn suite(checks: &mut Checks, root: &Path) -> TestResult {
     let parent = visible_file.parent().ok_or("fixture parent")?;
     let unpinned = wait_for(|| {
         Ok(manager
-            .get_item_status(parent)?
+            .item_status(parent)?
             .frequent_folder()
             .is_some_and(|slot| !slot.is_pinned()))
     });

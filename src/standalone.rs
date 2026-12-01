@@ -38,10 +38,10 @@ use crate::path::{path_to_shell_string, PathComparisonCache, PathType};
 use crate::shell::thread::validate_timeout;
 use crate::{QuickAccess, WincentResult};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Returns Recent Files in the same order as the manager's category query.
+/// Returns Recent Files as paths in the same order as the manager's category query.
 ///
 /// Reads persisted data and applies the current Explorer visibility rules,
 /// including the Recent Files result limit. This is not a live window query.
@@ -50,11 +50,14 @@ use std::time::Duration;
 /// # Errors
 ///
 /// Returns the underlying path, I/O, registry or DestList parsing error.
-pub fn get_recent_files() -> WincentResult<Vec<String>> {
-    backend::ui_visible_items(QuickAccess::RecentFiles)
+pub fn get_recent_files() -> WincentResult<Vec<PathBuf>> {
+    Ok(backend::ui_visible_items(QuickAccess::RecentFiles)?
+        .into_iter()
+        .map(PathBuf::from)
+        .collect())
 }
 
-/// Returns Frequent Folders, including pinned folders, in Explorer query order.
+/// Returns Frequent Folders as paths, including pinned folders, in Explorer query order.
 ///
 /// Uses the same persisted-data filtering as the manager's category query. A
 /// missing Frequent Folders backing file returns an empty list.
@@ -62,8 +65,11 @@ pub fn get_recent_files() -> WincentResult<Vec<String>> {
 /// # Errors
 ///
 /// Returns the underlying path, I/O, registry or DestList parsing error.
-pub fn get_frequent_folders() -> WincentResult<Vec<String>> {
-    backend::ui_visible_items(QuickAccess::FrequentFolders)
+pub fn get_frequent_folders() -> WincentResult<Vec<PathBuf>> {
+    Ok(backend::ui_visible_items(QuickAccess::FrequentFolders)?
+        .into_iter()
+        .map(PathBuf::from)
+        .collect())
 }
 
 /// Checks the persisted pin flag for a path in Frequent Folders.

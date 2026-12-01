@@ -1,6 +1,6 @@
 use std::env;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use wincent::error::WincentError;
@@ -200,20 +200,15 @@ fn cmd_list(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> 
         return cmd_list_paths(manager, &args[..1]);
     }
 
-    let items = manager.get_items(qa_type)?;
-    print_strings("items", &items);
+    let items = manager.item_paths(qa_type)?;
+    print_paths("items", &items);
     Ok(())
 }
 
 fn cmd_list_paths(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
     require_len(args, 1, "list-paths <recent|frequent|all>")?;
     let qa_type = parse_category(&args[0], true)?;
-    let items = manager.get_item_paths(qa_type)?;
-
-    println!("paths: {}", items.len());
-    for path in items {
-        println!("{}", path.display());
-    }
+    print_paths("paths", &manager.item_paths(qa_type)?);
     Ok(())
 }
 
@@ -228,7 +223,7 @@ fn cmd_contains_path(manager: &QuickAccessManager, args: &[String]) -> WincentRe
 fn cmd_status(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
     require_len(args, 1, "status <path>")?;
     let path = &args[0];
-    let status = manager.get_item_status(path)?;
+    let status = manager.item_status(path)?;
     let recent_file = match status.recent_file() {
         Some(position) => position.to_string(),
         None => "null".to_string(),
@@ -265,7 +260,7 @@ fn cmd_find(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> 
     require_len(args, 2, "find <recent|frequent|all> <keyword>")?;
     let qa_type = parse_category(&args[0], true)?;
     let matches = manager.find_items_containing(&args[1], qa_type)?;
-    print_strings("matches", &matches);
+    print_paths("matches", &matches);
     Ok(())
 }
 
@@ -429,10 +424,10 @@ fn category_name(qa_type: QuickAccess) -> &'static str {
     }
 }
 
-fn print_strings(label: &str, values: &[String]) {
+fn print_paths(label: &str, values: &[PathBuf]) {
     println!("{label}: {}", values.len());
     for value in values {
-        println!("{value}");
+        println!("{}", value.display());
     }
 }
 

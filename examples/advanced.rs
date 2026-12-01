@@ -82,9 +82,9 @@ fn run(args: Vec<String>) -> WincentResult<()> {
             require_len(&args, 2)?;
             let category = parse_category(&args[1])?;
             let entries = if command == "items" {
-                manager.items(category)?
+                manager.entries(category)?
             } else {
-                manager.ui_items(category)?
+                manager.ui_entries(category)?
             };
             print_entries(&entries);
         }
@@ -96,7 +96,7 @@ fn run(args: Vec<String>) -> WincentResult<()> {
                 "contains-keyword" => {
                     println!("{}", manager.contains_keyword(&args[2], category)?);
                 }
-                "find" => print_entries(&manager.find_items_containing(&args[2], category)?),
+                "find" => print_entries(&manager.find_entries_containing(&args[2], category)?),
                 _ => unreachable!("query command already matched"),
             }
         }
@@ -110,7 +110,7 @@ fn run(args: Vec<String>) -> WincentResult<()> {
         }
         "empty" => {
             require_len(&args, 2)?;
-            let removed = manager.empty_items(parse_category(&args[1])?)?;
+            let removed = manager.empty_entries(parse_category(&args[1])?)?;
             println!("removed={}", removed.len());
         }
         _ => return usage_error(),

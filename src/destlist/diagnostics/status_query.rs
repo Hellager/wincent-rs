@@ -312,7 +312,7 @@ fn status_query() {
         let frequent_ready = wait_until(fixture_timeout, || {
             frequent_fixture.iter().all(|path| {
                 manager
-                    .get_item_status(path)
+                    .item_status(path)
                     .map(|status| status.frequent_folder().is_some())
                     .unwrap_or(false)
             })
@@ -369,10 +369,22 @@ fn status_query() {
 
     // ---- Shell oracle ---------------------------------------------------
     let shell_recent = manager
-        .get_items(QuickAccess::RecentFiles)
+        .item_paths(QuickAccess::RecentFiles)
+        .map(|paths| {
+            paths
+                .into_iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        })
         .expect("shell recent query");
     let shell_frequent = manager
-        .get_items(QuickAccess::FrequentFolders)
+        .item_paths(QuickAccess::FrequentFolders)
+        .map(|paths| {
+            paths
+                .into_iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        })
         .expect("shell frequent query");
     summary.insert("shell_recent".into(), shell_recent.len().to_string());
     summary.insert("shell_frequent".into(), shell_frequent.len().to_string());
@@ -415,7 +427,7 @@ fn status_query() {
 
     // ---- Recent positions ----------------------------------------------
     for (expected, path) in recent_visible.iter().enumerate() {
-        let status = manager.get_item_status(path).expect("recent status");
+        let status = manager.item_status(path).expect("recent status");
         let observed = status.recent_file();
         checks.check(
             format!("recent_position_{expected}"),
@@ -439,7 +451,7 @@ fn status_query() {
             continue;
         }
         let observed = manager
-            .get_item_status(path)
+            .item_status(path)
             .expect("recent status")
             .recent_file();
         checks.check(
@@ -453,7 +465,7 @@ fn status_query() {
 
     // ---- Frequent positions --------------------------------------------
     for (expected, (path, pinned)) in frequent_visible.iter().enumerate() {
-        let status = manager.get_item_status(path).expect("frequent status");
+        let status = manager.item_status(path).expect("frequent status");
         let observed = status.frequent_folder();
         let matches = observed
             .as_ref()
@@ -483,7 +495,7 @@ fn status_query() {
             continue;
         }
         let observed = manager
-            .get_item_status(path)
+            .item_status(path)
             .expect("frequent status")
             .frequent_folder();
         checks.check(
@@ -503,7 +515,7 @@ fn status_query() {
         checks.check(
             "recent_variant_forward_slashes",
             manager
-                .get_item_status(&forward)
+                .item_status(&forward)
                 .expect("variant")
                 .recent_file()
                 == Some(0),
@@ -512,7 +524,7 @@ fn status_query() {
         checks.check(
             "recent_variant_lowercase",
             manager
-                .get_item_status(&lower)
+                .item_status(&lower)
                 .expect("variant")
                 .recent_file()
                 == Some(0),
@@ -521,7 +533,7 @@ fn status_query() {
         checks.check(
             "recent_variant_trailing_slash",
             manager
-                .get_item_status(&trailing)
+                .item_status(&trailing)
                 .expect("variant")
                 .recent_file()
                 == Some(0),
@@ -532,7 +544,7 @@ fn status_query() {
     // ---- Absent paths ----------------------------------------------------
     let absent_path = root.join("definitely-not-in-quick-access.txt");
     let absent = absent_path.to_string_lossy().to_string();
-    let absent_status = manager.get_item_status(&absent).expect("absent status");
+    let absent_status = manager.item_status(&absent).expect("absent status");
     checks.check(
         "absent_path_not_visible",
         !absent_status.is_visible() && absent_status.lists().is_none(),
@@ -553,7 +565,7 @@ fn status_query() {
     checks.check(
         "empty_path_rejected",
         matches!(
-            manager.get_item_status(""),
+            manager.item_status(""),
             Err(WincentError::InvalidPath(_))
         ),
         "empty path must return InvalidPath",
@@ -578,7 +590,7 @@ fn status_query() {
     if let Some(sample) = recent_visible.first() {
         if let Some(stats) = measure(STATUS_ITERATIONS, || {
             let _ = manager
-                .get_item_status(sample)
+                .item_status(sample)
                 .expect("recent")
                 .recent_file();
         }) {
@@ -588,7 +600,7 @@ fn status_query() {
     if let Some(sample) = frequent_visible.first() {
         if let Some(stats) = measure(STATUS_ITERATIONS, || {
             let _ = manager
-                .get_item_status(&sample.0)
+                .item_status(&sample.0)
                 .expect("frequent")
                 .frequent_folder();
         }) {
@@ -607,7 +619,7 @@ fn status_query() {
                 let removed = remove_result.is_ok()
                     && wait_until(MUTATION_TIMEOUT, || {
                         manager
-                            .get_item_status(victim)
+                            .item_status(victim)
                             .map(|status| status.recent_file().is_none())
                             .unwrap_or(false)
                     });
@@ -629,7 +641,7 @@ fn status_query() {
             let recent_became_visible = recent_add_result.is_ok()
                 && wait_until(MUTATION_TIMEOUT, || {
                     manager
-                        .get_item_status(&recent_target)
+                        .item_status(&recent_target)
                         .map(|status| status.recent_file().is_some())
                         .unwrap_or(false)
                 });
@@ -649,7 +661,7 @@ fn status_query() {
             let recent_became_hidden = matches!(recent_remove_result.as_ref(), Some(Ok(())))
                 && wait_until(MUTATION_TIMEOUT, || {
                     manager
-                        .get_item_status(&recent_target)
+                        .item_status(&recent_target)
                         .map(|status| status.recent_file().is_none())
                         .unwrap_or(false)
                 });
@@ -675,7 +687,7 @@ fn status_query() {
         let pinned_visible = pin_result.is_ok()
             && wait_until(MUTATION_TIMEOUT, || {
                 manager
-                    .get_item_status(&folder_target)
+                    .item_status(&folder_target)
                     .map(|status| {
                         status
                             .frequent_folder()
@@ -698,7 +710,7 @@ fn status_query() {
         let unpinned_hidden = matches!(frequent_remove_result.as_ref(), Some(Ok(())))
             && wait_until(MUTATION_TIMEOUT, || {
                 manager
-                    .get_item_status(&folder_target)
+                    .item_status(&folder_target)
                     .map(|status| status.frequent_folder().is_none())
                     .unwrap_or(false)
             });

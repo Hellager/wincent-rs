@@ -33,8 +33,8 @@
 //!     // Add a file to Recent Files
 //!     manager.add_item("C:\\path\\to\\file.txt")?;
 //!     
-//!     // Query all Quick Access items as PathBuf values
-//!     let items = manager.get_item_paths(QuickAccess::All)?;
+//!     // Query Quick Access UI items as PathBuf values
+//!     let items = manager.item_paths(QuickAccess::All)?;
 //!     println!("Quick Access items: {:?}", items);
 //!     
 //!     Ok(())

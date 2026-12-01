@@ -19,7 +19,7 @@
 //! use wincent::QuickAccess;
 //!
 //! let manager = DestListManager::new();
-//! for entry in manager.items(QuickAccess::RecentFiles).unwrap() {
+//! for entry in manager.entries(QuickAccess::RecentFiles).unwrap() {
 //!     println!("{} (count={})", entry.path(), entry.count());
 //! }
 //! # }
@@ -46,8 +46,8 @@
 //! Shell Link stream for visible candidates. In observed Windows 10 v4 Recent
 //! Files, a missing stream caused only that candidate to be skipped; Explorer
 //! did not repair the stream, remove the dangling entry, or rebuild the file.
-//! [`DestListManager::items`] returns raw entries, while
-//! [`DestListManager::ui_items`] applies the observed UI rules.
+//! [`DestListManager::entries`] returns raw entries, while
+//! [`DestListManager::ui_entries`] applies the observed UI rules.
 
 mod add;
 pub(super) mod cfb;

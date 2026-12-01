@@ -51,7 +51,7 @@ fn main() -> WincentResult<()> {
 
     // --- 查询 ---
     // 以 PathBuf 形式列出所有最近文件。
-    let recent = manager.get_item_paths(QuickAccess::RecentFiles)?;
+    let recent = manager.item_paths(QuickAccess::RecentFiles)?;
     println!("最近文件（{}个）：", recent.len());
     for path in &recent {
         println!("  {}", path.display());
@@ -65,12 +65,12 @@ fn main() -> WincentResult<()> {
     let any_match = manager.contains_keyword("projects", QuickAccess::All)?;
     println!("快速访问中存在包含 'projects' 的项目：{any_match}");
     for item in manager.find_items_containing("projects", QuickAccess::All)? {
-        println!("匹配的快速访问项目：{item}");
+        println!("匹配的快速访问项目：{}", item.display());
     }
 
     // 根据持久化的 DestList 数据预测默认 Shell 查询结果：
     // 最近文件零基位置、常用文件夹零基位置与固定状态，或均未被规则选中。
-    let status = manager.get_item_status("C:\\Projects\\report.docx")?;
+    let status = manager.item_status("C:\\Projects\\report.docx")?;
     if let Some(position) = status.recent_file() {
         println!("最近文件序号：{position}");
     }

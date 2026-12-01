@@ -120,7 +120,7 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns file I/O or DestList parsing errors.
-    pub fn items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
+    pub fn entries(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
         match qa_type {
             QuickAccess::RecentFiles => Ok(parse_recent()?.cfb_entries().to_vec()),
             QuickAccess::FrequentFolders => Ok(parse_frequent()?.cfb_entries().to_vec()),
@@ -132,11 +132,6 @@ impl DestListManager {
         }
     }
 
-    /// Compatibility-style alias matching [`crate::manager::QuickAccessManager::get_items`].
-    pub fn get_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
-        self.items(qa_type)
-    }
-
     /// Returns entries predicted to be displayed in the Quick Access UI.
     ///
     /// This applies checksum, score, ordinary-candidate hidden, Shell Link,
@@ -145,13 +140,13 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns file I/O, registry, or DestList parsing errors.
-    pub fn ui_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
+    pub fn ui_entries(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
         match qa_type {
             QuickAccess::RecentFiles => ui_entries(parse_recent()?, true),
             QuickAccess::FrequentFolders => ui_entries(parse_frequent()?, false),
             QuickAccess::All => {
-                let mut entries = self.ui_items(QuickAccess::RecentFiles)?;
-                for entry in self.ui_items(QuickAccess::FrequentFolders)? {
+                let mut entries = self.ui_entries(QuickAccess::RecentFiles)?;
+                for entry in self.ui_entries(QuickAccess::FrequentFolders)? {
                     if !entries
                         .iter()
                         .any(|existing| paths_equal(existing.path(), entry.path()))
@@ -164,16 +159,11 @@ impl DestListManager {
         }
     }
 
-    /// Returns entries predicted to be displayed in the Quick Access UI.
-    pub fn get_ui_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
-        self.ui_items(qa_type)
-    }
-
     /// Returns whether a raw entry matches `path`.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::items`].
+    /// Returns the same errors as [`Self::entries`].
     pub fn contains_path<P: AsRef<Path>>(
         &self,
         path: P,
@@ -181,7 +171,7 @@ impl DestListManager {
     ) -> WincentResult<bool> {
         let path = path.as_ref().to_string_lossy();
         Ok(self
-            .items(qa_type)?
+            .entries(qa_type)?
             .iter()
             .any(|entry| paths_equal(entry.path(), &path)))
     }
@@ -190,15 +180,15 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::items`].
-    pub fn find_items_containing(
+    /// Returns the same errors as [`Self::entries`].
+    pub fn find_entries_containing(
         &self,
         keyword: &str,
         qa_type: QuickAccess,
     ) -> WincentResult<Vec<DestListEntry>> {
         let keyword = keyword.to_lowercase();
         Ok(self
-            .items(qa_type)?
+            .entries(qa_type)?
             .into_iter()
             .filter(|entry| {
                 entry.path().to_lowercase().contains(&keyword)
@@ -211,9 +201,9 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::find_items_containing`].
+    /// Returns the same errors as [`Self::find_entries_containing`].
     pub fn contains_keyword(&self, keyword: &str, qa_type: QuickAccess) -> WincentResult<bool> {
-        Ok(!self.find_items_containing(keyword, qa_type)?.is_empty())
+        Ok(!self.find_entries_containing(keyword, qa_type)?.is_empty())
     }
 
     /// Adds a file or folder directly to one DestList and creates Recent links.
@@ -291,13 +281,13 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns validation, concurrency, link-cleanup, or I/O errors.
-    pub fn empty_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
+    pub fn empty_entries(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
         self.empty_items_with_cleanup(qa_type, false)
     }
 
     /// Rebuilds an empty CFB and deletes all recognizable Recent shortcuts of its type.
     ///
-    /// Unlike [`Self::empty_items`], this can delete unrelated applications' links,
+    /// Unlike [`Self::empty_entries`], this can delete unrelated applications' links,
     /// user-created links, or orphan/parent-directory links. It classifies `.lnk`
     /// files using the Shell Link header's directory attribute, which may be wrong
     /// or missing in links made by third-party tools. Unreadable or unrecognized

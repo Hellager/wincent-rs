@@ -18,7 +18,7 @@ pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
     -Platform win10
 ```
 
-`DestListManager::empty_items` 压力与性能专项（仅在 `.env` 指定的 Win10 VM 内运行）：
+`DestListManager::empty_entries` 压力与性能专项（仅在 `.env` 指定的 Win10 VM 内运行）：
 
 ```powershell
 pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
@@ -27,7 +27,7 @@ pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
 
 专项创建 210 个 Recent 文件、510 个 Frequent 目录，并把其中一个目录固定；对
 分类扫描与逐条目标比对分别运行三轮副本删除，记录 `timings.tsv`，并验证两者
-删除集合的包含关系。实际 `empty_items` 分类别和 `All` 的耗时记在
+删除集合的包含关系。实际 `empty_entries` 分类别和 `All` 的耗时记在
 `empty-timings.tsv`，还检查保留 CFB 头、无任何 stream、
 精确清空保留无 entry 对应的父目录 `.lnk`，广范围清空删除该链接、
 跨类别 `.lnk` 不被删除、重复清空、All 的 Recent-first 顺序。副本均在 guest
@@ -110,7 +110,7 @@ Win11 使用同一套测试，仅改为 `-Platform win11` 并指定对应 VM。
 | 功能 | 检查内容 |
 | --- | --- |
 | 构造与超时 | `new/default/builder/build/timeout/try_timeout`、builder/manager clone、零超时错误和 panic 契约 |
-| 查询 | `get_items/get_item_paths` 三类同序、All 的 Recent-first 去重、精确路径与关键词区别、空关键词、大小写和无匹配 |
+| 查询 | `item_paths` 三类同序、All 的 Recent-first 去重、精确路径与关键词区别、空关键词、大小写和无匹配 |
 | 独立 Shell 对照 | 独立 STA 中真实 COM 枚举，与 manager 返回结果逐项同序比较，不把 manager 查询冒充 Shell oracle |
 | 状态 | 原始 entry 全量检查：可见序号、窗口外不可见、pin 状态、缺失路径默认值、`lists/is_visible` |
 | 路径与错误 | 文件和目录、空格和中文、大小写、正斜线、canonical、目录末尾斜线和点；空路径、缺失路径、重复项、不在列表 |

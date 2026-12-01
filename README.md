@@ -51,7 +51,7 @@ fn main() -> WincentResult<()> {
 
     // --- Query ---
     // List all recent files as PathBuf values.
-    let recent = manager.get_item_paths(QuickAccess::RecentFiles)?;
+    let recent = manager.item_paths(QuickAccess::RecentFiles)?;
     println!("Recent files ({}):", recent.len());
     for path in &recent {
         println!("  {}", path.display());
@@ -65,13 +65,13 @@ fn main() -> WincentResult<()> {
     let any_match = manager.contains_keyword("projects", QuickAccess::All)?;
     println!("Any Quick Access item contains 'projects': {any_match}");
     for item in manager.find_items_containing("projects", QuickAccess::All)? {
-        println!("Matched Quick Access item: {item}");
+        println!("Matched Quick Access item: {}", item.display());
     }
 
     // Predict the default Shell query result from persisted DestList data:
     // zero-based Recent Files position, zero-based Frequent Folders position
     // and pin state, or neither.
-    let status = manager.get_item_status("C:\\Projects\\report.docx")?;
+    let status = manager.item_status("C:\\Projects\\report.docx")?;
     if let Some(position) = status.recent_file() {
         println!("Recent Files position: {position}");
     }
@@ -105,7 +105,7 @@ For comprehensive usage without `QuickAccessManager`, see the
 - **Timeouts**: Timeout limits how long the caller waits, not how long the underlying Shell or COM call runs. A timed-out operation has an unknown final state and may still complete later. Mutations are not retried automatically; inspect state before issuing another mutation. If the active STA worker limit is reached, the operation is rejected before it starts with `WincentError::WorkerSaturated`.
 - **Automatic removal routing**: `remove_item(path)` detects files and directories. Recent files use the native `remove` Shell verb, unpinned Frequent Folders use `removefromhome`, and pinned Frequent Folders use `unpinfromhome`.
 - **Empty behavior**: `empty_items(...)` always refreshes Explorer after a successful clear. Clearing Frequent Folders removes user-created entries, including user pins; Windows may rebuild its system-default pins.
-- **Direct DestList clear**: `destlist::DestListManager::empty_items(...)` rebuilds the selected CFB with only its root entry and deletes Recent shortcuts whose targets match removed DestList entry paths, without reading numeric stream targets. Links for entries re-added in the same edit session, unrelated links and orphan shortcuts (including parent-directory links) remain. `empty_items_with_broad_link_cleanup(...)` instead deletes every recognizable shortcut of the selected file/folder type in the entire Recent directory, including other applications' and user-created links. Its classification uses the Shell Link header's directory attribute and can be wrong when that attribute is missing or incorrect; unreadable or unrecognized links are skipped. Both variants clear Recent Files before Frequent Folders for `All`; a link deletion error after the CFB commit is reported as a post-commit error.
+- **Direct DestList clear**: `destlist::DestListManager::empty_entries(...)` rebuilds the selected CFB with only its root entry and deletes Recent shortcuts whose targets match removed DestList entry paths, without reading numeric stream targets. Links for entries re-added in the same edit session, unrelated links and orphan shortcuts (including parent-directory links) remain. `empty_items_with_broad_link_cleanup(...)` instead deletes every recognizable shortcut of the selected file/folder type in the entire Recent directory, including other applications' and user-created links. Its classification uses the Shell Link header's directory attribute and can be wrong when that attribute is missing or incorrect; unreadable or unrecognized links are skipped. Both variants clear Recent Files before Frequent Folders for `All`; a link deletion error after the CFB commit is reported as a post-commit error.
 - **Start menu Recommended visibility**: `VisibilityTarget::StartRecommended` targets recently used files in the Windows 11 Start menu via the current user's `Explorer\Advanced\Start_TrackDocs` value. The setting is not blocked on Windows 10, where it may have no visible Start menu effect. On some Windows 11 builds, hiding Start Recommended can also make Explorer Recent Files invisible; if `ShowRecent` alone does not restore Recent Files visibility, show Start Recommended first.
 - **Visibility writes**: `set_visible(target, bool)` only writes current-user registry settings; success does not guarantee an immediate UI change. `is_visible(target)` reads configured values, not the rendered UI. `VisibilityTarget::All` covers only Explorer Recent Files and Frequent Folders and writes two values in sequence; the second write may fail after the first succeeds.
 

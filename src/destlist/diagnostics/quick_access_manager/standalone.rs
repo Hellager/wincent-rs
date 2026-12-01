@@ -95,9 +95,10 @@ fn compare_queries(checks: &mut Checks, manager: &QuickAccessManager) -> TestRes
             wincent::get_frequent_folders()?,
         ),
     ] {
+        let actual: Vec<std::path::PathBuf> = actual;
         checks.check(
             &format!("standalone.query.manager.{category:?}"),
-            same_paths(&actual, &manager.get_items(category)?),
+            actual == manager.item_paths(category)?,
             &actual,
         )?;
         let oracle = wait_for(|| Ok(same_paths(&actual, &shell::query(category)?)));
@@ -367,7 +368,7 @@ fn clears(checks: &mut Checks, manager: &QuickAccessManager, targets: &Path) -> 
             ),
         ] {
             let result = wait_for(|| {
-                let status = manager.get_item_status(path)?;
+                let status = manager.item_status(path)?;
                 let present = if queried == QuickAccess::RecentFiles {
                     status.recent_file().is_some()
                 } else {
@@ -376,7 +377,7 @@ fn clears(checks: &mut Checks, manager: &QuickAccessManager, targets: &Path) -> 
                 let oracle = shell::query(queried)?;
                 let shell_present = oracle
                     .iter()
-                    .any(|value| normalized(value) == normalized(&path.to_string_lossy()));
+                    .any(|value| normalized(value) == normalized(path));
                 Ok(present == expected && shell_present == expected)
             });
             checks.require(
@@ -434,7 +435,7 @@ pub(super) fn run(checks: &mut Checks, manager: &QuickAccessManager, root: &Path
     for (name, parent) in [("pin", &pin_parent), ("remove", &remove_parent)] {
         let unpinned = wait_for(|| {
             Ok(manager
-                .get_item_status(parent)?
+                .item_status(parent)?
                 .frequent_folder()
                 .is_some_and(|slot| !slot.is_pinned())
                 && !is_folder_pinned(parent)?)

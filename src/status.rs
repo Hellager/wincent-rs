@@ -23,7 +23,7 @@
 //!
 //! Everything else returns `None`, which means the rule-based query would omit
 //! the path. It does not distinguish "absent from the backing file" from
-//! "present but filtered". Use [`crate::destlist::DestListManager::items`] to inspect
+//! "present but filtered". Use [`crate::destlist::DestListManager::entries`] to inspect
 //! that distinction.
 //!
 //! The window, slot count, and access-count threshold are the values observed
@@ -53,7 +53,7 @@ use crate::{QuickAccess, WincentResult};
 ///
 /// # fn main() -> WincentResult<()> {
 /// let manager = QuickAccessManager::new();
-/// if let Some(slot) = manager.get_item_status(r"C:\Work")?.frequent_folder() {
+/// if let Some(slot) = manager.item_status(r"C:\Work")?.frequent_folder() {
 ///     println!("position={} pinned={}", slot.position(), slot.is_pinned());
 /// }
 /// # Ok(())
@@ -98,7 +98,7 @@ impl FrequentFolderSlot {
 ///
 /// # fn main() -> WincentResult<()> {
 /// let manager = QuickAccessManager::new();
-/// let status = manager.get_item_status(r"C:\Work\report.docx")?;
+/// let status = manager.item_status(r"C:\Work\report.docx")?;
 /// if let Some(position) = status.recent_file() {
 ///     println!("recent file at position {position}");
 /// }

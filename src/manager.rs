@@ -129,7 +129,7 @@ impl QuickAccessManagerBuilder {
 ///
 /// # fn main() -> WincentResult<()> {
 /// let manager = QuickAccessManager::new();
-/// let recent = manager.get_item_paths(QuickAccess::RecentFiles)?;
+/// let recent = manager.item_paths(QuickAccess::RecentFiles)?;
 ///
 /// for path in recent {
 ///     println!("{}", path.display());
@@ -228,11 +228,11 @@ impl QuickAccessManager {
         }
     }
 
-    /// Returns the selected Quick Access items as path strings.
+    /// Returns the selected Quick Access items as paths.
     ///
-    /// The returned items match those shown in Explorer's Quick Access once
-    /// its view is up to date. A missing category backing file is treated as
-    /// an empty category.
+    /// The returned paths are the UI-visible DestList results converted into
+    /// [`PathBuf`]. They may point to files or folders that no longer exist.
+    /// A missing category backing file is treated as an empty category.
     ///
     /// # Errors
     ///
@@ -245,40 +245,16 @@ impl QuickAccessManager {
     ///
     /// # fn main() -> WincentResult<()> {
     /// let manager = QuickAccessManager::new();
-    /// let items = manager.get_items(QuickAccess::All)?;
-    /// println!("{} Quick Access items", items.len());
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn get_items(&self, qa_type: QuickAccess) -> WincentResult<Vec<String>> {
-        self.backend.get_items(qa_type, self.timeout)
-    }
-
-    /// Retrieves Quick Access items as path buffers.
-    ///
-    /// The returned paths are the UI-visible DestList results converted into
-    /// [`PathBuf`]. They may point to files or folders that no longer exist.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`QuickAccessManager::get_items`].
-    ///
-    /// # Examples
-    ///
-    /// ```rust,no_run
-    /// use wincent::prelude::*;
-    ///
-    /// # fn main() -> WincentResult<()> {
-    /// let manager = QuickAccessManager::new();
-    /// for path in manager.get_item_paths(QuickAccess::RecentFiles)? {
+    /// for path in manager.item_paths(QuickAccess::RecentFiles)? {
     ///     println!("{}", path.display());
     /// }
     /// # Ok(())
     /// # }
     /// ```
-    pub fn get_item_paths(&self, qa_type: QuickAccess) -> WincentResult<Vec<PathBuf>> {
+    pub fn item_paths(&self, qa_type: QuickAccess) -> WincentResult<Vec<PathBuf>> {
         Ok(self
-            .get_items(qa_type)?
+            .backend
+            .get_items(qa_type, self.timeout)?
             .into_iter()
             .map(PathBuf::from)
             .collect())
@@ -294,7 +270,7 @@ impl QuickAccessManager {
     /// # Errors
     ///
     /// Returns [`WincentError::InvalidPath`] when `path` is empty. Also returns
-    /// query errors from [`QuickAccessManager::get_items`].
+    /// query errors from [`Self::item_paths`].
     ///
     /// # Examples
     ///
@@ -317,7 +293,7 @@ impl QuickAccessManager {
         qa_type: QuickAccess,
     ) -> WincentResult<bool> {
         let path = path_to_shell_string(path.as_ref())?;
-        let items = self.get_items(qa_type)?;
+        let items = self.backend.get_items(qa_type, self.timeout)?;
         let mut path_comparisons = PathComparisonCache::default();
         Ok(items
             .iter()
@@ -340,7 +316,7 @@ impl QuickAccessManager {
     ///
     /// # fn main() -> WincentResult<()> {
     /// let manager = QuickAccessManager::new();
-    /// let status = manager.get_item_status(r"C:\Work\report.docx")?;
+    /// let status = manager.item_status(r"C:\Work\report.docx")?;
     /// if let Some(position) = status.recent_file() {
     ///     println!("recent file at position {position}");
     /// }
@@ -350,7 +326,7 @@ impl QuickAccessManager {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn get_item_status<P: AsRef<Path>>(&self, path: P) -> WincentResult<QuickAccessStatus> {
+    pub fn item_status<P: AsRef<Path>>(&self, path: P) -> WincentResult<QuickAccessStatus> {
         let path = path_to_shell_string(path.as_ref())?;
         crate::status::status_for_path(&path)
     }
@@ -365,7 +341,7 @@ impl QuickAccessManager {
     ///
     /// # Errors
     ///
-    /// Returns query errors from [`QuickAccessManager::get_items`].
+    /// Returns query errors from [`Self::item_paths`].
     ///
     /// # Examples
     ///
@@ -375,7 +351,7 @@ impl QuickAccessManager {
     /// # fn main() -> WincentResult<()> {
     /// let manager = QuickAccessManager::new();
     /// for item in manager.find_items_containing("projects", QuickAccess::All)? {
-    ///     println!("{item}");
+    ///     println!("{}", item.display());
     /// }
     /// # Ok(())
     /// # }
@@ -384,12 +360,14 @@ impl QuickAccessManager {
         &self,
         keyword: &str,
         qa_type: QuickAccess,
-    ) -> WincentResult<Vec<String>> {
+    ) -> WincentResult<Vec<PathBuf>> {
         let keyword = keyword.to_lowercase();
         Ok(self
-            .get_items(qa_type)?
+            .backend
+            .get_items(qa_type, self.timeout)?
             .into_iter()
             .filter(|item| item.to_lowercase().contains(&keyword))
+            .map(PathBuf::from)
             .collect())
     }
 
@@ -405,7 +383,7 @@ impl QuickAccessManager {
     ///
     /// # Errors
     ///
-    /// Returns query errors from [`QuickAccessManager::get_items`].
+    /// Returns query errors from [`Self::item_paths`].
     ///
     /// # Examples
     ///
@@ -423,7 +401,8 @@ impl QuickAccessManager {
     pub fn contains_keyword(&self, keyword: &str, qa_type: QuickAccess) -> WincentResult<bool> {
         let keyword = keyword.to_lowercase();
         Ok(self
-            .get_items(qa_type)?
+            .backend
+            .get_items(qa_type, self.timeout)?
             .iter()
             .any(|item| item.to_lowercase().contains(&keyword)))
     }
@@ -1046,16 +1025,34 @@ mod tests {
     }
 
     #[test]
-    fn get_items_passes_manager_timeout_to_backend() -> WincentResult<()> {
+    fn item_paths_passes_manager_timeout_to_backend() -> WincentResult<()> {
         let backend = Arc::new(FakeBackend::default());
         let manager = QuickAccessManager::builder()
             .timeout(Duration::from_secs(7))
             .with_backend_for_tests(backend.clone())
             .build();
 
-        let _ = manager.get_items(QuickAccess::RecentFiles)?;
+        let _ = manager.item_paths(QuickAccess::RecentFiles)?;
 
         assert_eq!(backend.get_item_timeouts(), vec![Duration::from_secs(7)]);
+        Ok(())
+    }
+
+    #[test]
+    fn item_paths_preserves_backend_order_as_path_buffers() -> WincentResult<()> {
+        let backend = Arc::new(FakeBackend::with_items(vec![
+            r"C:\Work\first.txt".to_string(),
+            r"D:\Work\second.txt".to_string(),
+        ]));
+        let manager = QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend);
+
+        assert_eq!(
+            manager.item_paths(QuickAccess::All)?,
+            vec![
+                PathBuf::from(r"C:\Work\first.txt"),
+                PathBuf::from(r"D:\Work\second.txt"),
+            ]
+        );
         Ok(())
     }
 
@@ -1073,8 +1070,8 @@ mod tests {
         assert_eq!(
             matches,
             vec![
-                "C:\\Projects\\report.docx".to_string(),
-                "D:\\Projects\\README.md".to_string(),
+                PathBuf::from("C:\\Projects\\report.docx"),
+                PathBuf::from("D:\\Projects\\README.md"),
             ]
         );
         Ok(())
@@ -1104,7 +1101,7 @@ mod tests {
 
         let matches = manager.find_items_containing("", QuickAccess::All)?;
 
-        assert_eq!(matches, items);
+        assert_eq!(matches, items.into_iter().map(PathBuf::from).collect::<Vec<_>>());
         Ok(())
     }
 
@@ -1310,7 +1307,7 @@ mod tests {
         let manager = QuickAccessManager::new();
 
         assert!(matches!(
-            manager.get_item_status(""),
+            manager.item_status(""),
             Err(WincentError::InvalidPath(_))
         ));
     }

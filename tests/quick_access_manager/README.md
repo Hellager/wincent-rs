@@ -71,8 +71,8 @@ manually recover the VM in that case.
 | --- | --- |
 | Construction | `new`, `default`, `builder`, builder default/clone, `build`, `timeout`, `try_timeout`; zero rejected/panics as documented |
 | Visibility | `set_visible` / `is_visible` hide/show for all four targets, mixed `All`, `All` excludes Start; Start tracking explicitly enabled before fixtures |
-| Query | All three categories, `get_items` / `get_item_paths` order equivalence, Recent-first deduplicated `All`, keyword case/empty/no-match behavior |
-| Independent oracle | Real `Shell.Application` COM enumeration in its own STA, compared in order with manager results; not a second call to `get_items` |
+| Query | All three categories, `item_paths` ordering, Recent-first deduplicated `All`, keyword case/empty/no-match behavior |
+| Independent oracle | Real `Shell.Application` COM enumeration in its own STA, compared in order with manager results; not a second call to `item_paths` |
 | Status | Every raw persisted entry, visible position, filtered/out-of-window entries, Frequent pin state, default missing status and `lists` |
 | Paths | Native files/folders with spaces and Unicode, uppercase/slashes/canonical paths, directory trailing slash/dot, exact membership versus substrings |
 | Errors | Empty/missing paths, existing-but-absent file/folder, duplicate file/folder and category details |

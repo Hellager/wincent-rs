@@ -6,7 +6,6 @@
 //! A timeout does not cancel native work; inspect state before retrying.
 
 use std::fs;
-use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 use wincent::error::WincentError;
@@ -36,9 +35,7 @@ fn main() -> WincentResult<()> {
         // Shell success is not a persistence barrier. Poll queries, not mutations.
         let started = Instant::now();
         loop {
-            let listed = get_recent_files()?
-                .iter()
-                .any(|path| Path::new(path) == file);
+            let listed = get_recent_files()?.iter().any(|path| path == &file);
             if listed && is_folder_pinned(folder.path())? {
                 break;
             }
