@@ -13,7 +13,7 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `main.rs` | Rust 集成测试；默认 `#[ignore]`，并额外要求 `WINCENT_GET_ITEM_LATENCY=1`，避免在开发机误运行 |
+| `../../src/destlist/diagnostics/get_item_latency.rs` | crate 内部测试；默认 `#[ignore]`，并额外要求 `WINCENT_GET_ITEM_LATENCY=1`，避免在开发机误运行 |
 | `run_get_item_latency_vm.ps1` | host 编排：构建、上传、启动、轮询 marker、截图、回收证据、校验恢复状态 |
 | `vm_get_item_latency_start.ps1` | guest 启动器：清理旧状态，优先直接使用 interactive session，计划任务回退 |
 | `vm_get_item_latency_guest.ps1` | guest 编排（session 1）：baseline 备份、运行测试、恢复、marker、环境/最终状态 JSON、证据 zip |
@@ -120,13 +120,13 @@ pwsh -File tests/get_item_latency/run_get_item_latency_vm.ps1 `
 脚本内部构建命令：
 
 ```text
-cargo test --release --test get_item_latency --no-run
+cargo test --release --lib --no-run
 ```
 
 然后在 guest 中运行：
 
 ```text
-get_item_latency --ignored --exact --nocapture
+get_item_latency_diagnostics::get_item_latency --ignored --exact --nocapture
 ```
 
 ## 历史初步结果（旧 synthetic v4 实验）

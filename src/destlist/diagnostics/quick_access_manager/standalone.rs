@@ -1,4 +1,4 @@
-//! Standalone API coverage inside the same guarded VM session as the manager suite.
+//! Standalone API coverage inside the guarded VM diagnostic session.
 
 use super::{membership, normalized, same_paths, shell, wait_for, Checks, TestResult, WAIT};
 use std::env;

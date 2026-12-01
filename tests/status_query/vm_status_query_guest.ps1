@@ -7,7 +7,7 @@
 # Flow:
 #   1. verify session and locate both Quick Access backing files;
 #   2. back up Recent/Frequent CFB files plus the complete Recent .lnk set;
-#   3. run the Rust integration-test binary (tests/status_query/main.rs);
+#   3. run the library diagnostic test (src/destlist/diagnostics/status_query.rs);
 #      Windows 10 uses direct v4 fixtures, while Windows 11 creates native v6
 #      state through system add/pin operations and records available features;
 #   4. stop Explorer, restore both CFB files and the Recent .lnk set, restart
@@ -213,7 +213,7 @@ try {
     $wrapperPath = Join-Path $Root 'run-benchmark.cmd'
     $wrapper = @(
         '@echo off',
-        "`"$Exe`" status_query --ignored --exact --nocapture > `"$LogPath`" 2>&1",
+        "`"$Exe`" status_query_diagnostics::status_query --ignored --exact --nocapture > `"$LogPath`" 2>&1",
         'exit /b %ERRORLEVEL%'
     ) -join "`r`n"
     Set-Content -LiteralPath $wrapperPath -Value $wrapper -Encoding ASCII

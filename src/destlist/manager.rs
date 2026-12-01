@@ -49,7 +49,7 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns file I/O or DestList parsing errors.
-    pub fn parse_file(path: impl AsRef<Path>) -> WincentResult<AutomaticDestinations> {
+    pub(crate) fn parse_file(path: impl AsRef<Path>) -> WincentResult<AutomaticDestinations> {
         parse_file(path)
     }
 
@@ -58,7 +58,7 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns file I/O or DestList parsing errors.
-    pub fn parse_file_with_kind(
+    pub(crate) fn parse_file_with_kind(
         path: impl AsRef<Path>,
         kind: DestListKind,
     ) -> WincentResult<AutomaticDestinations> {
@@ -71,7 +71,7 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns DestList parsing errors.
-    pub fn parse_bytes(data: Vec<u8>) -> WincentResult<AutomaticDestinations> {
+    pub(crate) fn parse_bytes(data: Vec<u8>) -> WincentResult<AutomaticDestinations> {
         parse_bytes_with_kind(data, DestListKind::Unknown)
     }
 
@@ -80,7 +80,7 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns DestList parsing errors.
-    pub fn parse_bytes_with_kind(
+    pub(crate) fn parse_bytes_with_kind(
         data: Vec<u8>,
         kind: DestListKind,
     ) -> WincentResult<AutomaticDestinations> {

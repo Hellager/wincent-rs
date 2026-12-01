@@ -7,7 +7,7 @@
 # Flow:
 #   1. verify session and locate both Quick Access backing files;
 #   2. back up Recent/Frequent CFB files plus the complete Recent .lnk set;
-#   3. run the Rust integration-test binary (tests/add_item_latency/main.rs) with
+#   3. run the library diagnostic test (src/destlist/diagnostics/add_item_latency.rs) with
 #      unique targets per iteration;
 #   4. stop Explorer, restore both CFB files and the Recent .lnk set, restart
 #      Explorer, and verify SHA-256/link-manifest equality;
@@ -211,7 +211,7 @@ try {
     $env:WINCENT_ADD_LATENCY_WARMUP = [string]$Warmup
     $env:WINCENT_ADD_LATENCY_SERIES = $Series
 
-    & $Exe add_item_shell_latency --ignored --exact --nocapture *> $LogPath
+    & $Exe add_item_latency_diagnostics::add_item_shell_latency --ignored --exact --nocapture *> $LogPath
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0) {
         $tail = Get-Content -LiteralPath $LogPath -Tail 40 -ErrorAction SilentlyContinue

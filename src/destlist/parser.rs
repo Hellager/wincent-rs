@@ -999,19 +999,6 @@ impl DestListEntry {
 /// This clones the parsed entries. Use [`DestList::entries`] when borrowing is
 /// enough.
 ///
-/// # Examples
-///
-/// ```rust,no_run
-/// # fn main() -> wincent::WincentResult<()> {
-/// use wincent::destlist::DestListManager;
-///
-/// let parsed = DestListManager::parse_file(DestListManager::recent_files_dest_path()?)?;
-/// for entry in parsed.cfb_entries() {
-///     println!("{}", entry.path());
-/// }
-/// Ok(())
-/// # }
-/// ```
 #[cfg(test)]
 fn entries(dest_list: &DestList) -> Vec<DestListEntry> {
     dest_list.entries.clone()
@@ -1323,17 +1310,6 @@ pub(crate) fn frequent_folders_dest_path() -> WincentResult<PathBuf> {
 /// [`WincentError::DestListUnsupportedVersion`] if Explorer uses a DestList
 /// format version this crate does not yet support.
 ///
-/// # Examples
-///
-/// ```rust,no_run
-/// # fn main() -> wincent::WincentResult<()> {
-/// use wincent::destlist::DestListManager;
-///
-/// let parsed = DestListManager::parse_file(DestListManager::recent_files_dest_path()?)?;
-/// println!("DestList version {}", parsed.dest_list().version());
-/// Ok(())
-/// # }
-/// ```
 pub(crate) fn parse_file(path: impl AsRef<Path>) -> WincentResult<AutomaticDestinations> {
     let path = path.as_ref();
     let data = fs::read(path).map_err(WincentError::Io)?;

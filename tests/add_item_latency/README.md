@@ -13,7 +13,7 @@ capacity-planning benchmark.
 
 | File | Purpose |
 | --- | --- |
-| `main.rs` | Rust integration test. Ignored by default and gated behind `WINCENT_ADD_LATENCY=1` so it cannot mutate a developer host by accident. |
+| `../../src/destlist/diagnostics/add_item_latency.rs` | Internal Rust test. Ignored by default and gated behind `WINCENT_ADD_LATENCY=1` so it cannot mutate a developer host by accident. |
 | `run_add_item_latency_vm.ps1` | Host orchestrator: builds the test, uploads it, starts the guest run, polls markers, captures screenshots, pulls evidence and validates restore state. |
 | `vm_add_item_latency_start.ps1` | Guest launcher: cleans stale state, prefers the interactive session, and retains a scheduled-task fallback. |
 | `vm_add_item_latency_guest.ps1` | Guest orchestrator (session 1): baseline backup, test execution, restore, markers, environment/final-state JSON, evidence zip. |
@@ -102,11 +102,11 @@ pwsh -File tests/add_item_latency/run_add_item_latency_vm.ps1 `
 The script builds the test with:
 
 ```text
-cargo test --release --test add_item_latency --no-run
+cargo test --release --lib --no-run
 ```
 
 then runs the resulting binary in the guest with
-`add_item_shell_latency --ignored --exact --nocapture`.
+`add_item_latency_diagnostics::add_item_shell_latency --ignored --exact --nocapture`.
 
 ## Current preliminary results
 

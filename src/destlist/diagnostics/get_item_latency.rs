@@ -1,4 +1,4 @@
-//! VM-only latency test for Quick Access list retrieval.
+//! VM-only latency diagnostic for Quick Access list retrieval.
 //!
 //! Measures two independent retrieval paths for the same on-disk fixture:
 //! - live Shell namespace enumeration (STA COM), and
@@ -432,7 +432,6 @@ fn source_path(kind: QuickAccess) -> Result<PathBuf, String> {
             DestListManager::frequent_folders_dest_path().map_err(|error| error.to_string())
         }
         QuickAccess::All => Err("All has no single backing file".to_string()),
-        _ => Err("unsupported Quick Access category".to_string()),
     }
 }
 
@@ -441,7 +440,6 @@ fn shell_query(kind: QuickAccess) -> Result<Vec<String>, String> {
         QuickAccess::RecentFiles => (RECENT_NAMESPACE, true),
         QuickAccess::FrequentFolders => (FREQUENT_NAMESPACE, false),
         QuickAccess::All => return Err("All is not supported by this benchmark".to_string()),
-        _ => return Err("unsupported Quick Access category".to_string()),
     };
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {

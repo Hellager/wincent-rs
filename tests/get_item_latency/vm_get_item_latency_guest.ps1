@@ -7,7 +7,7 @@
 # Flow:
 #   1. verify session and locate both Quick Access backing files;
 #   2. back up Recent/Frequent CFB files plus the complete Recent .lnk set;
-#   3. run the Rust integration-test binary (tests/get_item_latency/main.rs),
+#   3. run the library diagnostic test (src/destlist/diagnostics/get_item_latency.rs),
 #      creating native state through system APIs and recording capabilities;
 #   4. stop Explorer, restore both CFB files and the Recent .lnk set, restart
 #      Explorer, and verify SHA-256/link-manifest equality;
@@ -213,7 +213,7 @@ try {
     $wrapperPath = Join-Path $Root 'run-benchmark.cmd'
     $wrapper = @(
         '@echo off',
-        "`"$Exe`" get_item_latency --ignored --exact --nocapture > `"$LogPath`" 2>&1",
+        "`"$Exe`" get_item_latency_diagnostics::get_item_latency --ignored --exact --nocapture > `"$LogPath`" 2>&1",
         'exit /b %ERRORLEVEL%'
     ) -join "`r`n"
     Set-Content -LiteralPath $wrapperPath -Value $wrapper -Encoding ASCII

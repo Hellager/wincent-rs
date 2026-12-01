@@ -16,7 +16,7 @@
 
 ## 稳定复现方法
 
-`main.rs` 构造两个 Recent Files 状态：
+`src/destlist/diagnostics/refresh_sync.rs` 构造两个 Recent Files 状态：
 
 | 状态 | Raw 条目数 | 可见项 |
 | --- | ---: | --- |
@@ -39,7 +39,7 @@ file/rule/Shell 观察和耗时。
 
 | 文件 | 作用 |
 | --- | --- |
-| `main.rs` | VM 集成测试；`#[ignore]` + `WINCENT_REFRESH_SYNC=1` 双重门禁 |
+| `../../src/destlist/diagnostics/refresh_sync.rs` | crate 内部 VM 测试；`#[ignore]` + `WINCENT_REFRESH_SYNC=1` 双重门禁 |
 | `run_refresh_sync_vm.ps1` | host 编排、阶段轮询和截图 |
 | `vm_refresh_sync_start.ps1` | guest session 1 启动器，优先 interactive，计划任务回退 |
 | `vm_refresh_sync_guest.ps1` | guest baseline/恢复和测试执行 |
@@ -57,8 +57,8 @@ pwsh -File tests/refresh_sync/run_refresh_sync_vm.ps1 `
     -PhaseSleepMs 6000
 ```
 
-测试二进制由 `cargo test --release --test refresh_sync --no-run` 构建，在 guest 中通过
-`refresh_sync --ignored --exact --nocapture` 运行。
+测试二进制由 `cargo test --release --lib --no-run` 构建，在 guest 中通过
+`refresh_sync_diagnostics::refresh_sync --ignored --exact --nocapture` 运行。
 
 `WINCENT_REFRESH_SYNC_PHASE_SLEEP_MS`（默认 3000）控制每个阶段在屏幕上停留的时间；
 VM 较慢时应增大该值，避免 host 截到错误阶段。

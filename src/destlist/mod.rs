@@ -35,7 +35,7 @@
 //! commonly use rank `-1`, while unpinned Frequent entries use nonnegative
 //! ranks. V6 files may also contain a `DestListPropertyStore` stream, exposed
 //! through [`AutomaticDestinations::dest_list_property_store`] when parsing a
-//! backing file with [`DestListManager::parse_file`].
+//! backing file internally.
 //! Explorer can also keep a zero-length `DestList` stream before the first
 //! item is recorded. An empty CFB may have no `DestList` stream at all.
 //! The parser represents either uninitialized state as version `0`; it is

@@ -247,18 +247,18 @@ try {
     Write-Host "guest control ready; ip=$(if ($ip) { $ip } else { 'unknown' })"
 
     if (-not $SkipBuild) {
-        Write-Host 'building tests/get_item_latency/main.rs'
+        Write-Host 'building library tests (get_item_latency_diagnostics)'
         Push-Location $RepoRoot
         try {
-            & cargo test --release --test get_item_latency --no-run
+            & cargo test --release --lib --no-run
             if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run failed with exit $LASTEXITCODE" }
         } finally {
             Pop-Location
         }
     }
-    $exe = Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'target\release\deps') -Filter 'get_item_latency-*.exe' -File |
+    $exe = Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'target\release\deps') -Filter 'wincent-*.exe' -File |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $exe) { throw 'get_item_latency test binary was not found' }
+    if (-not $exe) { throw 'library test binary was not found' }
     $hostHash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash
     Write-Host "test binary: $($exe.FullName) sha256=$hostHash"
 

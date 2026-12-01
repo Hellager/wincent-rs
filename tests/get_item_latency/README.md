@@ -15,7 +15,7 @@ comparison; they are not results from the current native scenarios.
 
 | File | Purpose |
 | --- | --- |
-| `main.rs` | Rust integration test. Ignored by default and gated behind `WINCENT_GET_ITEM_LATENCY=1` so it cannot mutate a developer host by accident. |
+| `../../src/destlist/diagnostics/get_item_latency.rs` | Internal Rust test. Ignored by default and gated behind `WINCENT_GET_ITEM_LATENCY=1` so it cannot mutate a developer host by accident. |
 | `run_get_item_latency_vm.ps1` | Host orchestrator: builds the test, uploads it, starts the guest run, polls markers, captures screenshots, pulls evidence and validates the restore state. |
 | `vm_get_item_latency_start.ps1` | Guest launcher: cleans stale state, prefers the interactive session, and retains a scheduled-task fallback. |
 | `vm_get_item_latency_guest.ps1` | Guest orchestrator (session 1): baseline backup, test execution, restore, markers, environment/final-state JSON, evidence zip. |
@@ -128,13 +128,13 @@ pwsh -File tests/get_item_latency/run_get_item_latency_vm.ps1 `
 The script builds the test with:
 
 ```text
-cargo test --release --test get_item_latency --no-run
+cargo test --release --lib --no-run
 ```
 
 then runs the resulting binary in the guest with:
 
 ```text
-get_item_latency --ignored --exact --nocapture
+get_item_latency_diagnostics::get_item_latency --ignored --exact --nocapture
 ```
 
 ## Historical preliminary results (retired synthetic-v4 experiment)

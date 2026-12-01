@@ -146,20 +146,14 @@ try {
     Push-Location $RepoRoot
     try {
         # Cargo's artifact message selects this exact build, not a stale glob match.
-        $messages = & cargo test --release --test quick_access_manager --no-run --message-format=json
+        $messages = & cargo test --release --lib --no-run --message-format=json
         if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed' }
         $artifacts = @($messages | ForEach-Object { $_ | ConvertFrom-Json } |
             Where-Object { $_.reason -eq 'compiler-artifact' -and
-                $_.target.name -eq 'quick_access_manager' -and $_.executable })
+                $_.target.name -eq 'wincent' -and $_.executable })
         if ($artifacts.Count -ne 1) { throw 'Expected exactly one compiled test executable' }
         $exe = $artifacts[0].executable
-        $unitMessages = & cargo test --release --lib --no-run --message-format=json
-        if ($LASTEXITCODE -ne 0) { throw 'Library unit test compilation failed' }
-        $unitArtifacts = @($unitMessages | ForEach-Object { $_ | ConvertFrom-Json } |
-            Where-Object { $_.reason -eq 'compiler-artifact' -and
-                $_.target.name -eq 'wincent' -and $_.executable })
-        if ($unitArtifacts.Count -ne 1) { throw 'Expected exactly one library test executable' }
-        $unitExe = $unitArtifacts[0].executable
+        $unitExe = $exe
         $commit = (& git rev-parse HEAD | Out-String).Trim()
         @(& rustc --version; & cargo --version) |
             Set-Content -LiteralPath "$EvidenceDir\toolchain.txt" -Encoding UTF8

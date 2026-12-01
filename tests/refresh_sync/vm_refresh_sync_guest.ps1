@@ -7,7 +7,7 @@
 # Flow:
 #   1. verify session and locate both Quick Access backing files;
 #   2. back up Recent/Frequent CFB files plus the complete Recent .lnk set;
-#   3. run the Rust integration test (tests/refresh_sync/main.rs), which
+#   3. run the library diagnostic test (src/destlist/diagnostics/refresh_sync.rs), which
 #      replaces the Recent CFB and compares current refresh with
 #      SHChangeNotify + refresh while the host captures phase screenshots;
 #   4. stop Explorer, restore both CFB files and the Recent .lnk set, restart
@@ -210,7 +210,7 @@ try {
     $wrapperPath = Join-Path $Root 'run-benchmark.cmd'
     $wrapper = @(
         '@echo off',
-        "`"$Exe`" refresh_sync --ignored --exact --nocapture > `"$LogPath`" 2>&1",
+        "`"$Exe`" refresh_sync_diagnostics::refresh_sync --ignored --exact --nocapture > `"$LogPath`" 2>&1",
         'exit /b %ERRORLEVEL%'
     ) -join "`r`n"
     Set-Content -LiteralPath $wrapperPath -Value $wrapper -Encoding ASCII

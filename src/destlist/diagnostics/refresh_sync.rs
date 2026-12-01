@@ -1,4 +1,4 @@
-//! VM-only experiment: which Explorer refresh path makes the open UI catch
+//! VM-only diagnostic: which Explorer refresh path makes the open UI catch
 //! up with a directly replaced Quick Access backing file.
 //!
 //! The test builds a small Recent Files fixture (5 visible items), then builds

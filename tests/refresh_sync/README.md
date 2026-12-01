@@ -19,7 +19,7 @@ itself updates the open view.
 
 ## Stable reproduction
 
-`main.rs` builds two Recent Files states:
+`src/destlist/diagnostics/refresh_sync.rs` builds two Recent Files states:
 
 | State | Raw entries | Visible items |
 | --- | ---: | --- |
@@ -45,7 +45,7 @@ screenshots. `result.json` records file/rule/Shell observations and timings.
 
 | File | Purpose |
 | --- | --- |
-| `main.rs` | VM integration test. Ignored and gated behind `WINCENT_REFRESH_SYNC=1`. |
+| `../../src/destlist/diagnostics/refresh_sync.rs` | Internal VM test. Ignored and gated behind `WINCENT_REFRESH_SYNC=1`. |
 | `run_refresh_sync_vm.ps1` | Host orchestration, phase polling and screenshots. |
 | `vm_refresh_sync_start.ps1` | Guest session-1 launcher with an interactive path and task fallback. |
 | `vm_refresh_sync_guest.ps1` | Guest baseline/restore and test execution. |
@@ -64,8 +64,8 @@ pwsh -File tests/refresh_sync/run_refresh_sync_vm.ps1 `
 ```
 
 The test binary is built with
-`cargo test --release --test refresh_sync --no-run` and run with
-`refresh_sync --ignored --exact --nocapture` in the guest.
+`cargo test --release --lib --no-run` and run with
+`refresh_sync_diagnostics::refresh_sync --ignored --exact --nocapture` in the guest.
 
 `WINCENT_REFRESH_SYNC_PHASE_SLEEP_MS` (default 3000) is the time each phase
 stays on screen; use a larger value on a slow VM so the host can capture the

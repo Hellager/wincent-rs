@@ -1,4 +1,4 @@
-//! Destructive, VM-only acceptance tests for manager and standalone APIs.
+//! Destructive, VM-only internal tests for manager and standalone APIs.
 //!
 //! Run through run_quick_access_manager_vm.ps1, never cargo test -- --ignored
 //! on a workstation. The guest harness owns backup, restoration and JSON reports.
@@ -956,7 +956,12 @@ fn lock_checks(
         )?;
         let log = File::create(root.join(format!("lock-child-{category:?}.log")))?;
         let mut child = Command::new(env::current_exe()?)
-            .args(["--ignored", "--exact", "lock_probe", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                "quick_access_manager_diagnostics::lock_probe",
+                "--nocapture",
+            ])
             .env("WINCENT_QAM_LOCK", format!("{category:?}"))
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
@@ -1264,7 +1269,6 @@ fn lock_probe() -> TestResult {
     let clear = match category {
         QuickAccess::RecentFiles => empty_recent_files(WAIT),
         QuickAccess::FrequentFolders | QuickAccess::All => empty_frequent_folders(WAIT),
-        _ => return Err("unsupported lock category".into()),
     };
     for result in [
         add_to_recent_files(root.join("targets").join("lock-probe.txt"), WAIT),

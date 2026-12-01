@@ -78,6 +78,25 @@ pub mod standalone;
 mod test_utils;
 mod windows;
 
+#[cfg(test)]
+extern crate self as wincent;
+
+#[cfg(all(test, windows))]
+#[path = "destlist/diagnostics/add_item_latency.rs"]
+mod add_item_latency_diagnostics;
+#[cfg(all(test, windows))]
+#[path = "destlist/diagnostics/get_item_latency.rs"]
+mod get_item_latency_diagnostics;
+#[cfg(all(test, windows))]
+#[path = "destlist/diagnostics/quick_access_manager/main.rs"]
+mod quick_access_manager_diagnostics;
+#[cfg(all(test, windows))]
+#[path = "destlist/diagnostics/refresh_sync.rs"]
+mod refresh_sync_diagnostics;
+#[cfg(all(test, windows))]
+#[path = "destlist/diagnostics/status_query.rs"]
+mod status_query_diagnostics;
+
 pub mod visible;
 
 pub mod destlist;

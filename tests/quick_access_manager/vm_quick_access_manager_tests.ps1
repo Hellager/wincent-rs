@@ -46,7 +46,11 @@ try {
     }
     Set-Content -LiteralPath $UnitCount -Value $passed -Encoding ASCII
 
-    $case = if ($EmptyItemsStress) { 'empty_items_stress' } else { 'quick_access_manager' }
+    $case = if ($EmptyItemsStress) {
+        'quick_access_manager_diagnostics::empty_items_stress'
+    } else {
+        'quick_access_manager_diagnostics::quick_access_manager'
+    }
     $command = "`"$SuiteExe`" --ignored --exact $case --nocapture >> `"$SuiteLog`" 2>&1"
     & cmd.exe /d /c $command
     exit $LASTEXITCODE

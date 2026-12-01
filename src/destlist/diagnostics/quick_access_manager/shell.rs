@@ -1,4 +1,4 @@
-//! Independent Shell oracle. Never routes through wincent's DestList query APIs.
+//! Independent Shell oracle for the internal diagnostic suite.
 
 use std::sync::mpsc;
 use std::time::Duration;

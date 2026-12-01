@@ -1,6 +1,6 @@
 //! VM-only average-latency test for `QuickAccessManager::add_item`.
 //!
-//! This integration test is not meant to run on a developer workstation: it
+//! This diagnostic test is not meant to run on a developer workstation: it
 //! creates real Quick Access entries. It is ignored by default and additionally
 //! gated behind `WINCENT_ADD_LATENCY=1`, so a plain `cargo test` (or
 //! `cargo test -- --ignored`) never mutates the host.

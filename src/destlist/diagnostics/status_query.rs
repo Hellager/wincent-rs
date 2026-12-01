@@ -1,4 +1,4 @@
-//! VM-only validation for Quick Access path status queries.
+//! VM-only internal validation for Quick Access path status queries.
 //!
 //! Validates the public status API against the live Quick Access state of the
 //! dedicated Windows test VM:
