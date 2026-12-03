@@ -143,7 +143,7 @@ impl DestListEditSession {
     }
 
     /// Physically removes the matching staged entry and numeric stream.
-    pub fn remove_item<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<DestListEntry> {
+    pub fn remove_entry<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<DestListEntry> {
         let path = path.as_ref().to_string_lossy().into_owned();
         let removed = self.unique_entry(&path)?;
         let rewritten =
@@ -451,7 +451,7 @@ mod tests {
                 .with_score(9.0)
                 .with_reserved_78(7),
         )?;
-        edit.remove_item("C:\\Work\\b.txt")?;
+        edit.remove_entry("C:\\Work\\b.txt")?;
         let staged = edit.items()?;
 
         assert_eq!(staged.len(), 1);

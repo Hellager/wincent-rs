@@ -94,7 +94,7 @@ pub(super) fn rewrite_add_bytes(
     Ok(rewritten)
 }
 
-pub(super) fn create_recent_links(
+pub(crate) fn create_recent_links(
     target_path: &str,
     kind: DestListKind,
     timeout: std::time::Duration,

@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::destlist::{DestListKind, create_recent_links};
+use crate::recent_links::find_windows_recent_links_for_target;
 use wincent::prelude::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -172,8 +174,10 @@ fn remove_items_stress() -> TestResult {
     writeln!(
         rows,
         "category\tindex\tentry_id\tstream\tbefore_entries\tafter_entries\
-         \tbefore_streams\tafter_streams\tchecksum_valid\tshell_absent\tbytes_stable"
+         \tbefore_streams\tafter_streams\tchecksum_valid\tshell_absent\tbytes_stable\
+         \tnative_links\tlinks_before\tlinks_after\tparent_links_preserved"
     )?;
+    let parent_target = targets.to_string_lossy().into_owned();
 
     for (category, backing, paths, minimum) in [
         (QuickAccess::RecentFiles, &recent_file, &recent, 51),
@@ -244,7 +248,21 @@ fn remove_items_stress() -> TestResult {
             if before.cfb_info().stream(&stream).is_none() {
                 return Err(format!("missing numeric stream before remove: {stream}").into());
             }
-            let removed = direct.remove_item(path, category)?;
+            let target = path.to_string_lossy().into_owned();
+            let native_links = find_windows_recent_links_for_target(&target)?;
+            if native_links.is_empty() {
+                let kind = if category == QuickAccess::RecentFiles {
+                    DestListKind::RecentFiles
+                } else {
+                    DestListKind::FrequentFolders
+                };
+                create_recent_links(&target, kind, WAIT)?;
+            }
+            let links_before = find_windows_recent_links_for_target(&target)?;
+            let parent_links = find_windows_recent_links_for_target(&parent_target)?;
+            let removed = direct.remove_entry(path, category)?;
+            let links_after = find_windows_recent_links_for_target(&target)?;
+            let parent_links_preserved = parent_links.iter().all(|link| link.is_file());
             let after = DestListManager::parse_file(backing)?;
             expected_ids.remove(&id);
             expected_streams.remove(&stream.to_ascii_lowercase());
@@ -299,7 +317,7 @@ fn remove_items_stress() -> TestResult {
                 rows,
                 concat!(
                     "{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t",
-                    "{}\t{}\t{}"
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}"
                 ),
                 category,
                 index,
@@ -312,12 +330,27 @@ fn remove_items_stress() -> TestResult {
                 valid,
                 shell_absent,
                 stable,
+                native_links.len(),
+                links_before.len(),
+                links_after.len(),
+                parent_links_preserved,
             )?;
             rows.flush()?;
             checks.require(
                 &format!("remove.{category:?}.{index}"),
-                valid && shell_absent && stable,
-                (id, stream, valid, shell_absent, stable),
+                valid && shell_absent && stable && !links_before.is_empty()
+                    && links_after.is_empty() && parent_links_preserved,
+                (
+                    id,
+                    stream,
+                    valid,
+                    shell_absent,
+                    stable,
+                    native_links.len(),
+                    links_before,
+                    links_after,
+                    parent_links_preserved,
+                ),
             )?;
         }
         let final_parsed = DestListManager::parse_file(backing)?;

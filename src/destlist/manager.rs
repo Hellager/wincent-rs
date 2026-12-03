@@ -232,14 +232,14 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns validation, concurrency, link-cleanup, or I/O errors.
-    pub fn remove_item<P: AsRef<Path>>(
+    pub fn remove_entry<P: AsRef<Path>>(
         &self,
         path: P,
         qa_type: QuickAccess,
     ) -> WincentResult<DestListEntry> {
         let path = path.as_ref().to_string_lossy().into_owned();
         let mut edit = self.edit(qa_type)?;
-        let removed = edit.remove_item(&path)?;
+        let removed = edit.remove_entry(&path)?;
         edit.commit()?;
         Ok(removed)
     }

@@ -72,6 +72,8 @@ pub use parser::{
     DEST_LIST_PROPERTY_STORE_STREAM, DestList, DestListEntry, DestListKind, DestListRuleSet,
     Diagnostic, DiagnosticSeverity, FREQUENT_FOLDERS_MIN_ACCESS_COUNT, PathSource,
 };
+#[cfg(test)]
+pub(crate) use add::create_recent_links;
 pub(crate) use parser::{FrequentFolderPinStatus, frequent_folder_pin_status};
 pub(crate) use parser::{
     frequent_folders_dest_path, parse_file, parse_file_if_exists, recent_files_dest_path,

@@ -106,7 +106,7 @@ fn run(args: Vec<String>) -> WincentResult<()> {
         }
         "remove" => {
             require_len(&args, 3)?;
-            print_entry(&manager.remove_item(&args[2], parse_category(&args[1])?)?);
+            print_entry(&manager.remove_entry(&args[2], parse_category(&args[1])?)?);
         }
         "empty" => {
             require_len(&args, 2)?;
