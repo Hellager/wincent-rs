@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Root,
     [switch]$IncludeDestListUnitTests,
-    [switch]$EmptyItemsStress
+    [switch]$EmptyItemsStress,
+    [switch]$RemoveItemsStress
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,7 +47,9 @@ try {
     }
     Set-Content -LiteralPath $UnitCount -Value $passed -Encoding ASCII
 
-    $case = if ($EmptyItemsStress) {
+    $case = if ($RemoveItemsStress) {
+        'quick_access_manager_diagnostics::remove_items_stress'
+    } elseif ($EmptyItemsStress) {
         'quick_access_manager_diagnostics::empty_items_stress'
     } else {
         'quick_access_manager_diagnostics::quick_access_manager'

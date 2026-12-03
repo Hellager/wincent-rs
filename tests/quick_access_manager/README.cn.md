@@ -25,6 +25,29 @@ pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
     -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 ```
 
+`DestListManager::remove_item` 逐项物理删除专项：
+
+```powershell
+pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
+    -RemoveItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
+```
+
+该模式通过 `QuickAccessManager` 原生添加 52 个 Recent 文件、90 个 pinned
+目录，并通过三轮间隔 66 秒的文件访问尝试创建 16 个 unpinned 目录。
+系统可能在构造期淘汰部分 Recent 项；只有实际持久化的原始表达到
+Recent >50、Frequent >100 时才逐一删除这些 entry。每步核对完整 entry id 集合、numeric stream
+集合、header、CRC，并在独立 Shell 查询后比较 CFB 原始字节以识别系统重构。
+`remove-steps.tsv` 保存逐步结果，`remove-before/` 与 `remove-after/` 保存 CFB
+快照；原有 guest 恢复与整机快照回滚仍生效。仅支持 Win10 v4。
+
+2026-12-03 在 `.env` 指定的 Win10 22H2 VM 中，基线持久化 100 个测试
+Recent entry 和 106 个测试 Frequent entry。逐项删除共 206 次，每次目标
+entry 与 numeric stream 均消失、剩余 id/stream 集合与预期一致、CRC 有效；
+独立 Shell 查询后文件字节保持不变，未观察到校验失败引起的系统重构。
+212 项专项检查、126 项库测试通过，guest 恢复及整机快照回滚均通过。
+证据位于 `temp/track_wincent/evidence/qam-win10-20261203-102618-65e37d4c/`。
+构造阶段的原生添加有容量限制及延迟写回，专项先等待 CFB 稳定再开始删除。
+
 专项创建 210 个 Recent 文件、510 个 Frequent 目录，并把其中一个目录固定；对
 分类扫描与逐条目标比对分别运行三轮副本删除，记录 `timings.tsv`，并验证两者
 删除集合的包含关系。实际 `empty_entries` 分类别和 `All` 的耗时记在

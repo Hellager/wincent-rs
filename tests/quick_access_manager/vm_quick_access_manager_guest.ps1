@@ -171,10 +171,14 @@ try {
         '-Root', $Root)
     if ($config.include_destlist_unit_tests) { $runnerArgs += '-IncludeDestListUnitTests' }
     if ($config.empty_items_stress) { $runnerArgs += '-EmptyItemsStress' }
+    if ($config.remove_items_stress) { $runnerArgs += '-RemoveItemsStress' }
     $process = Start-Process -FilePath 'powershell.exe' `
         -ArgumentList $runnerArgs `
         -PassThru -WindowStyle Hidden
-    if (-not $process.WaitForExit(900000)) { throw 'Test executable exceeded 900 seconds' }
+    $testTimeoutMs = if ($config.remove_items_stress) { 3600000 } else { 900000 }
+    if (-not $process.WaitForExit($testTimeoutMs)) {
+        throw "Test executable exceeded $($testTimeoutMs / 1000) seconds"
+    }
     $process.Refresh()
     $exitCode = $process.ExitCode
     if ($exitCode -ne 0) { throw "Test executable failed: exit=$exitCode (see test.log)" }

@@ -85,6 +85,258 @@ fn guarded_root() -> TestResult<PathBuf> {
 }
 
 #[test]
+#[ignore = "VM-only destructive direct-removal stress test"]
+fn remove_items_stress() -> TestResult {
+    const RECENT_COUNT: usize = 52;
+    const PINNED_COUNT: usize = 90;
+    const UNPINNED_COUNT: usize = 16;
+
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    let native = QuickAccessManager::builder()
+        .timeout(Duration::from_secs(90))
+        .build();
+    let direct = DestListManager::new();
+    native.empty_items(QuickAccess::All)?;
+    let targets = root.join("targets");
+    fs::create_dir(&targets)?;
+    let mut fixture_log = File::create(root.join("remove-fixture.tsv"))?;
+    writeln!(fixture_log, "category\tindex\tpath\tstatus")?;
+    let mut recent = Vec::new();
+    for index in 0..RECENT_COUNT {
+        let path = targets.join(format!("remove-file-{index:03}.txt"));
+        fs::write(&path, b"direct removal fixture")?;
+        writeln!(fixture_log, "RecentFiles\t{index}\t{}\tstarting", path.display())?;
+        fixture_log.flush()?;
+        native.add_item(&path)?;
+        writeln!(fixture_log, "RecentFiles\t{index}\t{}\tadded", path.display())?;
+        fixture_log.flush()?;
+        recent.push(path);
+    }
+    let mut frequent = Vec::new();
+    for index in 0..PINNED_COUNT {
+        let path = targets.join(format!("remove-folder-{index:03}"));
+        fs::create_dir(&path)?;
+        writeln!(fixture_log, "FrequentFolders\t{index}\t{}\tstarting", path.display())?;
+        fixture_log.flush()?;
+        native.add_item(&path)?;
+        writeln!(fixture_log, "FrequentFolders\t{index}\t{}\tadded", path.display())?;
+        fixture_log.flush()?;
+        frequent.push(path);
+    }
+    for index in 0..UNPINNED_COUNT {
+        let path = targets.join(format!("remove-usage-{index:03}"));
+        fs::create_dir(&path)?;
+        frequent.push(path);
+    }
+    for visit in 0..3 {
+        if visit != 0 {
+            std::thread::sleep(Duration::from_secs(66));
+        }
+        for (index, folder) in frequent.iter().skip(PINNED_COUNT).enumerate() {
+            let path = folder.join(format!("visit-{visit}.txt"));
+            fs::write(&path, b"native frequent usage fixture")?;
+            writeln!(
+                fixture_log,
+                "RecentFiles\tusage-{visit}-{index}\t{}\tstarting",
+                path.display()
+            )?;
+            fixture_log.flush()?;
+            native.add_item(&path)?;
+            writeln!(fixture_log, "RecentFiles\tusage-{visit}-{index}\t{}\tadded", path.display())?;
+            fixture_log.flush()?;
+            recent.push(path);
+        }
+    }
+    let recent_file = DestListManager::recent_files_dest_path()?;
+    let frequent_file = DestListManager::frequent_folders_dest_path()?;
+    for (category, backing) in [
+        (QuickAccess::RecentFiles, &recent_file),
+        (QuickAccess::FrequentFolders, &frequent_file),
+    ] {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            shell::query(category)?;
+            let before = fs::read(backing)?;
+            std::thread::sleep(Duration::from_secs(3));
+            if fs::read(backing)? == before {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("{category:?} fixture did not settle").into());
+            }
+        }
+    }
+    snapshot(&root, "remove-before", &native)?;
+    let mut rows = File::create(root.join("remove-steps.tsv"))?;
+    writeln!(
+        rows,
+        "category\tindex\tentry_id\tstream\tbefore_entries\tafter_entries\
+         \tbefore_streams\tafter_streams\tchecksum_valid\tshell_absent\tbytes_stable"
+    )?;
+
+    for (category, backing, paths, minimum) in [
+        (QuickAccess::RecentFiles, &recent_file, &recent, 51),
+        (
+            QuickAccess::FrequentFolders,
+            &frequent_file,
+            &frequent,
+            101,
+        ),
+    ] {
+        let _ = shell::query(category)?;
+        std::thread::sleep(Duration::from_secs(3));
+        let baseline = DestListManager::parse_file(backing)?;
+        let persisted: Vec<_> = paths
+            .iter()
+            .filter(|path| {
+                baseline
+                    .cfb_entries()
+                    .iter()
+                    .any(|entry| normalized(entry.path()) == normalized(path))
+            })
+            .collect();
+        fs::write(
+            root.join(format!("remove-persisted-{category:?}.txt")),
+            persisted
+                .iter()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let mut expected_ids: HashSet<_> = baseline
+            .cfb_entries()
+            .iter()
+            .map(DestListEntry::entry_id)
+            .collect();
+        let mut expected_streams: HashSet<_> = baseline
+            .cfb_info()
+            .streams()
+            .iter()
+            .map(|stream| stream.name().to_ascii_lowercase())
+            .collect();
+        checks.require(
+            &format!("remove.fixture.{category:?}"),
+            persisted.len() >= minimum,
+            (paths.len(), persisted.len(), baseline.cfb_entries().len()),
+        )?;
+        if category == QuickAccess::FrequentFolders {
+            checks.require(
+                "remove.fixture.unpinned",
+                paths.iter().skip(PINNED_COUNT).filter(|path| {
+                    baseline.cfb_entries().iter().any(|entry| {
+                        normalized(entry.path()) == normalized(path) && !entry.is_pinned()
+                    })
+                }).count() >= 11,
+                (persisted.len(), baseline.cfb_entries().len()),
+            )?;
+        }
+        for (index, path) in persisted.iter().enumerate() {
+            let before = DestListManager::parse_file(backing)?;
+            let entry = before
+                .cfb_entries()
+                .iter()
+                .find(|entry| normalized(entry.path()) == normalized(path))
+                .ok_or_else(|| format!("missing fixture before remove: {}", path.display()))?;
+            let id = entry.entry_id();
+            let stream = entry.stream_name().to_string();
+            let was_pinned = entry.is_pinned();
+            if before.cfb_info().stream(&stream).is_none() {
+                return Err(format!("missing numeric stream before remove: {stream}").into());
+            }
+            let removed = direct.remove_item(path, category)?;
+            let after = DestListManager::parse_file(backing)?;
+            expected_ids.remove(&id);
+            expected_streams.remove(&stream.to_ascii_lowercase());
+            let actual_ids: HashSet<_> = after
+                .cfb_entries()
+                .iter()
+                .map(DestListEntry::entry_id)
+                .collect();
+            let actual_streams: HashSet<_> = after
+                .cfb_info()
+                .streams()
+                .iter()
+                .map(|item| item.name().to_ascii_lowercase())
+                .collect();
+            let valid = removed.entry_id() == id
+                && after.dest_list().declared_entry_count() == expected_ids.len()
+                && actual_ids == expected_ids
+                && actual_streams == expected_streams
+                && after.cfb_info().stream(&stream).is_none()
+                && after.dest_list().pinned_entry_count()
+                    == before.dest_list().pinned_entry_count() - u32::from(was_pinned)
+                && after.cfb_entries().iter().all(DestListEntry::checksum_valid);
+            let committed = fs::read(backing)?;
+            let shell = shell::query(category)?;
+            let shell_absent = shell
+                .iter()
+                .all(|item| normalized(item) != normalized(path));
+            let after_shell_bytes = fs::read(backing)?;
+            let stable = after_shell_bytes == committed;
+            if !stable {
+                let prefix = format!("remove-changed-{category:?}-{index}");
+                fs::write(root.join(format!("{prefix}-immediate.cfb")), &committed)?;
+                fs::write(
+                    root.join(format!("{prefix}-after-shell.cfb")),
+                    &after_shell_bytes,
+                )?;
+                let after_shell = DestListManager::parse_file(backing)?;
+                fs::write(
+                    root.join(format!("{prefix}.txt")),
+                    format!(
+                        "removed_id={id}, stream={stream}\n\
+                         immediate={:#?}\nafter_shell={:#?}\n\
+                         immediate_streams={:#?}\nafter_shell_streams={:#?}\n",
+                        after.dest_list(),
+                        after_shell.dest_list(),
+                        after.cfb_info().streams(),
+                        after_shell.cfb_info().streams(),
+                    ),
+                )?;
+            }
+            writeln!(
+                rows,
+                concat!(
+                    "{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t",
+                    "{}\t{}\t{}"
+                ),
+                category,
+                index,
+                id,
+                stream,
+                before.cfb_entries().len(),
+                after.cfb_entries().len(),
+                before.cfb_info().streams().len(),
+                after.cfb_info().streams().len(),
+                valid,
+                shell_absent,
+                stable,
+            )?;
+            rows.flush()?;
+            checks.require(
+                &format!("remove.{category:?}.{index}"),
+                valid && shell_absent && stable,
+                (id, stream, valid, shell_absent, stable),
+            )?;
+        }
+        let final_parsed = DestListManager::parse_file(backing)?;
+        checks.require(
+            &format!("remove.final.{category:?}"),
+            final_parsed.cfb_entries().iter().all(|entry| {
+                persisted
+                    .iter()
+                    .all(|path| normalized(entry.path()) != normalized(path))
+            }),
+            final_parsed.cfb_entries().len(),
+        )?;
+    }
+    snapshot(&root, "remove-after", &native)?;
+    checks.check("suite.completed", true, "direct removal complete")?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "VM-only destructive stress test"]
 fn empty_items_stress() -> TestResult {
     let root = guarded_root()?;
