@@ -12,6 +12,7 @@ param(
     [switch]$IncludeDestListUnitTests,
     [switch]$EmptyItemsStress,
     [switch]$RemoveItemsStress,
+    [switch]$AddEntries,
     [ValidateRange(1200, 7200)][int]$TimeoutSeconds = 1500
 )
 
@@ -49,9 +50,13 @@ if (-not $Vmx -or -not $Vmrun -or -not $GuestUser -or -not $GuestPassword) {
     throw 'VM path, vmrun path and guest credentials are required; see .env.example'
 }
 if ($Platform -notin @('win10', 'win11')) { throw 'Specify -Platform win10 or win11 explicitly' }
-if ($EmptyItemsStress -and $RemoveItemsStress) { throw 'Select only one stress mode' }
+if ([int][bool]$EmptyItemsStress + [int][bool]$RemoveItemsStress +
+    [int][bool]$AddEntries -gt 1) { throw 'Select only one specialty mode' }
 if ($RemoveItemsStress -and $Platform -ne 'win10') {
     throw 'Direct DestList removal currently supports only Win10 v4'
+}
+if ($AddEntries -and $Platform -ne 'win10') {
+    throw 'Direct DestList addition currently supports only Win10 v4'
 }
 $Vmx = (Resolve-Path -LiteralPath $Vmx).Path
 $Vmrun = (Resolve-Path -LiteralPath $Vmrun).Path
@@ -202,6 +207,7 @@ try {
         include_destlist_unit_tests = [bool]$IncludeDestListUnitTests
         empty_items_stress = [bool]$EmptyItemsStress
         remove_items_stress = [bool]$RemoveItemsStress
+        add_entries = [bool]$AddEntries
         source_commit = $commit
     }
     $config | ConvertTo-Json | Set-Content -LiteralPath "$EvidenceDir\config.json" -Encoding UTF8
@@ -223,11 +229,23 @@ try {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     # FAILURE may appear before finally finishes. Always wait for finished.txt.
     $captured = $false
+    $stageShots = @{}
     while (-not (Guest-Exists "$GuestRoot\finished.txt")) {
         if (-not $captured -and (Guest-Exists "$GuestRoot\backup-ready.txt")) {
             Vm @('captureScreen', $Vmx, "$EvidenceDir\guest-running.png") `
                 -Guest -AllowFailure | Out-Null
             $captured = $true
+        }
+        if ($AddEntries) {
+            foreach ($stage in @('recent', 'frequent', 'pinned')) {
+                if (-not $stageShots[$stage] -and (Guest-Exists "$GuestRoot\ui-$stage.ready")) {
+                    Start-Sleep -Seconds 2
+                    Vm @('captureScreen', $Vmx, "$EvidenceDir\ui-$stage.png") -Guest | Out-Null
+                    Vm @('copyFileFromHostToGuest', $Vmx, "$EvidenceDir\config.json",
+                        "$GuestRoot\ui-$stage.captured") -Guest | Out-Null
+                    $stageShots[$stage] = $true
+                }
+            }
         }
         if ((Get-Date) -ge $deadline) { throw 'Guest completion timeout; snapshot rollback required' }
         Start-Sleep -Seconds 3

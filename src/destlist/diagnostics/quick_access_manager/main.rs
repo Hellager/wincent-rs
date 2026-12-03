@@ -87,6 +87,281 @@ fn guarded_root() -> TestResult<PathBuf> {
 }
 
 #[test]
+#[ignore = "VM-only direct-add and Explorer UI validation"]
+fn add_entries_vm() -> TestResult {
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    let targets = root.join("targets");
+    fs::create_dir_all(&targets)?;
+    let direct = DestListManager::new();
+    let native = QuickAccessManager::new();
+    let native_parent = targets.join("native-parent");
+    let direct_parent = targets.join("direct-parent");
+    fs::create_dir(&native_parent)?;
+    fs::create_dir(&direct_parent)?;
+    let native_file = native_parent.join("native-reference.txt");
+    let recent_file = direct_parent.join("01 DIRECT RECENT.txt");
+    fs::write(&native_file, b"native reference")?;
+    fs::write(&recent_file, b"direct recent")?;
+    native.add_item(&native_file)?;
+    checks.require(
+        "add.native_reference",
+        wait_for(|| direct.contains_path(&native_file, QuickAccess::RecentFiles)).is_ok(),
+        &native_file,
+    )?;
+    checks.require(
+        "add.native_parent_usage",
+        wait_for(|| direct.contains_path(&native_parent, QuickAccess::FrequentFolders)).is_ok(),
+        &native_parent,
+    )?;
+    let native_parent_entry = direct
+        .entries(QuickAccess::FrequentFolders)?
+        .into_iter()
+        .find(|entry| normalized(entry.path()) == normalized(&native_parent))
+        .ok_or("missing native parent usage")?;
+
+    let added = direct.add_recent_file(&recent_file)?;
+    let recent = DestListManager::parse_file(DestListManager::recent_files_dest_path()?)?;
+    let frequent = DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
+    let parent = frequent
+        .cfb_entries()
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&direct_parent))
+        .ok_or("missing direct parent usage")?;
+    checks.require(
+        "add.recent.entry_stream",
+        recent
+            .cfb_entries()
+            .first()
+            .is_some_and(|entry| entry.entry_id() == added.entry_id())
+            && recent.cfb_info().stream(added.stream_name()).is_some()
+            && added.checksum_valid(),
+        added.stream_name(),
+    )?;
+    checks.require(
+        "add.recent.parent_usage",
+        parent.count() == native_parent_entry.count()
+            && parent.score() == native_parent_entry.score()
+            && !parent.is_pinned()
+            && frequent.cfb_info().stream(parent.stream_name()).is_some(),
+        (parent.count(), parent.score(), native_parent_entry.count()),
+    )?;
+    native.refresh()?;
+    let recent_shell = shell::query(QuickAccess::RecentFiles)?;
+    fs::write(root.join("add-recent-shell.txt"), recent_shell.join("\n"))?;
+    checks.require(
+        "add.recent.shell_first",
+        recent_shell
+            .first()
+            .is_some_and(|item| normalized(item) == normalized(&recent_file)),
+        recent_shell.iter().take(3).collect::<Vec<_>>(),
+    )?;
+    fs::write(
+        root.join("add-recent.cfb"),
+        fs::read(DestListManager::recent_files_dest_path()?)?,
+    )?;
+    fs::write(
+        root.join("add-recent-parent.cfb"),
+        fs::read(DestListManager::frequent_folders_dest_path()?)?,
+    )?;
+    ui_capture(&root, "recent")?;
+
+    let folder = targets.join("02 DIRECT FREQUENT");
+    fs::create_dir(&folder)?;
+    let unpinned = direct.add_frequent_folder(&folder)?;
+    let frequent = DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
+    checks.require(
+        "add.frequent.entry_stream",
+        !unpinned.is_pinned()
+            && unpinned.count() >= 3
+            && unpinned.score() > 0.0
+            && frequent.cfb_info().stream(unpinned.stream_name()).is_some()
+            && frequent
+                .rule_entries()
+                .iter()
+                .any(|item| item.entry_id() == unpinned.entry_id()),
+        (unpinned.rank(), unpinned.count(), unpinned.score()),
+    )?;
+    native.refresh()?;
+    let frequent_shell = shell::query(QuickAccess::FrequentFolders)?;
+    fs::write(
+        root.join("add-frequent-shell.txt"),
+        frequent_shell.join("\n"),
+    )?;
+    checks.require(
+        "add.frequent.shell_visible",
+        frequent_shell
+            .iter()
+            .any(|item| normalized(item) == normalized(&folder)),
+        &frequent_shell,
+    )?;
+    fs::write(
+        root.join("add-frequent.cfb"),
+        fs::read(DestListManager::frequent_folders_dest_path()?)?,
+    )?;
+    ui_capture(&root, "frequent")?;
+
+    let pinned_folder = targets.join("03 DIRECT PINNED");
+    fs::create_dir(&pinned_folder)?;
+    let before_pin = frequent.dest_list().pinned_entry_count();
+    let pinned = direct.add_pinned_frequent_folder(&pinned_folder)?;
+    let frequent = DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
+    checks.require(
+        "add.pinned.entry_stream",
+        pinned.is_pinned()
+            && pinned.pin_order() == i32::try_from(before_pin).ok()
+            && pinned.count() == 0
+            && pinned.score() == 0.0
+            && pinned.rank() == -1
+            && frequent.dest_list().pinned_entry_count() == before_pin + 1
+            && frequent.cfb_info().stream(pinned.stream_name()).is_some(),
+        (
+            pinned.pin_order(),
+            pinned.count(),
+            pinned.score(),
+            before_pin,
+        ),
+    )?;
+    checks.require(
+        "add.pinned.no_recent_link",
+        find_windows_recent_links_for_target(&pinned_folder.to_string_lossy())?.is_empty(),
+        &pinned_folder,
+    )?;
+    native.refresh()?;
+    let pinned_shell = shell::query(QuickAccess::FrequentFolders)?;
+    fs::write(root.join("add-pinned-shell.txt"), pinned_shell.join("\n"))?;
+    let pinned_pos = pinned_shell
+        .iter()
+        .position(|item| normalized(item) == normalized(&pinned_folder));
+    let normal_pos = pinned_shell
+        .iter()
+        .position(|item| normalized(item) == normalized(&folder));
+    checks.require(
+        "add.pinned.shell_before_unpinned",
+        pinned_pos.is_some() && normal_pos.is_some() && pinned_pos < normal_pos,
+        (
+            pinned_pos,
+            normal_pos,
+            pinned_shell.iter().take(8).collect::<Vec<_>>(),
+        ),
+    )?;
+    fs::write(
+        root.join("add-pinned.cfb"),
+        fs::read(DestListManager::frequent_folders_dest_path()?)?,
+    )?;
+    ui_capture(&root, "pinned")?;
+    let native_pinned_path = targets.join("04 NATIVE PINNED");
+    fs::create_dir(&native_pinned_path)?;
+    native.add_item(&native_pinned_path)?;
+    let native_frequent =
+        DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
+    fs::write(
+        root.join("add-native-pinned.cfb"),
+        fs::read(DestListManager::frequent_folders_dest_path()?)?,
+    )?;
+    let native_pinned = native_frequent
+        .cfb_entries()
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&native_pinned_path))
+        .ok_or("native pin did not persist")?;
+    checks.require(
+        "add.pinned.native_fields",
+        native_pinned.is_pinned()
+            && native_pinned.pin_order() == pinned.pin_order().map(|order| order + 1)
+            && native_pinned.count() == pinned.count()
+            && native_pinned.score() == pinned.score()
+            && native_pinned.rank() == pinned.rank()
+            && find_windows_recent_links_for_target(&native_pinned_path.to_string_lossy())?
+                .is_empty(),
+        (
+            pinned.pin_order(),
+            native_pinned.pin_order(),
+            pinned.rank(),
+            native_pinned.rank(),
+        ),
+    )?;
+    checks.require(
+        "add.pinned.native_header",
+        native_frequent.dest_list().pinned_entry_count()
+            == frequent.dest_list().pinned_entry_count() + 1
+            && native_frequent.dest_list().header_counter_raw()
+                == frequent.dest_list().header_counter_raw()
+            && native_frequent.dest_list().add_delete_action_count()
+                == frequent.dest_list().add_delete_action_count() + 1,
+        (
+            frequent.dest_list().add_delete_action_count(),
+            native_frequent.dest_list().add_delete_action_count(),
+        ),
+    )?;
+    let native_second = native_parent.join("native-second.txt");
+    let direct_second = direct_parent.join("direct-second.txt");
+    fs::write(&native_second, b"native second visit")?;
+    fs::write(&direct_second, b"direct second visit")?;
+    native.add_item(&native_second)?;
+    wait_for(|| direct.contains_path(&native_second, QuickAccess::RecentFiles))?;
+    direct.add_recent_file(&direct_second)?;
+    let after_revisit = direct.entries(QuickAccess::FrequentFolders)?;
+    let native_parent_after = after_revisit
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&native_parent))
+        .ok_or("native parent disappeared")?;
+    let direct_parent_after = after_revisit
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&direct_parent))
+        .ok_or("direct parent disappeared")?;
+    checks.require(
+        "add.recent.parent_revisit_matches_native",
+        native_parent_after.count() == direct_parent_after.count()
+            && native_parent_after.score() == direct_parent_after.score(),
+        (
+            native_parent_entry.count(),
+            native_parent_after.count(),
+            parent.count(),
+            direct_parent_after.count(),
+            native_parent_after.score(),
+            direct_parent_after.score(),
+        ),
+    )?;
+    let before_promotion = direct.entries(QuickAccess::FrequentFolders)?;
+    let promoted = direct.add_pinned_frequent_folder(&folder)?;
+    let after_promotion =
+        DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
+    checks.require(
+        "add.pinned.promotes_existing",
+        promoted.entry_id() == unpinned.entry_id()
+            && promoted.stream_name() == unpinned.stream_name()
+            && promoted.is_pinned()
+            && promoted.rank() == -1
+            && promoted.count() == unpinned.count()
+            && promoted.score() == unpinned.score()
+            && after_promotion.cfb_entries().len() == before_promotion.len()
+            && after_promotion
+                .cfb_info()
+                .stream(promoted.stream_name())
+                .is_some(),
+        (promoted.pin_order(), promoted.rank(), promoted.count()),
+    )?;
+    checks.require(
+        "suite.completed",
+        true,
+        "all three direct additions verified",
+    )
+}
+
+fn ui_capture(root: &Path, stage: &str) -> TestResult {
+    fs::write(root.join(format!("ui-{stage}.ready")), b"ready")?;
+    let marker = root.join(format!("ui-{stage}.captured"));
+    let start = Instant::now();
+    while !marker.exists() {
+        if start.elapsed() > Duration::from_secs(45) {
+            return Err(format!("UI screenshot was not captured for {stage}").into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "VM-only destructive direct-removal stress test"]
 fn remove_items_stress() -> TestResult {
     const RECENT_COUNT: usize = 52;
@@ -108,10 +383,18 @@ fn remove_items_stress() -> TestResult {
     for index in 0..RECENT_COUNT {
         let path = targets.join(format!("remove-file-{index:03}.txt"));
         fs::write(&path, b"direct removal fixture")?;
-        writeln!(fixture_log, "RecentFiles\t{index}\t{}\tstarting", path.display())?;
+        writeln!(
+            fixture_log,
+            "RecentFiles\t{index}\t{}\tstarting",
+            path.display()
+        )?;
         fixture_log.flush()?;
         native.add_item(&path)?;
-        writeln!(fixture_log, "RecentFiles\t{index}\t{}\tadded", path.display())?;
+        writeln!(
+            fixture_log,
+            "RecentFiles\t{index}\t{}\tadded",
+            path.display()
+        )?;
         fixture_log.flush()?;
         recent.push(path);
     }
@@ -119,10 +402,18 @@ fn remove_items_stress() -> TestResult {
     for index in 0..PINNED_COUNT {
         let path = targets.join(format!("remove-folder-{index:03}"));
         fs::create_dir(&path)?;
-        writeln!(fixture_log, "FrequentFolders\t{index}\t{}\tstarting", path.display())?;
+        writeln!(
+            fixture_log,
+            "FrequentFolders\t{index}\t{}\tstarting",
+            path.display()
+        )?;
         fixture_log.flush()?;
         native.add_item(&path)?;
-        writeln!(fixture_log, "FrequentFolders\t{index}\t{}\tadded", path.display())?;
+        writeln!(
+            fixture_log,
+            "FrequentFolders\t{index}\t{}\tadded",
+            path.display()
+        )?;
         fixture_log.flush()?;
         frequent.push(path);
     }
@@ -145,7 +436,11 @@ fn remove_items_stress() -> TestResult {
             )?;
             fixture_log.flush()?;
             native.add_item(&path)?;
-            writeln!(fixture_log, "RecentFiles\tusage-{visit}-{index}\t{}\tadded", path.display())?;
+            writeln!(
+                fixture_log,
+                "RecentFiles\tusage-{visit}-{index}\t{}\tadded",
+                path.display()
+            )?;
             fixture_log.flush()?;
             recent.push(path);
         }
@@ -181,12 +476,7 @@ fn remove_items_stress() -> TestResult {
 
     for (category, backing, paths, minimum) in [
         (QuickAccess::RecentFiles, &recent_file, &recent, 51),
-        (
-            QuickAccess::FrequentFolders,
-            &frequent_file,
-            &frequent,
-            101,
-        ),
+        (QuickAccess::FrequentFolders, &frequent_file, &frequent, 101),
     ] {
         let _ = shell::query(category)?;
         std::thread::sleep(Duration::from_secs(3));
@@ -227,11 +517,16 @@ fn remove_items_stress() -> TestResult {
         if category == QuickAccess::FrequentFolders {
             checks.require(
                 "remove.fixture.unpinned",
-                paths.iter().skip(PINNED_COUNT).filter(|path| {
-                    baseline.cfb_entries().iter().any(|entry| {
-                        normalized(entry.path()) == normalized(path) && !entry.is_pinned()
+                paths
+                    .iter()
+                    .skip(PINNED_COUNT)
+                    .filter(|path| {
+                        baseline.cfb_entries().iter().any(|entry| {
+                            normalized(entry.path()) == normalized(path) && !entry.is_pinned()
+                        })
                     })
-                }).count() >= 11,
+                    .count()
+                    >= 11,
                 (persisted.len(), baseline.cfb_entries().len()),
             )?;
         }
@@ -284,7 +579,10 @@ fn remove_items_stress() -> TestResult {
                 && after.cfb_info().stream(&stream).is_none()
                 && after.dest_list().pinned_entry_count()
                     == before.dest_list().pinned_entry_count() - u32::from(was_pinned)
-                && after.cfb_entries().iter().all(DestListEntry::checksum_valid);
+                && after
+                    .cfb_entries()
+                    .iter()
+                    .all(DestListEntry::checksum_valid);
             let committed = fs::read(backing)?;
             let shell = shell::query(category)?;
             let shell_absent = shell
@@ -338,8 +636,12 @@ fn remove_items_stress() -> TestResult {
             rows.flush()?;
             checks.require(
                 &format!("remove.{category:?}.{index}"),
-                valid && shell_absent && stable && !links_before.is_empty()
-                    && links_after.is_empty() && parent_links_preserved,
+                valid
+                    && shell_absent
+                    && stable
+                    && !links_before.is_empty()
+                    && links_after.is_empty()
+                    && parent_links_preserved,
                 (
                     id,
                     stream,
@@ -425,7 +727,15 @@ fn empty_items_stress() -> TestResult {
     let populate = |paths: &[PathBuf], category: QuickAccess| -> TestResult {
         let mut edit = manager.edit(category)?;
         for path in paths {
-            edit.add_item(path)?;
+            match category {
+                QuickAccess::RecentFiles => {
+                    edit.add_recent_file(path)?;
+                }
+                QuickAccess::FrequentFolders => {
+                    edit.add_frequent_folder(path)?;
+                }
+                QuickAccess::All => unreachable!(),
+            }
         }
         edit.commit()?;
         Ok(())

@@ -18,6 +18,18 @@ pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
     -Platform win10
 ```
 
+`DestListManager` 三种 direct add 的专项（仅 Win10 v4）：
+
+```powershell
+pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
+    -AddEntries -IncludeDestListUnitTests
+```
+
+该模式核对 Recent 文件及父目录 usage、可见的 unpinned Frequent、
+末尾追加的 pinned Frequent 与原生 pin 字段，并保存每阶段 Shell 列表、
+CFB 和 Explorer 截图。`final-state.json` 与 `host-result.json` 分别记录
+guest 文件恢复和整机快照回滚。
+
 `DestListManager::empty_entries` 压力与性能专项（仅在 `.env` 指定的 Win10 VM 内运行）：
 
 ```powershell

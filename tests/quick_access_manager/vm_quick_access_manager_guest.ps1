@@ -172,6 +172,7 @@ try {
     if ($config.include_destlist_unit_tests) { $runnerArgs += '-IncludeDestListUnitTests' }
     if ($config.empty_items_stress) { $runnerArgs += '-EmptyItemsStress' }
     if ($config.remove_items_stress) { $runnerArgs += '-RemoveItemsStress' }
+    if ($config.add_entries) { $runnerArgs += '-AddEntries' }
     $process = Start-Process -FilePath 'powershell.exe' `
         -ArgumentList $runnerArgs `
         -PassThru -WindowStyle Hidden

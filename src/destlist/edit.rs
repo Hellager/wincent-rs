@@ -1,6 +1,6 @@
 //! Staged, single-backing-file DestList edits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,6 +10,7 @@ use crate::path::{normalize_path_lightweight, paths_equal};
 use crate::recent_links::{delete_recent_links_by_kind, delete_recent_links_for_targets};
 use crate::{QuickAccess, WincentResult};
 
+use super::add::AddMode;
 use super::parser::{
     AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListKind,
     parse_bytes_with_kind,
@@ -65,6 +66,7 @@ pub struct DestListEditSession {
     staged: Vec<u8>,
     dirty: bool,
     link_cleanup: LinkCleanup,
+    linkless_adds: HashSet<String>,
 }
 
 impl std::fmt::Debug for DestListEditSession {
@@ -108,6 +110,7 @@ impl DestListEditSession {
             staged,
             dirty: false,
             link_cleanup: LinkCleanup::None,
+            linkless_adds: HashSet::new(),
         })
     }
 
@@ -127,8 +130,60 @@ impl DestListEditSession {
         ui_items(self.parsed()?, self.kind)
     }
 
-    /// Adds one file or folder to the staged document.
-    pub fn add_item<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<DestListEntry> {
+    /// Adds a Recent file to the staged document.
+    pub fn add_recent_file<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<DestListEntry> {
+        self.add_entry(path, AddMode::RecentFile)
+    }
+
+    /// Adds a visible unpinned Frequent folder to the staged document.
+    pub fn add_frequent_folder<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<DestListEntry> {
+        self.add_entry(path, AddMode::FrequentFolder)
+    }
+
+    /// Adds a pinned Frequent folder to the staged document.
+    pub fn add_pinned_frequent_folder<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+    ) -> WincentResult<DestListEntry> {
+        let path = path.as_ref();
+        if self.kind != DestListKind::FrequentFolders {
+            return Err(WincentError::InvalidArgument(
+                "pinned folder requires a Frequent Folders edit".to_string(),
+            ));
+        }
+        let entries = self.items()?;
+        if let Some(existing) = entries
+            .iter()
+            .find(|entry| paths_equal(entry.path(), &path.to_string_lossy()))
+        {
+            if existing.is_pinned() {
+                return Err(WincentError::already_exists(
+                    path.to_string_lossy().into_owned(),
+                    self.qa_type,
+                ));
+            }
+            let order = i32::try_from(entries.iter().filter(|entry| entry.is_pinned()).count())
+                .map_err(|_| WincentError::DestListParse("pin order overflow".to_string()))?;
+            return self.update_item(
+                path,
+                DestListItemUpdate::new()
+                    .with_pin_status(order)
+                    .with_rank(-1),
+            );
+        }
+        self.add_entry(path, AddMode::PinnedFrequentFolder)
+    }
+
+    fn add_entry<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        mode: AddMode,
+    ) -> WincentResult<DestListEntry> {
+        if self.kind != mode.kind() {
+            return Err(WincentError::InvalidArgument(
+                "add mode does not match the edit session category".to_string(),
+            ));
+        }
         let path = path.as_ref().to_string_lossy().into_owned();
         let rewritten = super::add::rewrite_add_bytes(
             self.staged.clone(),
@@ -136,10 +191,38 @@ impl DestListEditSession {
             self.qa_type,
             &path,
             self.timeout,
+            mode,
         )?;
         self.dirty |= rewritten != self.staged;
         self.staged = rewritten;
+        let key = normalize_path_lightweight(&path);
+        if mode == AddMode::PinnedFrequentFolder {
+            self.linkless_adds.insert(key);
+        } else {
+            self.linkless_adds.remove(&key);
+        }
         self.unique_entry(&path)
+    }
+
+    pub(super) fn record_folder_usage<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<()> {
+        if self.kind != DestListKind::FrequentFolders {
+            return Err(WincentError::InvalidArgument(
+                "folder usage requires a Frequent Folders edit".to_string(),
+            ));
+        }
+        let path = path.as_ref().to_string_lossy().into_owned();
+        let existed = self
+            .items()?
+            .iter()
+            .any(|entry| paths_equal(entry.path(), &path));
+        let rewritten =
+            super::add::rewrite_folder_usage_bytes(self.staged.clone(), &path, self.timeout)?;
+        self.dirty |= rewritten != self.staged;
+        self.staged = rewritten;
+        if !existed {
+            self.linkless_adds.insert(normalize_path_lightweight(&path));
+        }
+        Ok(())
     }
 
     /// Physically removes the matching staged entry and numeric stream.
@@ -302,6 +385,12 @@ impl DestListEditSession {
             })?;
         }
         for path in creates {
+            if self
+                .linkless_adds
+                .contains(&normalize_path_lightweight(&path))
+            {
+                continue;
+            }
             super::add::create_recent_links(&path, self.kind, self.timeout).map_err(|source| {
                 WincentError::DestListPostCommit {
                     step: "create_recent_links",

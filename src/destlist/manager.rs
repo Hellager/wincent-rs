@@ -210,19 +210,57 @@ impl DestListManager {
         Ok(!self.find_entries_containing(keyword, qa_type)?.is_empty())
     }
 
-    /// Adds a file or folder directly to one DestList and creates Recent links.
+    /// Adds a Recent file at the front of the Recent Files DestList.
+    ///
+    /// Also records parent-folder usage in Frequent Folders, coalescing visits
+    /// within one minute as observed for `SHAddToRecentDocs`. The two files cannot be
+    /// committed atomically; a failure in the second commit leaves Recent added.
     ///
     /// # Errors
     ///
     /// Returns validation, Shell Link serialization, concurrency, or I/O errors.
-    pub fn add_item<P: AsRef<Path>>(
+    pub fn add_recent_file<P: AsRef<Path>>(&self, path: P) -> WincentResult<DestListEntry> {
+        let path = path.as_ref().to_string_lossy().into_owned();
+        let mut edit = self.edit(QuickAccess::RecentFiles)?;
+        let added = edit.add_recent_file(&path)?;
+        let parent = Path::new(&path).parent().ok_or_else(|| {
+            WincentError::InvalidArgument("Recent file has no parent directory".to_string())
+        })?;
+        let mut frequent = self.edit(QuickAccess::FrequentFolders)?;
+        frequent.record_folder_usage(parent)?;
+        edit.commit()?;
+        frequent
+            .commit()
+            .map_err(|source| WincentError::DestListPostCommit {
+                step: "record_parent_folder_usage",
+                source: Box::new(source),
+            })?;
+        Ok(added)
+    }
+
+    /// Adds a visible unpinned folder at the front of Frequent Folders.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, serialization, concurrency, or I/O errors.
+    pub fn add_frequent_folder<P: AsRef<Path>>(&self, path: P) -> WincentResult<DestListEntry> {
+        let mut edit = self.edit(QuickAccess::FrequentFolders)?;
+        let added = edit.add_frequent_folder(path)?;
+        edit.commit()?;
+        Ok(added)
+    }
+
+    /// Adds a folder to the end of the pinned Frequent Folders group.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, serialization, concurrency, or I/O errors.
+    pub fn add_pinned_frequent_folder<P: AsRef<Path>>(
         &self,
         path: P,
-        qa_type: QuickAccess,
     ) -> WincentResult<DestListEntry> {
-        let path = path.as_ref().to_string_lossy().into_owned();
-        let mut edit = self.edit(qa_type)?;
-        let added = edit.add_item(&path)?;
+        let mut edit = self.edit(QuickAccess::FrequentFolders)?;
+        let added = edit.add_pinned_frequent_folder(path)?;
         edit.commit()?;
         Ok(added)
     }

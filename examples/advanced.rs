@@ -102,7 +102,13 @@ fn run(args: Vec<String>) -> WincentResult<()> {
         }
         "add" => {
             require_len(&args, 3)?;
-            print_entry(&manager.add_item(&args[2], parse_category(&args[1])?)?);
+            let added = match args[1].as_str() {
+                "recent" => manager.add_recent_file(&args[2])?,
+                "frequent" => manager.add_frequent_folder(&args[2])?,
+                "pinned" => manager.add_pinned_frequent_folder(&args[2])?,
+                _ => return usage_error(),
+            };
+            print_entry(&added);
         }
         "remove" => {
             require_len(&args, 3)?;
@@ -232,7 +238,7 @@ DestListManager (recent = files, frequent = folders):
     checks for a case-insensitive substring in raw entries.
   find <recent|frequent|all> <keyword>
     prints matching raw DestList entries.
-  add <recent|frequent> <path>
+  add <recent|frequent|pinned> <path>
   remove <recent|frequent> <path>
   empty <recent|frequent>
     removes all entries in the selected list, including pinned folders.
