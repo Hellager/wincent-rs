@@ -79,17 +79,8 @@ impl WindowsVersion {
 }
 
 /// Returns the current Windows version.
-///
-/// Kernel version fields are read with `RtlGetVersion`. Optional release
-/// metadata is read from:
-/// `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion`.
-///
-/// # Errors
-///
-/// Returns [`WincentError::SystemError`] if Windows cannot provide the kernel
-/// version through `RtlGetVersion`. Registry metadata is optional and does not
-/// make an otherwise valid version query fail.
-pub fn get_windows_version() -> WincentResult<WindowsVersion> {
+#[allow(dead_code)]
+pub(crate) fn get_windows_version() -> WincentResult<WindowsVersion> {
     let mut os_version = OSVERSIONINFOW {
         dwOSVersionInfoSize: mem::size_of::<OSVERSIONINFOW>() as u32,
         ..Default::default()

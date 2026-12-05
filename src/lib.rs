@@ -74,8 +74,6 @@ mod path;
 mod recent_links;
 mod shell;
 pub mod standalone;
-#[cfg(test)]
-mod test_utils;
 mod windows;
 
 #[cfg(test)]
@@ -118,7 +116,7 @@ pub mod prelude {
 
     pub use crate::visible::{is_visible, set_visible, VisibilityTarget};
 
-    pub use crate::windows::{get_windows_version, WindowsVersion};
+    pub use crate::windows::WindowsVersion;
 
     pub use crate::{QuickAccess, WincentResult};
 
