@@ -144,15 +144,22 @@ fn ui_visible_items_from_path(
     };
 
     let show_hidden_items = crate::visible::explorer_shows_hidden_items()?;
-    Ok(ui_item_paths(&parsed, apply_limit, show_hidden_items))
+    let show_super_hidden_items = crate::visible::explorer_shows_super_hidden_items()?;
+    Ok(ui_item_paths(
+        &parsed,
+        apply_limit,
+        show_hidden_items,
+        show_super_hidden_items,
+    ))
 }
 
 fn ui_item_paths(
     parsed: &AutomaticDestinations,
     apply_limit: bool,
     show_hidden_items: bool,
+    show_super_hidden_items: bool,
 ) -> Vec<String> {
-    let mut entries = parsed.ui_entries(show_hidden_items);
+    let mut entries = parsed.ui_entries(show_hidden_items, show_super_hidden_items);
     if apply_limit {
         entries.truncate(DEFAULT_RECENT_FILES_RESULT_LIMIT);
     }
@@ -290,7 +297,7 @@ mod tests {
             automatic_destinations_for_test(DestListKind::RecentFiles, entries, &streams);
         set_hidden_attribute(&mut parsed, "1");
 
-        let paths = ui_item_paths(&parsed, true, false);
+        let paths = ui_item_paths(&parsed, true, false, false);
 
         assert_eq!(paths.len(), DEFAULT_RECENT_FILES_RESULT_LIMIT);
         assert!(!paths.iter().any(|path| path.ends_with("item-01.txt")));
@@ -308,9 +315,12 @@ mod tests {
             automatic_destinations_for_test(DestListKind::FrequentFolders, entries, &streams);
         set_hidden_attribute(&mut parsed, "2");
 
-        assert_eq!(ui_item_paths(&parsed, false, false), vec!["C:\\Visible"]);
         assert_eq!(
-            ui_item_paths(&parsed, false, true),
+            ui_item_paths(&parsed, false, false, false),
+            vec!["C:\\Visible"]
+        );
+        assert_eq!(
+            ui_item_paths(&parsed, false, true, true),
             vec!["C:\\Visible", "C:\\Hidden"]
         );
     }

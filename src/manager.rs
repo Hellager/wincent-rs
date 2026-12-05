@@ -304,6 +304,10 @@ impl QuickAccessManager {
     /// frequent folder is pinned. A path not shown in Quick Access returns
     /// the default [`QuickAccessStatus`].
     ///
+    /// This uses the same DestList UI rules as
+    /// [`QuickAccessManager::item_paths`], including Folder Options hidden and
+    /// protected-item filtering.
+    ///
     /// # Errors
     ///
     /// Returns [`WincentError::InvalidPath`] when `path` is empty, or an error

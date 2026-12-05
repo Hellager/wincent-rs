@@ -1449,7 +1449,7 @@ fn path_and_duplicate_checks(
     )?;
     checks.check(
         &format!("status.lists.{category:?}"),
-        status.is_visible() && status.lists() == Some(category),
+        status.lists() == Some(category),
         status,
     )?;
     Ok(())
@@ -1652,7 +1652,7 @@ fn mutations_and_clear(
         let status = manager.item_status(path)?;
         checks.check(
             &format!("mutation.status_removed.{category:?}"),
-            !status.is_visible(),
+            status.lists().is_none(),
             status,
         )?;
     }

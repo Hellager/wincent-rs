@@ -139,7 +139,13 @@ impl DestListManager {
     /// Returns entries predicted to be displayed in the Quick Access UI.
     ///
     /// This applies checksum, score, ordinary-candidate hidden, Shell Link,
-    /// ordering, deduplication, Frequent slot, and Recent result-window rules.
+    /// ordering, deduplication, Frequent slot, Recent result-window, and
+    /// Folder Options hidden/protected-item rules. Hidden state comes from the
+    /// attributes serialized in each numeric Shell Link stream, not from the
+    /// target's current filesystem attributes. This models the Quick Access UI,
+    /// not an independent Shell query; Shell results may differ on some builds.
+    /// Section visibility flags such as `ShowRecent` and `ShowFrequent` are not
+    /// applied here.
     ///
     /// # Errors
     ///
@@ -410,7 +416,8 @@ fn ui_entries(
     apply_recent_limit: bool,
 ) -> WincentResult<Vec<DestListEntry>> {
     let show_hidden_items = crate::visible::explorer_shows_hidden_items()?;
-    let mut entries = parsed.ui_entries(show_hidden_items);
+    let show_super_hidden_items = crate::visible::explorer_shows_super_hidden_items()?;
+    let mut entries = parsed.ui_entries(show_hidden_items, show_super_hidden_items);
     if apply_recent_limit {
         entries.truncate(DEFAULT_RECENT_FILES_RESULT_LIMIT);
     }

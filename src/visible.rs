@@ -48,6 +48,7 @@ const SHOW_FREQUENT_VALUE: &str = "ShowFrequent";
 const SHOW_RECENT_VALUE: &str = "ShowRecent";
 const START_TRACK_DOCS_VALUE: &str = "Start_TrackDocs";
 const HIDDEN_ITEMS_VALUE: &str = "Hidden";
+const SUPER_HIDDEN_ITEMS_VALUE: &str = "ShowSuperHidden";
 const VISIBLE_DWORD: u32 = 1;
 const HIDDEN_DWORD: u32 = 0;
 
@@ -105,22 +106,32 @@ fn write_visibility_value(reg_key: &RegKey, value_name: &str, visible: bool) -> 
     Ok(())
 }
 
-fn hidden_items_visible_from_value(value: Option<u32>) -> bool {
+fn explorer_advanced_flag_from_value(value: Option<u32>) -> bool {
     value == Some(VISIBLE_DWORD)
 }
 
-pub(crate) fn explorer_shows_hidden_items() -> WincentResult<bool> {
+fn read_explorer_advanced_flag(value_name: &str) -> WincentResult<bool> {
     let Some(reg_key) = open_registry_key(EXPLORER_ADVANCED_KEY)? else {
         return Ok(false);
     };
 
-    match reg_key.get_value::<u32, _>(HIDDEN_ITEMS_VALUE) {
-        Ok(value) => Ok(hidden_items_visible_from_value(Some(value))),
+    match reg_key.get_value::<u32, _>(value_name) {
+        Ok(value) => Ok(explorer_advanced_flag_from_value(Some(value))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(hidden_items_visible_from_value(None))
+            Ok(explorer_advanced_flag_from_value(None))
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Whether Explorer is configured to show hidden files and folders.
+pub(crate) fn explorer_shows_hidden_items() -> WincentResult<bool> {
+    read_explorer_advanced_flag(HIDDEN_ITEMS_VALUE)
+}
+
+/// Whether Explorer is configured to show protected operating-system files.
+pub(crate) fn explorer_shows_super_hidden_items() -> WincentResult<bool> {
+    read_explorer_advanced_flag(SUPER_HIDDEN_ITEMS_VALUE)
 }
 
 /// Checks the configured visibility of one Explorer section or Start Recommended.
@@ -244,11 +255,11 @@ mod tests {
     }
 
     #[test]
-    fn explorer_hidden_items_value_matches_folder_options() {
-        assert!(hidden_items_visible_from_value(Some(1)));
-        assert!(!hidden_items_visible_from_value(Some(2)));
-        assert!(!hidden_items_visible_from_value(Some(0)));
-        assert!(!hidden_items_visible_from_value(None));
+    fn explorer_advanced_flags_match_folder_options() {
+        assert!(explorer_advanced_flag_from_value(Some(1)));
+        assert!(!explorer_advanced_flag_from_value(Some(2)));
+        assert!(!explorer_advanced_flag_from_value(Some(0)));
+        assert!(!explorer_advanced_flag_from_value(None));
     }
 
     #[test]

@@ -493,7 +493,8 @@ fn ui_items(
     kind: DestListKind,
 ) -> WincentResult<Vec<DestListEntry>> {
     let show_hidden_items = crate::visible::explorer_shows_hidden_items()?;
-    let mut entries = parsed.ui_entries(show_hidden_items);
+    let show_super_hidden_items = crate::visible::explorer_shows_super_hidden_items()?;
+    let mut entries = parsed.ui_entries(show_hidden_items, show_super_hidden_items);
     if kind == DestListKind::RecentFiles {
         entries.truncate(DEFAULT_RECENT_FILES_RESULT_LIMIT);
     }

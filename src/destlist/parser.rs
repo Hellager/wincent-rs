@@ -37,6 +37,7 @@ pub const FREQUENT_FOLDERS_MIN_ACCESS_COUNT: u32 = 3;
 
 const SHELL_LINK_FILE_ATTRIBUTES_OFFSET: usize = 0x18;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
 
 /// Configuration for custom CAutoList-style rule evaluation.
 ///
@@ -235,11 +236,24 @@ impl AutomaticDestinations {
     /// filesystem attributes for this decision. Therefore an item hidden after
     /// it was added remains visible, while an item already hidden when added is
     /// omitted unless Folder Options is configured to show hidden items.
+    ///
+    /// Protected operating-system entries (`Hidden` plus `System`) additionally
+    /// require `ShowSuperHidden`.
     #[must_use]
-    pub(crate) fn ui_entries(&self, show_hidden_items: bool) -> Vec<DestListEntry> {
+    pub(crate) fn ui_entries(
+        &self,
+        show_hidden_items: bool,
+        show_super_hidden_items: bool,
+    ) -> Vec<DestListEntry> {
         let mut entries = self.rule_entries();
-        if !show_hidden_items {
-            entries.retain(|entry| !self.shell_link_target_is_hidden(entry));
+        if !(show_hidden_items && show_super_hidden_items) {
+            entries.retain(|entry| {
+                !self.shell_link_target_is_filtered(
+                    entry,
+                    show_hidden_items,
+                    show_super_hidden_items,
+                )
+            });
         }
         entries
     }
@@ -298,11 +312,24 @@ impl AutomaticDestinations {
             .is_some_and(|stream| looks_like_lnk_stream(stream.data()))
     }
 
-    fn shell_link_target_is_hidden(&self, entry: &DestListEntry) -> bool {
-        self.cfb_info
+    fn shell_link_target_is_filtered(
+        &self,
+        entry: &DestListEntry,
+        show_hidden_items: bool,
+        show_super_hidden_items: bool,
+    ) -> bool {
+        let Some(attributes) = self
+            .cfb_info
             .stream(entry.stream_name())
             .and_then(|stream| shell_link_file_attributes(stream.data()))
-            .is_some_and(|attributes| attributes & FILE_ATTRIBUTE_HIDDEN != 0)
+        else {
+            return false;
+        };
+
+        let hidden = attributes & FILE_ATTRIBUTE_HIDDEN != 0;
+        let system = attributes & FILE_ATTRIBUTE_SYSTEM != 0;
+
+        hidden && (!show_hidden_items || (system && !show_super_hidden_items))
     }
 }
 
@@ -2568,12 +2595,75 @@ mod tests {
             .expect("test stream");
         hidden_stream.data[0x18..0x1c].copy_from_slice(&0x22u32.to_le_bytes());
 
-        let hidden_disabled = parsed.ui_entries(false);
-        let hidden_enabled = parsed.ui_entries(true);
+        let hidden_disabled = parsed.ui_entries(false, false);
+        let super_hidden_disabled = parsed.ui_entries(true, false);
+        let hidden_enabled = parsed.ui_entries(true, true);
 
         assert_eq!(hidden_disabled.len(), 1);
         assert_eq!(hidden_disabled[0].path(), "C:\\AddedThenHidden.txt");
+        assert_eq!(super_hidden_disabled.len(), 2);
         assert_eq!(hidden_enabled.len(), 2);
+    }
+
+    #[test]
+    fn ui_entries_require_show_super_hidden_for_protected_entries() {
+        let entries = vec![destlist_entry_for_test(
+            "C:\\Protected.txt",
+            1,
+            1,
+            0,
+            1,
+            None,
+        )];
+        let mut parsed = automatic_destinations_for_test(
+            DestListKind::RecentFiles,
+            entries,
+            &["1".to_string()],
+        );
+        let stream = parsed
+            .cfb_info
+            .streams
+            .iter_mut()
+            .find(|stream| stream.name == "1")
+            .expect("test stream");
+        stream.data[0x18..0x1c]
+            .copy_from_slice(&(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).to_le_bytes());
+
+        assert!(parsed.ui_entries(false, false).is_empty());
+        assert!(parsed.ui_entries(false, true).is_empty());
+        assert!(parsed.ui_entries(true, false).is_empty());
+        assert_eq!(parsed.ui_entries(true, true).len(), 1);
+    }
+
+    #[test]
+    fn ui_entries_apply_hidden_filter_to_pinned_and_unpinned_frequent() {
+        let entries = vec![
+            destlist_entry_for_test("C:\\Pinned", 1, 0, 0, 3, Some(0)),
+            destlist_entry_for_test("C:\\Unpinned", 2, 0, 1, 3, None),
+        ];
+        let mut parsed = automatic_destinations_for_test(
+            DestListKind::FrequentFolders,
+            entries,
+            &["1".to_string(), "2".to_string()],
+        );
+        for (stream_name, attributes) in [
+            ("1", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM),
+            ("2", FILE_ATTRIBUTE_HIDDEN),
+        ] {
+            let stream = parsed
+                .cfb_info
+                .streams
+                .iter_mut()
+                .find(|stream| stream.name == stream_name)
+                .expect("test stream");
+            stream.data[0x18..0x1c].copy_from_slice(&attributes.to_le_bytes());
+        }
+
+        let shown = parsed.ui_entries(true, false);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].path(), "C:\\Unpinned");
+        assert_eq!(parsed.ui_entries(true, true).len(), 2);
+        assert!(parsed.ui_entries(false, true).is_empty());
     }
 
     #[test]

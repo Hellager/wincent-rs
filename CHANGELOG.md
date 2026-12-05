@@ -1,8 +1,14 @@
 ## [Unreleased]
 
+### Changed
+- `QuickAccessManager::item_status` now applies the same Folder Options
+  hidden/protected-item filtering as `item_paths`.
+
 ### Removed
 - `VisibilityTarget::All`; use the precise `RecentFiles`, `FrequentFolders`,
   or `StartRecommended` targets instead.
+- `QuickAccessStatus::is_visible`; use `lists().is_some()` or inspect the
+  individual status slots instead.
 
 ## [0.3.4-alpha.4] - 2026-11-24
 

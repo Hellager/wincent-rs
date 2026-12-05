@@ -547,7 +547,7 @@ fn status_query() {
     let absent_status = manager.item_status(&absent).expect("absent status");
     checks.check(
         "absent_path_not_visible",
-        !absent_status.is_visible() && absent_status.lists().is_none(),
+        absent_status.lists().is_none(),
         format!("path={absent} status={absent_status:?}"),
     );
     checks.check(
