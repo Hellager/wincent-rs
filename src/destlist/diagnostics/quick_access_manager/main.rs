@@ -1151,7 +1151,6 @@ fn visibility(checks: &mut Checks, manager: &QuickAccessManager) -> TestResult {
         VisibilityTarget::RecentFiles,
         VisibilityTarget::FrequentFolders,
         VisibilityTarget::StartRecommended,
-        VisibilityTarget::All,
     ] {
         for visible in [false, true] {
             manager.set_visible(target, visible)?;
@@ -1162,27 +1161,9 @@ fn visibility(checks: &mut Checks, manager: &QuickAccessManager) -> TestResult {
             )?;
         }
     }
-    for start in [false, true] {
-        manager.set_visible(VisibilityTarget::StartRecommended, start)?;
-        for all in [false, true] {
-            manager.set_visible(VisibilityTarget::All, all)?;
-            checks.check(
-                &format!("visibility.all_excludes_start.{start}.{all}"),
-                manager.is_visible(VisibilityTarget::StartRecommended)? == start
-                    && manager.is_visible(VisibilityTarget::RecentFiles)? == all
-                    && manager.is_visible(VisibilityTarget::FrequentFolders)? == all,
-                "All changes only the two Explorer settings",
-            )?;
-        }
-    }
-    manager.set_visible(VisibilityTarget::RecentFiles, false)?;
-    checks.check(
-        "visibility.all_requires_both",
-        !manager.is_visible(VisibilityTarget::All)?,
-        "mixed visibility",
-    )?;
     manager.set_visible(VisibilityTarget::StartRecommended, true)?;
-    manager.set_visible(VisibilityTarget::All, true)?;
+    manager.set_visible(VisibilityTarget::RecentFiles, true)?;
+    manager.set_visible(VisibilityTarget::FrequentFolders, true)?;
     Ok(())
 }
 

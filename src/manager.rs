@@ -663,9 +663,10 @@ impl QuickAccessManager {
         empty::empty_items_with_backend(qa_type, self.timeout, self.backend.as_ref())
     }
 
-    /// Checks the configured visibility of an Explorer section or Start Recommended.
+    /// Checks the configured visibility of one Explorer section or Start Recommended.
     ///
-    /// `VisibilityTarget::All` checks only Recent Files and Frequent Folders.
+    /// Missing registry values are treated as visible. This reads configured
+    /// registry values, not the current rendered UI state.
     ///
     /// # Errors
     ///
@@ -688,23 +689,19 @@ impl QuickAccessManager {
         visible::is_visible(target)
     }
 
-    /// Sets the visibility of an Explorer section or Start Recommended.
+    /// Sets the configured visibility of one Explorer section or Start Recommended.
     ///
     /// - `VisibilityTarget::RecentFiles` controls Recent Files visibility.
     /// - `VisibilityTarget::FrequentFolders` controls unpinned Frequent Folders
     ///   visibility; pinned folders remain visible when set to `false`.
     /// - `VisibilityTarget::StartRecommended` controls recent files in Windows
     ///   Recommended items. On some Windows 11 builds, hiding it also hides
-    ///   Explorer Recent Files.
-    /// - `VisibilityTarget::All` applies `visible` to both Explorer categories,
-    ///   excluding Start Recommended.
+    ///   Explorer Recent Files. On Windows 10, no visible Start Recommended
+    ///   effect has been observed; this remains a best-effort registry update.
     ///
     /// Success means the current-user registry value was written, not that
     /// Explorer or the Start menu has already reflected the change. This does
     /// not refresh either UI.
-    ///
-    /// `VisibilityTarget::All` writes two values in sequence. If the second write
-    /// fails, the first value may already have changed.
     ///
     /// # Errors
     ///

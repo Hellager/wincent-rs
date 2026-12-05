@@ -1,35 +1,29 @@
-//! Quick Access visibility controls backed by Explorer registry settings.
+//! Quick Access and Start Recommended visibility controls backed by Explorer
+//! registry settings.
 //!
-//! Windows stores the "Show recently used files" and "Show frequently used
-//! folders" options under the current user's Explorer registry key.
+//! Visibility is stored in the current user's Explorer registry key:
+//! `ShowRecent` and `ShowFrequent` control Explorer sections, while
+//! `Start_TrackDocs` controls the Windows 11 Start menu Recommended section.
 //!
 //! ## Behavior notes
 //!
-//! This module changes only the current user's visibility settings. It does
-//! not invoke the Explorer Folder Options UI or deliberately clear Quick
-//! Access history.
+//! This module changes only the current user's configured visibility. It does
+//! not invoke the Explorer Folder Options UI, refresh open Explorer or Start
+//! views, or deliberately clear Quick Access history. Changing visibility
+//! through Folder Options can clear history instead, so the two paths are not
+//! equivalent.
 //!
-//! Observed Windows behavior:
+//! Hiding Frequent Folders through this API hides unpinned frequent folders;
+//! pinned folders remain visible. On some Windows 11 builds, hiding Start
+//! Recommended can also make Explorer Recent Files invisible. Restore Start
+//! Recommended before relying on `ShowRecent`.
 //!
-//! - Setting Frequent Folders hidden through this module hides unpinned frequent
-//!   folders, while pinned folders remain visible.
-//! - Changing Frequent Folders visibility through Explorer's Folder Options UI
-//!   can clear all unpinned frequent folders. Showing them again may restore
-//!   Windows default system pinned folders.
-//! - Setting Recent Files hidden through this module hides recently used files.
-//! - Changing Recent Files visibility through Explorer's Folder Options UI can
-//!   clear all recent file entries.
+//! `Start_TrackDocs` can also be read and written on Windows 10, but no visible
+//! Start Recommended effect has been observed there; the section is currently
+//! meaningful only on Windows 11.
 //!
-//! The Start menu Recommended section on Windows 11 can be controlled with the
-//! current user's Start document-tracking value. MDM settings, policy values,
-//! Windows edition, and Explorer version can override or delay the visible
-//! effect of the current-user value.
-//!
-//! On some Windows 11 builds, hiding Start Recommended by setting
-//! `Start_TrackDocs = 0` can also make Explorer Recent Files invisible. In that
-//! state, setting `ShowRecent = 1` alone may not make Recent Files visible
-//! again; restore Start Recommended first, then use `ShowRecent` for Recent
-//! Files visibility.
+//! MDM settings, policy values, Windows edition, and Explorer version may
+//! override or delay the visible effect of the current-user values.
 
 use crate::WincentResult;
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
@@ -45,8 +39,6 @@ pub enum VisibilityTarget {
     /// Recently used files in Windows Recommended items. Policies or Windows
     /// versions may override the visible effect of this setting.
     StartRecommended,
-    /// Both Explorer Recent Files and Frequent Folders, excluding Start Recommended.
-    All,
 }
 
 const EXPLORER_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer";
@@ -59,108 +51,79 @@ const HIDDEN_ITEMS_VALUE: &str = "Hidden";
 const VISIBLE_DWORD: u32 = 1;
 const HIDDEN_DWORD: u32 = 0;
 
-fn open_quick_access_reg_key() -> WincentResult<Option<RegKey>> {
+fn open_registry_key(path: &str) -> WincentResult<Option<RegKey>> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
-    match hkcu.open_subkey(EXPLORER_KEY) {
+    match hkcu.open_subkey(path) {
         Ok(key) => Ok(Some(key)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-fn create_quick_access_reg_key() -> WincentResult<RegKey> {
+fn create_registry_key(path: &str) -> WincentResult<RegKey> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = hkcu.create_subkey(EXPLORER_KEY)?;
+    let (key, _) = hkcu.create_subkey(path)?;
     Ok(key)
 }
 
-fn open_explorer_advanced_reg_key() -> WincentResult<Option<RegKey>> {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-
-    match hkcu.open_subkey(EXPLORER_ADVANCED_KEY) {
-        Ok(key) => Ok(Some(key)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn create_explorer_advanced_reg_key() -> WincentResult<RegKey> {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = hkcu.create_subkey(EXPLORER_ADVANCED_KEY)?;
-    Ok(key)
-}
-
-fn registry_value_for(target: VisibilityTarget) -> Option<&'static str> {
+fn registry_key_for(target: VisibilityTarget) -> &'static str {
     match target {
-        VisibilityTarget::RecentFiles => Some(SHOW_RECENT_VALUE),
-        VisibilityTarget::FrequentFolders => Some(SHOW_FREQUENT_VALUE),
-        VisibilityTarget::StartRecommended | VisibilityTarget::All => None,
+        VisibilityTarget::RecentFiles | VisibilityTarget::FrequentFolders => EXPLORER_KEY,
+        VisibilityTarget::StartRecommended => EXPLORER_ADVANCED_KEY,
     }
+}
+
+fn registry_value_for(target: VisibilityTarget) -> &'static str {
+    match target {
+        VisibilityTarget::RecentFiles => SHOW_RECENT_VALUE,
+        VisibilityTarget::FrequentFolders => SHOW_FREQUENT_VALUE,
+        VisibilityTarget::StartRecommended => START_TRACK_DOCS_VALUE,
+    }
+}
+
+fn visibility_from_value(value: Option<u32>) -> bool {
+    value != Some(HIDDEN_DWORD)
 }
 
 fn read_visibility_value(reg_key: &RegKey, value_name: &str) -> WincentResult<bool> {
     match reg_key.get_value::<u32, _>(value_name) {
-        Ok(value) => Ok(value != HIDDEN_DWORD),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Ok(value) => Ok(visibility_from_value(Some(value))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(visibility_from_value(None))
+        }
         Err(error) => Err(error.into()),
     }
+}
+
+const fn visibility_dword_for(visible: bool) -> u32 {
+    if visible { VISIBLE_DWORD } else { HIDDEN_DWORD }
 }
 
 fn write_visibility_value(reg_key: &RegKey, value_name: &str, visible: bool) -> WincentResult<()> {
-    let value = if visible { VISIBLE_DWORD } else { HIDDEN_DWORD };
-
-    reg_key.set_value(value_name, &value)?;
+    reg_key.set_value(value_name, &visibility_dword_for(visible))?;
     Ok(())
 }
 
-fn read_start_recommended_visibility_value(value: Option<u32>) -> bool {
-    value != Some(HIDDEN_DWORD)
-}
-
-fn read_start_recommended_visibility(reg_key: &RegKey) -> WincentResult<bool> {
-    match reg_key.get_value::<u32, _>(START_TRACK_DOCS_VALUE) {
-        Ok(value) => Ok(read_start_recommended_visibility_value(Some(value))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn read_hidden_items_visibility_value(value: Option<u32>) -> bool {
+fn hidden_items_visible_from_value(value: Option<u32>) -> bool {
     value == Some(VISIBLE_DWORD)
 }
 
 pub(crate) fn explorer_shows_hidden_items() -> WincentResult<bool> {
-    let Some(reg_key) = open_explorer_advanced_reg_key()? else {
+    let Some(reg_key) = open_registry_key(EXPLORER_ADVANCED_KEY)? else {
         return Ok(false);
     };
 
     match reg_key.get_value::<u32, _>(HIDDEN_ITEMS_VALUE) {
-        Ok(value) => Ok(read_hidden_items_visibility_value(Some(value))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(value) => Ok(hidden_items_visible_from_value(Some(value))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(hidden_items_visible_from_value(None))
+        }
         Err(error) => Err(error.into()),
     }
 }
 
-fn start_track_docs_value_for_visible(visible: bool) -> u32 {
-    if visible {
-        VISIBLE_DWORD
-    } else {
-        HIDDEN_DWORD
-    }
-}
-
-fn write_start_recommended_visibility(reg_key: &RegKey, visible: bool) -> WincentResult<()> {
-    let value = start_track_docs_value_for_visible(visible);
-
-    reg_key.set_value(START_TRACK_DOCS_VALUE, &value)?;
-    Ok(())
-}
-
-/// Checks the configured visibility of an Explorer section or Start Recommended.
-///
-/// `VisibilityTarget::All` returns `true` only when both Explorer sections are
-/// visible; it does not include Start Recommended.
+/// Checks the configured visibility of one Explorer section or Start Recommended.
 ///
 /// Missing registry values are treated as visible.
 /// This reads configured registry values, not the current rendered UI state.
@@ -182,60 +145,44 @@ fn write_start_recommended_visibility(reg_key: &RegKey, visible: bool) -> Wincen
 /// # }
 /// ```
 pub fn is_visible(target: VisibilityTarget) -> WincentResult<bool> {
-    if target == VisibilityTarget::StartRecommended {
-        let Some(reg_key) = open_explorer_advanced_reg_key()? else {
-            return Ok(true);
-        };
-        return read_start_recommended_visibility(&reg_key);
-    }
-
-    let Some(reg_key) = open_quick_access_reg_key()? else {
+    let Some(reg_key) = open_registry_key(registry_key_for(target))? else {
         return Ok(true);
     };
-
-    if let Some(value_name) = registry_value_for(target) {
-        return read_visibility_value(&reg_key, value_name);
-    }
-
-    Ok(read_visibility_value(&reg_key, SHOW_RECENT_VALUE)?
-        && read_visibility_value(&reg_key, SHOW_FREQUENT_VALUE)?)
+    read_visibility_value(&reg_key, registry_value_for(target))
 }
 
-/// Sets the visibility of an Explorer section or Start Recommended.
-///
-/// `VisibilityTarget::All` applies the same value to Explorer Recent Files and
-/// Frequent Folders, but not Start Recommended.
+/// Sets the configured visibility of one Explorer section or Start Recommended.
 ///
 /// When hiding `VisibilityTarget::FrequentFolders` through this registry-backed API,
 /// Explorer hides unpinned frequent folders, while pinned folders remain
-/// visible. Passing `VisibilityTarget::All` with `visible` set to `false` has the
-/// same Frequent Folders behavior.
+/// visible.
 ///
-/// This updates registry values for the current user without refreshing Explorer
-/// or the Start menu. Success means the requested values were written, not
-/// that the UI has already changed. `VisibilityTarget::All` writes two values
-/// in sequence; if the second write fails, the first may already have changed.
-/// On some Windows 11 builds, hiding Start Recommended can also hide Explorer
+/// This updates one current-user registry value without refreshing Explorer or
+/// the Start menu. Success means the requested value was written, not that the
+/// UI has already changed. On Windows 10, `StartRecommended` remains a
+/// best-effort registry update with no observed Start Recommended effect. On
+/// some Windows 11 builds, hiding Start Recommended can also hide Explorer
 /// Recent Files; show it again before relying on the Recent Files setting.
 ///
 /// # Errors
 ///
 /// Returns registry I/O errors if the relevant settings key cannot be created
 /// or updated.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use wincent::prelude::*;
+///
+/// # fn main() -> WincentResult<()> {
+/// set_visible(VisibilityTarget::FrequentFolders, false)?;
+/// set_visible(VisibilityTarget::RecentFiles, true)?;
+/// # Ok(())
+/// # }
+/// ```
 pub fn set_visible(target: VisibilityTarget, visible: bool) -> WincentResult<()> {
-    if target == VisibilityTarget::StartRecommended {
-        let reg_key = create_explorer_advanced_reg_key()?;
-        return write_start_recommended_visibility(&reg_key, visible);
-    }
-
-    let reg_key = create_quick_access_reg_key()?;
-
-    if let Some(value_name) = registry_value_for(target) {
-        return write_visibility_value(&reg_key, value_name, visible);
-    }
-
-    write_visibility_value(&reg_key, SHOW_RECENT_VALUE, visible)?;
-    write_visibility_value(&reg_key, SHOW_FREQUENT_VALUE, visible)
+    let reg_key = create_registry_key(registry_key_for(target))?;
+    write_visibility_value(&reg_key, registry_value_for(target), visible)
 }
 
 #[cfg(test)]
@@ -243,17 +190,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_value_names_match_quick_access_sections() {
+    fn registry_keys_match_visibility_sections() {
+        assert_eq!(registry_key_for(VisibilityTarget::RecentFiles), EXPLORER_KEY);
+        assert_eq!(
+            registry_key_for(VisibilityTarget::FrequentFolders),
+            EXPLORER_KEY
+        );
+        assert_eq!(
+            registry_key_for(VisibilityTarget::StartRecommended),
+            EXPLORER_ADVANCED_KEY
+        );
+    }
+
+    #[test]
+    fn registry_values_match_visibility_sections() {
         assert_eq!(
             registry_value_for(VisibilityTarget::RecentFiles),
-            Some(SHOW_RECENT_VALUE)
+            SHOW_RECENT_VALUE
         );
         assert_eq!(
             registry_value_for(VisibilityTarget::FrequentFolders),
-            Some(SHOW_FREQUENT_VALUE)
+            SHOW_FREQUENT_VALUE
         );
-        assert_eq!(registry_value_for(VisibilityTarget::All), None);
-        assert_eq!(registry_value_for(VisibilityTarget::StartRecommended), None);
+        assert_eq!(
+            registry_value_for(VisibilityTarget::StartRecommended),
+            START_TRACK_DOCS_VALUE
+        );
     }
 
     #[test]
@@ -266,31 +228,32 @@ mod tests {
     }
 
     #[test]
-    fn missing_start_track_docs_value_is_visible() {
-        assert!(read_start_recommended_visibility_value(None));
+    fn missing_visibility_value_is_visible() {
+        assert!(visibility_from_value(None));
     }
 
     #[test]
-    fn enabled_start_track_docs_value_is_visible() {
-        assert!(read_start_recommended_visibility_value(Some(1)));
+    fn zero_visibility_value_is_hidden() {
+        assert!(!visibility_from_value(Some(HIDDEN_DWORD)));
     }
 
     #[test]
-    fn disabled_start_track_docs_value_is_hidden() {
-        assert!(!read_start_recommended_visibility_value(Some(0)));
+    fn nonzero_visibility_value_is_visible() {
+        assert!(visibility_from_value(Some(VISIBLE_DWORD)));
+        assert!(visibility_from_value(Some(2)));
     }
 
     #[test]
     fn explorer_hidden_items_value_matches_folder_options() {
-        assert!(read_hidden_items_visibility_value(Some(1)));
-        assert!(!read_hidden_items_visibility_value(Some(2)));
-        assert!(!read_hidden_items_visibility_value(Some(0)));
-        assert!(!read_hidden_items_visibility_value(None));
+        assert!(hidden_items_visible_from_value(Some(1)));
+        assert!(!hidden_items_visible_from_value(Some(2)));
+        assert!(!hidden_items_visible_from_value(Some(0)));
+        assert!(!hidden_items_visible_from_value(None));
     }
 
     #[test]
-    fn start_recommended_visibility_writes_start_track_docs_values() {
-        assert_eq!(start_track_docs_value_for_visible(true), 1);
-        assert_eq!(start_track_docs_value_for_visible(false), 0);
+    fn visibility_dword_matches_visible_state() {
+        assert_eq!(visibility_dword_for(true), VISIBLE_DWORD);
+        assert_eq!(visibility_dword_for(false), HIDDEN_DWORD);
     }
 }

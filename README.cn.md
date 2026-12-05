@@ -108,8 +108,8 @@ fn main() -> WincentResult<()> {
 - **超时语义**：超时限制的是调用方等待结果的时间，而不是底层 Shell 或 COM 调用的实际运行时间。超时后的最终状态未知，底层操作仍可能稍后完成。库不会自动重试修改操作；再次修改前应先检查状态。若 STA worker 已达并发上限，操作会在启动前以 `WincentError::WorkerSaturated` 拒绝，不属于超时或状态未知。
 - **自动删除分流**：`remove_item(path)` 自动识别文件和目录。Recent file 使用原生 `remove` Shell verb，未固定 Frequent Folder 使用 `removefromhome`，已固定 Frequent Folder 使用 `unpinfromhome`。
 - **清空行为**：`empty_items(...)` 成功清空后会刷新 Explorer。清空 Frequent Folders 会移除用户创建的项目（包括用户固定项）；Windows 可能重建系统默认固定项。
-- **开始菜单推荐项目可见性**：`VisibilityTarget::StartRecommended` 通过当前用户的 `Explorer\Advanced\Start_TrackDocs` 值控制 Windows 11 开始菜单中的最近使用文件。Windows 10 上不会阻止该设置，但它可能没有可见的开始菜单效果。在部分 Windows 11 版本上，隐藏开始菜单推荐项目也可能让文件资源管理器中的最近文件不可见；如果单独设置 `ShowRecent` 无法恢复可见性，请先显示开始菜单推荐项目。
-- **可见性写入**：`set_visible(target, bool)` 只写入当前用户的注册表设置；成功不保证界面立即变化。`is_visible(target)` 读取配置值，而非当前界面状态。`VisibilityTarget::All` 只包含文件资源管理器中的最近文件和常用文件夹，依次写入两个值；第二次写入失败时第一次可能已成功。
+- **开始菜单推荐项目可见性**：`VisibilityTarget::StartRecommended` 通过当前用户的 `Explorer\Advanced\Start_TrackDocs` 值控制 Windows 11 开始菜单中的最近使用文件。该值在 Windows 10 上也可以读写，但目前未观察到可见的开始菜单推荐效果；该区域目前仅在 Windows 11 上有实际意义。在部分 Windows 11 版本上，隐藏开始菜单推荐项目也可能让文件资源管理器中的最近文件不可见；如果单独设置 `ShowRecent` 无法恢复可见性，请先显示开始菜单推荐项目。
+- **可见性写入**：`set_visible(target, bool)` 每次只写入一个当前用户的注册表值；成功不保证界面立即变化。`is_visible(target)` 读取配置值，而非当前界面状态。
 
 ## 贡献指南
 

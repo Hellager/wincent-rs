@@ -25,7 +25,8 @@ fn main() -> WincentResult<()> {
     let recent_visible = is_visible(VisibilityTarget::RecentFiles)?;
     let frequent_visible = is_visible(VisibilityTarget::FrequentFolders)?;
     let result = (|| -> WincentResult<()> {
-        set_visible(VisibilityTarget::All, true)?;
+        set_visible(VisibilityTarget::RecentFiles, true)?;
+        set_visible(VisibilityTarget::FrequentFolders, true)?;
         println!("Recent files: {:?}", get_recent_files()?);
         println!("Frequent folders: {:?}", get_frequent_folders()?);
 
@@ -68,12 +69,12 @@ fn main() -> WincentResult<()> {
         println!("Cleanup failures: {:?}", report.cleanup_failures());
         frequent_lock.unlock();
 
-        set_visible(VisibilityTarget::All, false)?;
+        set_visible(VisibilityTarget::RecentFiles, false)?;
+        set_visible(VisibilityTarget::FrequentFolders, false)?;
         refresh_quick_access(timeout)?;
-        println!(
-            "Quick Access categories visible: {}",
-            is_visible(VisibilityTarget::All)?
-        );
+        let categories_visible = is_visible(VisibilityTarget::RecentFiles)?
+            && is_visible(VisibilityTarget::FrequentFolders)?;
+        println!("Quick Access categories visible: {categories_visible}");
         Ok(())
     })();
 

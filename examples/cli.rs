@@ -151,8 +151,8 @@ QuickAccessManager:
   lock [recent|frequent|all] [--cleanup-new-links]
     Locked targets block Explorer from adding or removing matching Quick Access items.
   empty <recent|frequent|all>
-  visible get <recent|frequent|start|all>
-  visible set <recent|frequent|start|all> <true|false>
+  visible get <recent|frequent|start>
+  visible set <recent|frequent|start> <true|false>
   The start target controls recent files in Windows Recommended items.
   Successful writes do not guarantee the UI changes immediately.
 "#
@@ -366,7 +366,7 @@ fn cmd_visible(manager: &QuickAccessManager, args: &[String]) -> WincentResult<(
     require_len(args, 1, "visible <command>")?;
     match args[0].as_str() {
         "get" => {
-            require_exact_len(&args[1..], 1, "visible get <recent|frequent|start|all>")?;
+            require_exact_len(&args[1..], 1, "visible get <recent|frequent|start>")?;
             let target = parse_visibility_target(&args[1])?;
             println!("{}", manager.is_visible(target)?);
         }
@@ -374,7 +374,7 @@ fn cmd_visible(manager: &QuickAccessManager, args: &[String]) -> WincentResult<(
             require_exact_len(
                 &args[1..],
                 2,
-                "visible set <recent|frequent|start|all> <true|false>",
+                "visible set <recent|frequent|start> <true|false>",
             )?;
             let target = parse_visibility_target(&args[1])?;
             manager.set_visible(target, parse_bool(&args[2])?)?;
@@ -408,7 +408,6 @@ fn parse_visibility_target(value: &str) -> WincentResult<VisibilityTarget> {
         "recent" | "recent-files" | "files" => Ok(VisibilityTarget::RecentFiles),
         "frequent" | "frequent-folders" | "folders" => Ok(VisibilityTarget::FrequentFolders),
         "start" | "start-recommended" => Ok(VisibilityTarget::StartRecommended),
-        "all" => Ok(VisibilityTarget::All),
         other => Err(WincentError::InvalidArgument(format!(
             "unknown visibility target: {other}"
         ))),
@@ -539,10 +538,7 @@ mod tests {
             parse_visibility_target("start").unwrap(),
             VisibilityTarget::StartRecommended
         );
-        assert_eq!(
-            parse_visibility_target("all").unwrap(),
-            VisibilityTarget::All
-        );
+        assert!(parse_visibility_target("all").is_err());
         assert!(parse_category("start", true).is_err());
     }
 
@@ -551,12 +547,12 @@ mod tests {
         let error = require_exact_len(
             &["start".to_string()],
             2,
-            "visible set <recent|frequent|start|all> <true|false>",
+            "visible set <recent|frequent|start> <true|false>",
         )
         .unwrap_err();
 
         assert!(
-            matches!(error, WincentError::InvalidArgument(message) if message == "usage: visible set <recent|frequent|start|all> <true|false>")
+            matches!(error, WincentError::InvalidArgument(message) if message == "usage: visible set <recent|frequent|start> <true|false>")
         );
     }
 
@@ -569,7 +565,7 @@ mod tests {
                 "--refresh-explorer".to_string(),
             ],
             2,
-            "visible set <recent|frequent|start|all> <true|false>",
+            "visible set <recent|frequent|start> <true|false>",
         )
         .unwrap_err();
 

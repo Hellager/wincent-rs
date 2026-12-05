@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Removed
+- `VisibilityTarget::All`; use the precise `RecentFiles`, `FrequentFolders`,
+  or `StartRecommended` targets instead.
+
 ## [0.3.4-alpha.4] - 2026-11-24
 
 ### Changed
