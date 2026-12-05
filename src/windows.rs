@@ -1,4 +1,13 @@
 //! Windows platform information and known-folder helpers.
+//!
+//! Kernel version information is read with `RtlGetVersion`, avoiding the
+//! application-manifest compatibility behavior of `GetVersionExW`. Optional
+//! release metadata such as UBR and display version is read from the Windows
+//! registry and may be absent.
+//!
+//! The current user's Recent folder is resolved through `SHGetKnownFolderPath`.
+//! These helpers are crate-internal; callers should treat registry metadata as
+//! optional rather than guaranteed.
 
 use crate::{error::WincentError, WincentResult};
 use std::ffi::{OsStr, OsString};
@@ -22,7 +31,7 @@ pub(crate) fn os_str_to_wide_null(value: &OsStr) -> Vec<u16> {
 /// behavior of `GetVersionExW`. The remaining fields are optional values read
 /// from the Windows `CurrentVersion` registry key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WindowsVersion {
+pub(crate) struct WindowsVersion {
     major: u32,
     minor: u32,
     build: u32,
@@ -31,6 +40,7 @@ pub struct WindowsVersion {
     product_name: Option<String>,
 }
 
+#[allow(dead_code)]
 impl WindowsVersion {
     /// Major version reported by Windows.
     #[must_use]
@@ -78,7 +88,6 @@ impl WindowsVersion {
     }
 }
 
-/// Returns the current Windows version.
 #[allow(dead_code)]
 pub(crate) fn get_windows_version() -> WincentResult<WindowsVersion> {
     let mut os_version = OSVERSIONINFOW {
@@ -118,7 +127,6 @@ pub(crate) fn get_windows_version() -> WincentResult<WindowsVersion> {
     })
 }
 
-/// Returns the path to the current user's Windows Recent folder.
 pub(crate) fn get_windows_recent_folder() -> WincentResult<String> {
     // SAFETY: SHGetKnownFolderPath allocates a null-terminated path for FOLDERID_Recent.
     let result = unsafe { SHGetKnownFolderPath(&FOLDERID_Recent, KNOWN_FOLDER_FLAG(0), None) }?;

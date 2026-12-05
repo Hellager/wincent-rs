@@ -116,8 +116,6 @@ pub mod prelude {
 
     pub use crate::visible::{is_visible, set_visible, VisibilityTarget};
 
-    pub use crate::windows::WindowsVersion;
-
     pub use crate::{QuickAccess, WincentResult};
 
     pub use crate::destlist::{
