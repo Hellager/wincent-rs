@@ -18,19 +18,19 @@
 
 use super::SHARD_PATHW;
 use crate::{
+    QuickAccess, WincentResult,
     destlist::FrequentFolderPinStatus,
     error::WincentError,
     lock::MutationPermit,
-    path::{paths_equal, validate_path, PathType},
-    shell::query::{folder_items, item_path, shell_folder, FREQUENT_FOLDERS_NAMESPACE},
-    QuickAccess, WincentResult,
+    path::{PathType, paths_equal, validate_path},
+    shell::query::{FREQUENT_FOLDERS_NAMESPACE, folder_items, item_path, shell_folder},
 };
 use std::ffi::OsString;
 use std::os::windows::prelude::*;
 use std::time::{Duration, Instant};
-use windows::core::Interface;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{Folder3, SHAddToRecentDocs};
+use windows::core::Interface;
 
 const FREQUENT_FOLDER_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 const FREQUENT_FOLDER_VERIFICATION_POLL_INTERVAL: Duration = Duration::from_millis(100);

@@ -1,6 +1,6 @@
 //! Standalone API coverage inside the guarded VM diagnostic session.
 
-use super::{membership, normalized, same_paths, shell, wait_for, Checks, TestResult, WAIT};
+use super::{Checks, TestResult, WAIT, membership, normalized, same_paths, shell, wait_for};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;

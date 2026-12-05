@@ -1,7 +1,7 @@
 //! Native Shell COM helpers shared by Quick Access mutation operations.
 
-use crate::{error::WincentError, WincentResult};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER};
+use crate::{WincentResult, error::WincentError};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{Folder, FolderItem, FolderItems, IShellDispatch, Shell};
 

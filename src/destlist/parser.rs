@@ -2615,11 +2615,8 @@ mod tests {
             1,
             None,
         )];
-        let mut parsed = automatic_destinations_for_test(
-            DestListKind::RecentFiles,
-            entries,
-            &["1".to_string()],
-        );
+        let mut parsed =
+            automatic_destinations_for_test(DestListKind::RecentFiles, entries, &["1".to_string()]);
         let stream = parsed
             .cfb_info
             .streams

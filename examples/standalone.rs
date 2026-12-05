@@ -8,10 +8,10 @@
 use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
+use wincent::WincentResult;
 use wincent::error::WincentError;
 use wincent::standalone::*;
-use wincent::visible::{is_visible, set_visible, VisibilityTarget};
-use wincent::WincentResult;
+use wincent::visible::{VisibilityTarget, is_visible, set_visible};
 
 fn main() -> WincentResult<()> {
     let timeout = Duration::from_secs(15);

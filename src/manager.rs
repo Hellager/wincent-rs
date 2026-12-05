@@ -2,13 +2,13 @@
 
 use crate::visible;
 use crate::{
+    QuickAccess, VisibilityTarget, WincentResult,
     backend::{QuickAccessBackend, SystemQuickAccessBackend},
     empty,
     error::WincentError,
     lock::{QuickAccessLock, QuickAccessLockTarget, UnlockReport},
-    path::{path_to_shell_string, PathComparisonCache},
+    path::{PathComparisonCache, path_to_shell_string},
     status::QuickAccessStatus,
-    QuickAccess, VisibilityTarget, WincentResult,
 };
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -1083,7 +1083,7 @@ mod tests {
     #[test]
     fn find_items_containing_returns_empty_vec_without_matches() -> WincentResult<()> {
         let backend = Arc::new(FakeBackend::with_items(vec![
-            "C:\\Temp\\notes.txt".to_string()
+            "C:\\Temp\\notes.txt".to_string(),
         ]));
         let manager = QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend);
 
@@ -1104,7 +1104,10 @@ mod tests {
 
         let matches = manager.find_items_containing("", QuickAccess::All)?;
 
-        assert_eq!(matches, items.into_iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(
+            matches,
+            items.into_iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
         Ok(())
     }
 

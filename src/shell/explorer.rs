@@ -1,13 +1,13 @@
-use crate::{error::WincentError, WincentResult};
+use crate::{WincentResult, error::WincentError};
 use std::time::Duration;
-use windows::core::Interface;
 use windows::Win32::System::Com::{
-    CoCreateInstance, IDispatch, IServiceProvider, CLSCTX_LOCAL_SERVER,
+    CLSCTX_LOCAL_SERVER, CoCreateInstance, IDispatch, IServiceProvider,
 };
 use windows::Win32::UI::Shell::{
-    Folder2, IShellBrowser, IShellFolderViewDual, IShellWindows, IWebBrowser2, SHChangeNotify,
-    SID_STopLevelBrowser, ShellWindows, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+    Folder2, IShellBrowser, IShellFolderViewDual, IShellWindows, IWebBrowser2, SHCNE_ASSOCCHANGED,
+    SHCNF_IDLIST, SHChangeNotify, SID_STopLevelBrowser, ShellWindows,
 };
+use windows::core::Interface;
 
 const NON_RECENT_NAMESPACE_IDS: [&str; 6] = [
     "20d04fe0-3aea-1069-a2d8-08002b30309d",

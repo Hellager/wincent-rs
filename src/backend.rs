@@ -1,7 +1,8 @@
 use crate::{
+    QuickAccess, WincentResult,
     destlist::{
-        frequent_folders_dest_path, parse_file_if_exists, recent_files_dest_path,
-        AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT,
+        AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, frequent_folders_dest_path,
+        parse_file_if_exists, recent_files_dest_path,
     },
     lock::{MutationPermit, QuickAccessLockTarget},
     path::{PathComparisonCache, PathType},
@@ -13,7 +14,6 @@ use crate::{
             remove_unpinned_frequent_folder_with_timeout,
         },
     },
-    QuickAccess, WincentResult,
 };
 use std::time::Duration;
 
@@ -265,8 +265,8 @@ impl QuickAccessBackend for SystemQuickAccessBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::destlist::test_support::{automatic_destinations_for_test, destlist_entry_for_test};
     use crate::destlist::DestListKind;
+    use crate::destlist::test_support::{automatic_destinations_for_test, destlist_entry_for_test};
 
     fn set_hidden_attribute(parsed: &mut AutomaticDestinations, stream_name: &str) {
         let stream = parsed

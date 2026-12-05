@@ -9,14 +9,14 @@ use std::io::{Cursor, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
+use windows::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
 use windows::core::PCWSTR;
-use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_WRITE_THROUGH};
 
 use crate::error::WincentError;
 use crate::path::normalize_path_lightweight;
 use crate::{QuickAccess, WincentResult};
 
-use super::parser::{parse_bytes_with_kind, DestListEntry, DestListKind};
+use super::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};
 
 const DEST_LIST_HEADER_LEN: usize = 0x20;
 const ENTRY_COUNT_OFFSET: usize = 0x04;

@@ -2,9 +2,9 @@
 //!
 //! Provides unified COM initialization classification logic and RAII lifetime management.
 
-use windows::core::HRESULT;
 #[cfg(test)]
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::core::HRESULT;
 
 /// Raw result classification for COM initialization
 #[derive(Debug, PartialEq)]

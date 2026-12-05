@@ -1,6 +1,6 @@
 //! Direct DestList v4 entry visibility, pin-state, and ordering updates.
 
-use crate::destlist::parser::{parse_bytes_with_kind, DestListEntry, DestListKind};
+use crate::destlist::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};
 use crate::destlist::{DestListItemUpdate, DestListPosition};
 use crate::error::WincentError;
 use crate::path::normalize_path_lightweight;
@@ -328,11 +328,7 @@ fn normalize_frequent_ranks(entries: &mut [MutableEntry]) -> WincentResult<()> {
 }
 
 fn rank_sort_key(entry: &MutableEntry) -> i32 {
-    if entry.rank < 0 {
-        i32::MAX
-    } else {
-        entry.rank
-    }
+    if entry.rank < 0 { i32::MAX } else { entry.rank }
 }
 
 fn move_id(ids: &mut Vec<u64>, target_id: u64, position: DestListPosition) -> WincentResult<()> {

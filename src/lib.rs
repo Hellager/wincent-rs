@@ -107,23 +107,23 @@ pub mod prelude {
     pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
     pub use crate::manager::{QuickAccessManager, QuickAccessManagerBuilder};
     pub use crate::standalone::{
-        add_to_recent_files, empty_frequent_folders, empty_recent_files, get_frequent_folders,
-        get_recent_files, is_folder_pinned, lock_frequent_folders, lock_recent_files,
-        pin_to_frequent_folders, refresh_quick_access, remove_from_frequent_folders,
-        remove_from_recent_files, FrequentFoldersLock, RecentFilesLock,
+        FrequentFoldersLock, RecentFilesLock, add_to_recent_files, empty_frequent_folders,
+        empty_recent_files, get_frequent_folders, get_recent_files, is_folder_pinned,
+        lock_frequent_folders, lock_recent_files, pin_to_frequent_folders, refresh_quick_access,
+        remove_from_frequent_folders, remove_from_recent_files,
     };
     pub use crate::status::{FrequentFolderSlot, QuickAccessStatus};
 
-    pub use crate::visible::{is_visible, set_visible, VisibilityTarget};
+    pub use crate::visible::{VisibilityTarget, is_visible, set_visible};
 
     pub use crate::{QuickAccess, WincentResult};
 
     pub use crate::destlist::{
-        AutomaticDestinations, CfbInfo, CfbStream, DestList, DestListCommitResult,
-        DestListEditSession, DestListEntry, DestListItemUpdate, DestListKind, DestListManager,
-        DestListPosition, DestListRuleSet, Diagnostic, DiagnosticSeverity, PathSource,
-        DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS, DEFAULT_RECENT_FILES_RESULT_LIMIT,
-        DEST_LIST_PROPERTY_STORE_STREAM, FREQUENT_FOLDERS_MIN_ACCESS_COUNT,
+        AutomaticDestinations, CfbInfo, CfbStream, DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS,
+        DEFAULT_RECENT_FILES_RESULT_LIMIT, DEST_LIST_PROPERTY_STORE_STREAM, DestList,
+        DestListCommitResult, DestListEditSession, DestListEntry, DestListItemUpdate, DestListKind,
+        DestListManager, DestListPosition, DestListRuleSet, Diagnostic, DiagnosticSeverity,
+        FREQUENT_FOLDERS_MIN_ACCESS_COUNT, PathSource,
     };
 }
 
@@ -131,10 +131,10 @@ use crate::error::WincentError;
 
 pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
 pub use crate::standalone::{
-    add_to_recent_files, empty_frequent_folders, empty_recent_files, get_frequent_folders,
-    get_recent_files, is_folder_pinned, lock_frequent_folders, lock_recent_files,
-    pin_to_frequent_folders, refresh_quick_access, remove_from_frequent_folders,
-    remove_from_recent_files, FrequentFoldersLock, RecentFilesLock,
+    FrequentFoldersLock, RecentFilesLock, add_to_recent_files, empty_frequent_folders,
+    empty_recent_files, get_frequent_folders, get_recent_files, is_folder_pinned,
+    lock_frequent_folders, lock_recent_files, pin_to_frequent_folders, refresh_quick_access,
+    remove_from_frequent_folders, remove_from_recent_files,
 };
 pub use crate::visible::VisibilityTarget;
 

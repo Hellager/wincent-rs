@@ -313,7 +313,12 @@ impl DestListEditSession {
         super::validation::validate_editor_input(&parsed, self.kind)
     }
 
-    /// Atomically applies the staged backing-file bytes and Recent-link effects.
+    /// Applies the staged backing-file bytes, then applies Recent-link effects.
+    ///
+    /// The backing-file replacement is atomic, but link deletion and creation
+    /// are separate post-commit steps. If one of those steps fails, the backing
+    /// file stays committed and the failure is reported as
+    /// [`WincentError::DestListPostCommit`].
     pub fn commit(self) -> WincentResult<DestListCommitResult> {
         self.validate()?;
         if !self.dirty && self.link_cleanup == LinkCleanup::None {

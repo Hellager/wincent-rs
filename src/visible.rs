@@ -26,7 +26,7 @@
 //! override or delay the visible effect of the current-user values.
 
 use crate::WincentResult;
-use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
 /// Visibility settings for Quick Access and Start Recommended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,7 +202,10 @@ mod tests {
 
     #[test]
     fn registry_keys_match_visibility_sections() {
-        assert_eq!(registry_key_for(VisibilityTarget::RecentFiles), EXPLORER_KEY);
+        assert_eq!(
+            registry_key_for(VisibilityTarget::RecentFiles),
+            EXPLORER_KEY
+        );
         assert_eq!(
             registry_key_for(VisibilityTarget::FrequentFolders),
             EXPLORER_KEY

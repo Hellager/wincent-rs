@@ -9,16 +9,16 @@
 //! These helpers are crate-internal; callers should treat registry metadata as
 //! optional rather than guaranteed.
 
-use crate::{error::WincentError, WincentResult};
+use crate::{WincentResult, error::WincentError};
 use std::ffi::{OsStr, OsString};
 use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows::Win32::UI::Shell::{FOLDERID_Recent, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
-use winreg::enums::HKEY_LOCAL_MACHINE;
+use windows::Win32::UI::Shell::{FOLDERID_Recent, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
 use winreg::RegKey;
+use winreg::enums::HKEY_LOCAL_MACHINE;
 
 pub(crate) fn os_str_to_wide_null(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()

@@ -14,12 +14,12 @@ use crate::{QuickAccess, WincentResult};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, FILE_SHARE_READ, OPEN_ALWAYS,
     OPEN_EXISTING,
 };
+use windows::core::PCWSTR;
 
 pub(crate) const RECENT_FILES_AUTOMATIC_DESTINATION: &str =
     "5f7b5f1e01b83767.automaticDestinations-ms";

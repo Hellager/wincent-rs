@@ -1,13 +1,13 @@
-use super::com::{classify_coinit_result, ComInitStatus};
+use super::com::{ComInitStatus, classify_coinit_result};
 use crate::lock::MutationPermit;
-use crate::{error::WincentError, WincentResult};
+use crate::{WincentResult, error::WincentError};
 use std::panic::AssertUnwindSafe;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError},
 };
 use std::time::Duration;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
 // Normal Quick Access use usually has at most one or two concurrent Shell COM
 // operations. This cap is a guardrail against repeated timeouts accumulating
@@ -206,7 +206,7 @@ where
 mod tests {
     use super::*;
     use serial_test::serial;
-    use std::sync::{atomic::AtomicBool, mpsc, Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool, mpsc};
     use std::time::{Duration, Instant};
 
     fn wait_for_active_worker_count(expected: usize, timeout: Duration) -> bool {

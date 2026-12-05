@@ -523,11 +523,7 @@ fn status_query() {
         );
         checks.check(
             "recent_variant_lowercase",
-            manager
-                .item_status(&lower)
-                .expect("variant")
-                .recent_file()
-                == Some(0),
+            manager.item_status(&lower).expect("variant").recent_file() == Some(0),
             format!("path={lower}"),
         );
         checks.check(
@@ -564,10 +560,7 @@ fn status_query() {
     // ---- Empty path errors ----------------------------------------------
     checks.check(
         "empty_path_rejected",
-        matches!(
-            manager.item_status(""),
-            Err(WincentError::InvalidPath(_))
-        ),
+        matches!(manager.item_status(""), Err(WincentError::InvalidPath(_))),
         "empty path must return InvalidPath",
     );
 
@@ -589,10 +582,7 @@ fn status_query() {
     }
     if let Some(sample) = recent_visible.first() {
         if let Some(stats) = measure(STATUS_ITERATIONS, || {
-            let _ = manager
-                .item_status(sample)
-                .expect("recent")
-                .recent_file();
+            let _ = manager.item_status(sample).expect("recent").recent_file();
         }) {
             timings.insert("status_recent_path".into(), stats);
         }

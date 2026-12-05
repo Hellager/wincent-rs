@@ -1,6 +1,6 @@
 //! Windows path validation and comparison helpers.
 
-use crate::{error::WincentError, WincentResult};
+use crate::{WincentResult, error::WincentError};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -228,10 +228,12 @@ mod tests {
             Ok(PathType::Directory)
         })?;
         validate_path_with("C:\\file.txt", PathType::File, |_| Ok(PathType::File))?;
-        assert!(validate_path_with("C:\\directory", PathType::File, |_| {
-            Ok(PathType::Directory)
-        })
-        .is_err());
+        assert!(
+            validate_path_with("C:\\directory", PathType::File, |_| {
+                Ok(PathType::Directory)
+            })
+            .is_err()
+        );
         assert!(
             validate_path_with("C:\\file.txt", PathType::Directory, |_| {
                 Ok(PathType::File)

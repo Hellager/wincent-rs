@@ -11,7 +11,7 @@
 //! - Full Quick Access reset capabilities
 //! - Atomic operations with proper cleanup sequencing
 
-use crate::{backend::QuickAccessBackend, error::WincentError, QuickAccess, WincentResult};
+use crate::{QuickAccess, WincentResult, backend::QuickAccessBackend, error::WincentError};
 use std::time::Duration;
 
 /// Clears items from Windows Quick Access.

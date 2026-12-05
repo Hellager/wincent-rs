@@ -26,19 +26,19 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use wincent::prelude::*;
-use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
-    COINIT_APARTMENTTHREADED,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+    CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{
-    Folder, FolderItems, IShellWindows, IWebBrowser2, SHChangeNotify, ShellWindows,
-    SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+    Folder, FolderItems, IShellWindows, IWebBrowser2, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+    SHChangeNotify, ShellWindows,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_MAXIMIZE};
+use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, SetForegroundWindow, ShowWindow};
+use windows::core::{Interface, PCWSTR};
 
 const QUICK_ACCESS_NAMESPACE: &str = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}";
 const FIXTURE_ITEMS: usize = 5;

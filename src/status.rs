@@ -40,8 +40,8 @@
 //! result and the visible UI can temporarily differ.
 
 use crate::destlist::{
+    AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry,
     frequent_folders_dest_path, parse_file_if_exists, recent_files_dest_path,
-    AutomaticDestinations, DestListEntry, DEFAULT_RECENT_FILES_RESULT_LIMIT,
 };
 use crate::path::paths_equal;
 use crate::{QuickAccess, WincentResult};
@@ -244,8 +244,8 @@ pub(crate) fn status_for_path(path: &str) -> WincentResult<QuickAccessStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::destlist::test_support::{automatic_destinations_for_test, destlist_entry_for_test};
     use crate::destlist::DestListKind;
+    use crate::destlist::test_support::{automatic_destinations_for_test, destlist_entry_for_test};
 
     fn parsed(kind: DestListKind, entries: Vec<DestListEntry>) -> AutomaticDestinations {
         let streams: Vec<String> = entries
@@ -338,7 +338,10 @@ mod tests {
         let entries = vec![destlist_entry_for_test("C:\\Pinned", 1, 0, 0, 0, Some(0))];
         let dest = parsed(DestListKind::FrequentFolders, entries);
 
-        assert_eq!(locate(&frequent_visible(&dest, true, true), "C:\\Pinned"), Some(0));
+        assert_eq!(
+            locate(&frequent_visible(&dest, true, true), "C:\\Pinned"),
+            Some(0)
+        );
     }
 
     #[test]
@@ -390,35 +393,17 @@ mod tests {
             vec![destlist_entry_for_test("C:\\Folder", 9, 0, 0, 0, Some(0))],
         );
 
-        let mixed = status_for_parsed(
-            Some(&recent),
-            Some(&frequent),
-            "c:/recent2.txt",
-            true,
-            true,
-        );
+        let mixed = status_for_parsed(Some(&recent), Some(&frequent), "c:/recent2.txt", true, true);
         assert_eq!(mixed.recent_file(), Some(2));
         assert_eq!(mixed.frequent_folder(), None);
 
-        let folder = status_for_parsed(
-            Some(&recent),
-            Some(&frequent),
-            "C:\\Folder",
-            true,
-            true,
-        );
+        let folder = status_for_parsed(Some(&recent), Some(&frequent), "C:\\Folder", true, true);
         assert_eq!(folder.recent_file(), None);
         let slot = folder.frequent_folder().expect("folder should be visible");
         assert_eq!(slot.position(), 0);
         assert!(slot.is_pinned());
 
-        let absent = status_for_parsed(
-            Some(&recent),
-            Some(&frequent),
-            "C:\\Nope.txt",
-            true,
-            true,
-        );
+        let absent = status_for_parsed(Some(&recent), Some(&frequent), "C:\\Nope.txt", true, true);
         assert!(absent.lists().is_none());
     }
 
