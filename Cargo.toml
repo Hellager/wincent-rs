@@ -36,6 +36,7 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
 ]
 

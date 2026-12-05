@@ -233,6 +233,8 @@ pub(super) fn notify_shell_change() {
 }
 
 fn choose_link_path(recent_folder: &Path, stem: &str, target: &str) -> WincentResult<PathBuf> {
+    // An unreadable existing candidate is an error rather than a reason to try
+    // the next suffix, so creation never silently duplicates an unknown link.
     for suffix in 1..=u32::MAX {
         let name = if suffix == 1 {
             format!("{stem}.lnk")

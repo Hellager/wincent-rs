@@ -1,4 +1,25 @@
-//! Helpers for cleaning Windows Recent folder shortcuts.
+//! Helpers for finding and cleaning Windows Recent folder shortcuts.
+//!
+//! Recent shortcuts are Shell Link (`.lnk`) files. Target resolution reads the
+//! link's `LinkInfo` and `StringData` sections; `LinkTargetIDList` entries are
+//! skipped. Links that are malformed, unreadable, or store their target only in
+//! the ID list are treated as unresolved and are left untouched by target-based
+//! cleanup.
+//!
+//! Target-based deletion compares Windows paths with case-insensitive,
+//! slash-insensitive semantics and only canonicalizes paths when the
+//! lightweight comparison misses. UNC targets are never canonicalized, though
+//! other targets may still be probed by canonicalization on a miss.
+//!
+//! By-kind deletion classifies links from the Shell Link header directory
+//! attribute. It intentionally removes every recognizable link of that kind,
+//! including orphan and user-created links, and skips unreadable or
+//! unrecognized files.
+//!
+//! Both deletion helpers traverse links in sorted path order. Deletion is not
+//! transactional: if removing one link fails, links already removed remain
+//! removed and the error is returned. Callers should treat the Recent directory
+//! as possibly partially cleaned after an error.
 
 mod shell_link;
 
@@ -10,7 +31,7 @@ use crate::windows::get_windows_recent_folder;
 #[cfg(test)]
 use shell_link::{
     COMMON_NETWORK_RELATIVE_LINK_AND_PATH_SUFFIX, HAS_LINK_INFO, HAS_LINK_TARGET_ID_LIST, HAS_NAME,
-    HAS_RELATIVE_PATH, IS_UNICODE, LINK_CLSID, SHELL_LINK_HEADER_SIZE,
+    HAS_RELATIVE_PATH, IS_UNICODE, LINK_CLSID, MAX_SHELL_LINK_BYTES, SHELL_LINK_HEADER_SIZE,
     VOLUME_ID_AND_LOCAL_BASE_PATH, parse_shell_link_summary,
 };
 pub(crate) use shell_link::{is_lnk_file, resolve_lnk_target};
@@ -23,12 +44,27 @@ use std::path::{Path, PathBuf};
 ///
 /// Shortcuts that cannot be resolved are skipped so one inaccessible or
 /// malformed link does not block cleanup of the remaining Recent entries.
+/// Links are processed in sorted path order.
+///
+/// # Errors
+///
+/// Returns an error if the Recent folder cannot be read or a matching link
+/// cannot be removed. Links removed before the failure remain removed.
 pub(crate) fn delete_recent_links_for_targets(targets: &[String]) -> WincentResult<Vec<PathBuf>> {
     let recent_folder = PathBuf::from(get_windows_recent_folder()?);
     delete_recent_links_for_targets_in(&recent_folder, targets, resolve_lnk_target)
 }
 
 /// Removes all recognizable shortcuts of one target type from Recent, including orphans.
+///
+/// Classification uses only the Shell Link header directory attribute.
+/// Unreadable or unrecognized links are skipped. Links are processed in sorted
+/// path order.
+///
+/// # Errors
+///
+/// Returns an error if the Recent folder cannot be read or a matching link
+/// cannot be removed. Links removed before the failure remain removed.
 pub(crate) fn delete_recent_links_by_kind(kind: DestListKind) -> WincentResult<Vec<PathBuf>> {
     let recent_folder = PathBuf::from(get_windows_recent_folder()?);
     delete_recent_links_by_kind_in(&recent_folder, kind)
@@ -38,7 +74,7 @@ fn delete_recent_links_by_kind_in(
     recent_folder: &Path,
     kind: DestListKind,
 ) -> WincentResult<Vec<PathBuf>> {
-    let directory = match kind {
+    let target_is_directory = match kind {
         DestListKind::RecentFiles => false,
         DestListKind::FrequentFolders => true,
         DestListKind::Unknown => {
@@ -47,12 +83,16 @@ fn delete_recent_links_by_kind_in(
             ));
         }
     };
-    delete_recent_links_by_kind_with(recent_folder, directory, shell_link::link_targets_directory)
+    delete_recent_links_by_kind_with(
+        recent_folder,
+        target_is_directory,
+        shell_link::link_targets_directory,
+    )
 }
 
 fn delete_recent_links_by_kind_with<F>(
     recent_folder: &Path,
-    directory: bool,
+    target_is_directory: bool,
     mut classify: F,
 ) -> WincentResult<Vec<PathBuf>>
 where
@@ -60,8 +100,8 @@ where
 {
     let mut deleted = Vec::new();
     for path in recent_lnk_paths(recent_folder)? {
-        if matches!(classify(&path), Ok(Some(value)) if value == directory) {
-            fs::remove_file(&path).map_err(WincentError::Io)?;
+        if matches!(classify(&path), Ok(Some(value)) if value == target_is_directory) {
+            remove_link(&path)?;
             deleted.push(path);
         }
     }
@@ -70,9 +110,10 @@ where
 
 /// Finds shortcuts in the Windows Recent folder whose resolved target equals `target`.
 ///
-/// The comparison uses Windows path semantics: it is case-insensitive and treats forward
-/// slashes and backslashes as equivalent. Broken or unresolvable shortcuts are ignored.
-/// Shortcut targets are not accessed, so offline drives and network paths cannot block lookup.
+/// The comparison uses lightweight Windows path semantics: it is case-insensitive and
+/// treats forward slashes and backslashes as equivalent. Malformed shortcuts are ignored;
+/// I/O errors while reading a shortcut are returned. Shortcut targets are not accessed, so
+/// offline drives and network paths cannot block lookup.
 #[cfg(test)]
 pub(crate) fn find_windows_recent_links_for_target(target: &str) -> WincentResult<Vec<PathBuf>> {
     let recent_folder = PathBuf::from(get_windows_recent_folder()?);
@@ -100,29 +141,34 @@ fn delete_recent_links_for_targets_in<F>(
 where
     F: FnMut(&Path) -> WincentResult<Option<String>>,
 {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let mut deleted = Vec::new();
     let matcher = TargetMatcher::new(targets);
 
-    for entry in fs::read_dir(recent_folder).map_err(WincentError::Io)? {
-        let entry = entry.map_err(WincentError::Io)?;
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(WincentError::Io)?;
-        if !file_type.is_file() || !is_lnk_file(&path) {
-            continue;
-        }
-
+    for path in recent_lnk_paths(recent_folder)? {
         let resolved_target = match resolver(&path) {
             Ok(Some(resolved_target)) => resolved_target,
             Ok(None) | Err(_) => continue,
         };
 
         if matcher.matches(&resolved_target) {
-            fs::remove_file(&path).map_err(WincentError::Io)?;
+            remove_link(&path)?;
             deleted.push(path);
         }
     }
 
     Ok(deleted)
+}
+
+fn remove_link(path: &Path) -> WincentResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(WincentError::Io(error)),
+    }
 }
 
 struct TargetMatcher<'a> {
@@ -184,6 +230,11 @@ fn sorted_lnk_file_paths(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> 
     paths
 }
 
+/// Returns sorted `.lnk` file paths directly inside the Recent folder.
+///
+/// # Errors
+///
+/// Returns an error if the folder or one of its entries cannot be read.
 pub(crate) fn recent_lnk_paths(recent_folder: &Path) -> WincentResult<Vec<PathBuf>> {
     let mut entries = Vec::new();
 
@@ -307,6 +358,58 @@ mod tests {
     }
 
     #[test]
+    fn parse_shell_link_does_not_treat_common_suffix_as_full_target() {
+        let lnk = lnk_with_link_info(
+            None,
+            Some("Documents\\report.docx"),
+            None,
+            FILE_ATTRIBUTE_ARCHIVE_FOR_TEST,
+        );
+
+        let summary = parse_shell_link_summary(&lnk).expect("lnk should parse");
+
+        assert_eq!(summary.target_path, None);
+    }
+
+    #[test]
+    fn parse_shell_link_ignores_empty_target_fields() {
+        let lnk = lnk_with_link_info(Some(""), Some(""), None, FILE_ATTRIBUTE_ARCHIVE_FOR_TEST);
+
+        let summary = parse_shell_link_summary(&lnk).expect("lnk should parse");
+
+        assert_eq!(summary.target_path, None);
+        assert_eq!(summary.relative_path, None);
+    }
+
+    #[test]
+    fn parse_shell_link_reads_ansi_relative_path_in_system_code_page() -> WincentResult<()> {
+        let Some((value, bytes)) = system_ansi_example() else {
+            return Ok(());
+        };
+        let mut lnk = vec![0u8; SHELL_LINK_HEADER_SIZE as usize];
+        write_u32(&mut lnk, 0, SHELL_LINK_HEADER_SIZE);
+        lnk[4..20].copy_from_slice(&LINK_CLSID);
+        write_u32(&mut lnk, 0x14, HAS_RELATIVE_PATH);
+        lnk.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        lnk.extend_from_slice(&bytes);
+
+        let summary = parse_shell_link_summary(&lnk).expect("lnk should parse");
+
+        assert_eq!(summary.relative_path.as_deref(), Some(value.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_shell_link_ignores_oversized_file() -> WincentResult<()> {
+        let recent_folder = tempfile::tempdir()?;
+        let lnk_path = recent_folder.path().join("oversized.lnk");
+        fs::write(&lnk_path, vec![0_u8; MAX_SHELL_LINK_BYTES as usize + 1])?;
+
+        assert_eq!(resolve_lnk_target(&lnk_path)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn parse_shell_link_recovers_link_info_after_invalid_id_list() {
         let mut lnk = lnk_with_link_info(
             Some("C:\\Users\\Alice"),
@@ -417,6 +520,50 @@ mod tests {
         assert!(bad_link.exists());
         assert!(unrelated_link.exists());
         assert!(!matching_link.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn target_cleanup_processes_links_in_sorted_order() -> WincentResult<()> {
+        let recent_folder = tempfile::tempdir()?;
+        for name in ["b.lnk", "a.lnk", "c.LNK"] {
+            fs::write(recent_folder.path().join(name), b"link")?;
+        }
+        let target = "C:\\Work".to_string();
+
+        let deleted = delete_recent_links_for_targets_in(
+            recent_folder.path(),
+            std::slice::from_ref(&target),
+            |_| Ok(Some(target.clone())),
+        )?;
+
+        assert_eq!(
+            deleted
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["a.lnk", "b.lnk", "c.LNK"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn target_cleanup_with_no_targets_skips_folder_access() -> WincentResult<()> {
+        let missing_folder = tempfile::tempdir()?.path().join("missing");
+
+        let deleted = delete_recent_links_for_targets_in(&missing_folder, &[], |_| {
+            panic!("must not resolve")
+        })?;
+
+        assert!(deleted.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn removing_an_already_missing_link_is_successful() -> WincentResult<()> {
+        let recent_folder = tempfile::tempdir()?;
+
+        remove_link(&recent_folder.path().join("missing.lnk"))?;
         Ok(())
     }
 
@@ -559,6 +706,68 @@ mod tests {
         fs::write(root.join("timings.tsv"), results)?;
         fs::write(root.join("extra-links.tsv"), extra_links)?;
         Ok(())
+    }
+
+    fn system_ansi_example() -> Option<(String, Vec<u8>)> {
+        ["café", "cafü", "caf中", "cafα"]
+            .into_iter()
+            .find_map(|value| {
+                let bytes = system_ansi_bytes(value)?;
+                (system_wide_from_ansi(&bytes)? == value).then(|| (value.to_string(), bytes))
+            })
+    }
+
+    fn system_ansi_bytes(value: &str) -> Option<Vec<u8>> {
+        use windows::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+        use windows::core::PCSTR;
+
+        let wide: Vec<u16> = value.encode_utf16().collect();
+        // SAFETY: `wide` is a valid slice; passing no output buffer asks for the
+        // required ANSI length.
+        let length = unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, None, PCSTR::null(), None) };
+        if length <= 0 {
+            return None;
+        }
+        let mut bytes = vec![0_u8; length as usize];
+        // SAFETY: `bytes` is writable and exactly as long as the length
+        // requested by the preceding call.
+        let written =
+            unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, Some(&mut bytes), PCSTR::null(), None) };
+        if written <= 0 {
+            return None;
+        }
+        bytes.truncate(written as usize);
+        Some(bytes)
+    }
+
+    fn system_wide_from_ansi(bytes: &[u8]) -> Option<String> {
+        use windows::Win32::Globalization::{
+            CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+        };
+
+        // SAFETY: `bytes` is a valid slice; passing no output buffer asks for
+        // the required UTF-16 length.
+        let length =
+            unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
+        if length <= 0 {
+            return None;
+        }
+        let mut wide = vec![0_u16; length as usize];
+        // SAFETY: `wide` is writable and exactly as long as the length
+        // requested by the preceding call.
+        let written = unsafe {
+            MultiByteToWideChar(
+                CP_ACP,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                bytes,
+                Some(&mut wide),
+            )
+        };
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        Some(String::from_utf16_lossy(&wide))
     }
 
     const FILE_ATTRIBUTE_ARCHIVE_FOR_TEST: u32 = 0x0000_0020;

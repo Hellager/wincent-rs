@@ -2,11 +2,12 @@
 
 use super::SHARD_PATHW;
 use crate::{
+    WincentResult,
     destlist::{frequent_folders_dest_path, parse_file},
     error::WincentError,
     lock::MutationPermit,
     path::PathComparisonCache,
-    recent_links, WincentResult,
+    recent_links,
 };
 use std::{io::ErrorKind, path::Path, time::Duration};
 use windows::Win32::UI::Shell::SHAddToRecentDocs;
@@ -27,7 +28,9 @@ pub(crate) fn clear_recent_files(timeout: Duration, permit: MutationPermit) -> W
 
 /// Clears Frequent Folders backing data and matching Recent shortcuts.
 ///
-/// This is synchronous filesystem cleanup and has no timeout boundary.
+/// Matching Recent shortcuts are removed before the jumplist file. If a later
+/// step fails, shortcuts already removed stay removed and the jumplist may
+/// remain. This is synchronous filesystem cleanup and has no timeout boundary.
 pub(crate) fn clear_frequent_folders_filesystem() -> WincentResult<()> {
     let jumplist_file = frequent_folders_dest_path()?;
     if !jumplist_file.try_exists().map_err(WincentError::Io)? {

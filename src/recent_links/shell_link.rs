@@ -1,10 +1,31 @@
+//! Minimal read-only Shell Link (`.lnk`) parsing used by Recent cleanup.
+//!
+//! Only the fields needed to identify a link target are decoded: the header
+//! flags and attributes, `LinkInfo` local and network paths, and the relative
+//! path from `StringData`. `LinkTargetIDList` is skipped rather than
+//! interpreted, so links whose target exists only in that list are reported as
+//! unresolved.
+//!
+//! ANSI `LinkInfo` and `StringData` values are decoded with the system ANSI code
+//! page; Unicode values are preferred when present. Link files larger than
+//! 4 MiB are not read for target resolution and are treated as unresolved;
+//! files that do not begin with a valid Shell Link header are unrecognized by
+//! both resolution and by-kind classification. Returned paths are not checked
+//! against the filesystem.
+
 use crate::WincentResult;
 use crate::error::WincentError;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 
 pub(super) const SHELL_LINK_HEADER_SIZE: u32 = 0x4c;
+/// Upper bound for a link file read during target resolution.
+///
+/// Recent shortcuts are expected to be small; the limit prevents an unexpected
+/// large file from being loaded into memory during cleanup.
+pub(super) const MAX_SHELL_LINK_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const LINK_CLSID: [u8; 16] = [
     0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
 ];
@@ -26,7 +47,6 @@ pub(super) struct ShellLinkSummary {
     pub(super) target_path: Option<String>,
     pub(super) file_attributes: u32,
     pub(super) relative_path: Option<String>,
-    target_is_network: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +63,17 @@ struct NetworkLinkSummary {
     net_name: Option<String>,
 }
 
+/// Resolves the target path recorded in a Shell Link.
+///
+/// Relative paths are resolved against the shortcut's parent directory. The
+/// returned path is not checked for existence.
+///
+/// Returns `Ok(None)` when the link is missing, malformed, larger than the
+/// supported limit, or does not contain a usable full target path.
+///
+/// # Errors
+///
+/// Returns I/O errors other than `NotFound` when the link cannot be read.
 pub(crate) fn resolve_lnk_target(lnk_path: &Path) -> WincentResult<Option<String>> {
     let Some(summary) = read_shell_link_summary(lnk_path)? else {
         return Ok(None);
@@ -67,6 +98,14 @@ pub(crate) fn resolve_lnk_target(lnk_path: &Path) -> WincentResult<Option<String
     ))
 }
 
+/// Classifies a Shell Link from its header directory attribute.
+///
+/// Returns `Ok(None)` when the file is too short or does not begin with a valid
+/// Shell Link header. Broad by-kind cleanup skips these unrecognized links.
+///
+/// # Errors
+///
+/// Returns I/O errors when the link cannot be read.
 pub(super) fn link_targets_directory(lnk_path: &Path) -> WincentResult<Option<bool>> {
     let mut file = fs::File::open(lnk_path).map_err(WincentError::Io)?;
     let mut header = [0_u8; SHELL_LINK_HEADER_SIZE as usize];
@@ -84,11 +123,19 @@ pub(super) fn link_targets_directory(lnk_path: &Path) -> WincentResult<Option<bo
 }
 
 fn read_shell_link_summary(lnk_path: &Path) -> WincentResult<Option<ShellLinkSummary>> {
-    let data = match fs::read(lnk_path) {
-        Ok(data) => data,
+    let file = match fs::File::open(lnk_path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(WincentError::Io(error)),
     };
+
+    let mut data = Vec::new();
+    file.take(MAX_SHELL_LINK_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(WincentError::Io)?;
+    if data.len() as u64 > MAX_SHELL_LINK_BYTES {
+        return Ok(None);
+    }
 
     Ok(parse_shell_link_summary(&data))
 }
@@ -147,25 +194,23 @@ pub(super) fn parse_shell_link_summary(data: &[u8]) -> Option<ShellLinkSummary> 
         let (_, _next) = read_lnk_string(data, offset, flags);
     }
 
-    let target_path = link_info.as_ref().and_then(|info| {
-        info.resolved_path
-            .clone()
-            .or_else(|| info.local_base_path.clone())
-            .or_else(|| info.network_path.clone())
-            .or_else(|| info.common_path_suffix.clone())
-    });
-
-    let target_is_network = link_info
+    // `common_path_suffix` alone is a relative fragment, not a full target.
+    // Only use it when `parse_link_info` combined it with a base path.
+    let target_path = link_info
         .as_ref()
-        .is_some_and(|info| info.network_path.is_some())
-        || target_path.as_deref().is_some_and(looks_like_unc_path)
-        || relative_path.as_deref().is_some_and(looks_like_unc_path);
+        .and_then(|info| {
+            info.resolved_path
+                .clone()
+                .or_else(|| info.local_base_path.clone())
+                .or_else(|| info.network_path.clone())
+        })
+        .filter(|path| !path.is_empty());
+    let relative_path = relative_path.filter(|path| !path.is_empty());
 
     Some(ShellLinkSummary {
         target_path,
         file_attributes,
         relative_path,
-        target_is_network,
     })
 }
 
@@ -263,17 +308,17 @@ fn parse_common_network_relative_link(
     link_info_size: usize,
     relative_offset: usize,
 ) -> Option<NetworkLinkSummary> {
-    if relative_offset == 0 || relative_offset + 20 > link_info_size {
+    if relative_offset == 0 || relative_offset.checked_add(20)? > link_info_size {
         return None;
     }
     let start = link_info_start.checked_add(relative_offset)?;
     let size = read_u32(data, start).ok()? as usize;
-    if size < 20 || relative_offset + size > link_info_size {
+    if size < 20 || relative_offset.checked_add(size)? > link_info_size {
         return None;
     }
 
     let net_name_offset = read_u32(data, start + 8).ok()? as usize;
-    let net_name_unicode_offset = if net_name_offset > 0x14 {
+    let net_name_unicode_offset = if net_name_offset > 0x14 && size >= 24 {
         read_u32(data, start + 20).unwrap_or_default() as usize
     } else {
         0
@@ -343,7 +388,7 @@ fn read_lnk_string(data: &[u8], offset: usize, flags: u32) -> (Option<String>, u
             return (None, string_start);
         }
         (
-            Some(String::from_utf8_lossy(&data[string_start..string_end]).to_string()),
+            Some(decode_system_ansi(&data[string_start..string_end])),
             string_end,
         )
     }
@@ -354,7 +399,41 @@ fn read_c_string(data: &[u8], offset: usize) -> Option<String> {
         return None;
     }
     let end = data[offset..].iter().position(|byte| *byte == 0)? + offset;
-    Some(String::from_utf8_lossy(&data[offset..end]).to_string())
+    Some(decode_system_ansi(&data[offset..end]))
+}
+
+fn decode_system_ansi(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.len() > i32::MAX as usize {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+
+    // SAFETY: `bytes` is a valid slice and passing no output buffer asks for the
+    // required UTF-16 length.
+    let wide_len =
+        unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
+    if wide_len <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+
+    let mut wide = vec![0_u16; wide_len as usize];
+    // SAFETY: `wide` is writable and exactly as long as the length requested
+    // by the preceding call.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    wide.truncate(written as usize);
+    String::from_utf16_lossy(&wide)
 }
 
 fn read_utf16_z_string(data: &[u8], offset: usize) -> Option<String> {
@@ -419,6 +498,7 @@ fn looks_like_unc_path(value: &str) -> bool {
     value.starts_with("\\\\") || value.starts_with("//")
 }
 
+/// Returns whether `path` has a `.lnk` extension, ignoring ASCII case.
 pub(crate) fn is_lnk_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
