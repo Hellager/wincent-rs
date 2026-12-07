@@ -90,20 +90,20 @@ fn invoke_verb_on_self_current_sta(path: &str, verb: &str) -> WincentResult<()> 
     // Shell Folder interface for `path`, and the verb VARIANT lives until
     // InvokeVerb returns.
     unsafe {
-        let folder3: Folder3 = folder.cast().map_err(|e| {
-            WincentError::SystemError(format!("Failed to cast to Folder3 for {}: {}", path, e))
+        let folder3: Folder3 = folder.cast().map_err(|error| {
+            WincentError::operation_context(format!("Failed to cast to Folder3 for {path}"), error)
         })?;
 
-        let self_item = folder3.Self_().map_err(|e| {
-            WincentError::SystemError(format!("Failed to get Self for {}: {}", path, e))
+        let self_item = folder3.Self_().map_err(|error| {
+            WincentError::operation_context(format!("Failed to get Self for {path}"), error)
         })?;
 
         let verb_variant = VARIANT::from(verb);
-        self_item.InvokeVerb(&verb_variant).map_err(|e| {
-            WincentError::SystemError(format!(
-                "Failed to invoke verb '{}' on {}: {}",
-                verb, path, e
-            ))
+        self_item.InvokeVerb(&verb_variant).map_err(|error| {
+            WincentError::operation_context(
+                format!("Failed to invoke verb '{verb}' on {path}"),
+                error,
+            )
         })?;
     }
 
@@ -126,7 +126,10 @@ fn try_invoke_verb_on_frequent_folder_current_sta(path: &str, verb: &str) -> Win
     // the synchronous InvokeVerb call.
     unsafe {
         item.InvokeVerb(&verb_variant).map_err(|error| {
-            WincentError::SystemError(format!("Failed to invoke verb '{verb}' on {path}: {error}"))
+            WincentError::operation_context(
+                format!("Failed to invoke verb '{verb}' on {path}"),
+                error,
+            )
         })?;
     }
     Ok(true)
@@ -259,7 +262,9 @@ where
 ///
 /// - `AlreadyExists`: The folder is already pinned. Existing unpinned frequent
 ///   entries are allowed to proceed through the pin verb.
-/// - `SystemError`: COM operation failed (e.g., failed to open folder namespace, invoke verb)
+/// - [`WincentError::OperationContext`] wrapping
+///   [`WincentError::WindowsApi`]: a COM operation failed (for example,
+///   opening the folder namespace or invoking the verb).
 ///
 /// # See Also
 ///
@@ -414,7 +419,9 @@ pub(crate) fn add_recent_file_native(
 /// # Errors
 ///
 /// - [`WincentError::NotInQuickAccess`]: no matching file item was found.
-/// - [`WincentError::SystemError`]: Shell enumeration, item path, or verb invocation failed.
+/// - [`WincentError::OperationContext`] wrapping
+///   [`WincentError::WindowsApi`]: Shell enumeration, item path, or verb
+///   invocation failed.
 /// - [`WincentError::Timeout`]: the caller stopped waiting; the operation may
 ///   still complete later.
 ///
@@ -436,9 +443,10 @@ fn remove_recent_file_native(
                 unsafe { item.IsFolder() }
                     .map(|is_folder| !bool::from(is_folder))
                     .map_err(|error| {
-                        WincentError::SystemError(format!(
-                            "Failed to classify Shell item as file or folder: {error}"
-                        ))
+                        WincentError::operation_context(
+                            "Failed to classify Shell item as file or folder",
+                            error,
+                        )
                     })
             })?
             else {
@@ -453,9 +461,10 @@ fn remove_recent_file_native(
             // alive until InvokeVerb returns.
             unsafe {
                 item.InvokeVerb(&verb_variant).map_err(|error| {
-                    WincentError::SystemError(format!(
-                        "Failed to invoke 'remove' verb on {path}: {error}"
-                    ))
+                    WincentError::operation_context(
+                        format!("Failed to invoke 'remove' verb on {path}"),
+                        error,
+                    )
                 })?;
             }
             Ok(())
@@ -488,7 +497,8 @@ fn remove_recent_file_native(
 ///
 /// - [`WincentError::AlreadyExists`]: the folder is already pinned in persisted
 ///   DestList state.
-/// - [`WincentError::SystemError`] or [`WincentError::Timeout`]: native COM
+/// - [`WincentError::OperationContext`] wrapping
+///   [`WincentError::WindowsApi`], or [`WincentError::Timeout`]: native COM
 ///   failed or the caller stopped waiting.
 ///
 /// # See Also

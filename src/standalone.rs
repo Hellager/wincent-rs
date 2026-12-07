@@ -104,7 +104,9 @@ pub fn is_folder_pinned<P: AsRef<Path>>(path: P) -> WincentResult<bool> {
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
 /// [`WincentError::InvalidPath`] for an empty, non-Unicode, missing or non-file path,
 /// [`WincentError::AlreadyExists`] for a visible duplicate,
-/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying error.
+/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying
+/// error. [`WincentError::Timeout`] and [`WincentError::WorkerSaturated`] can
+/// leave the mutation outcome indeterminate; inspect state before retrying.
 pub fn add_to_recent_files<P: AsRef<Path>>(path: P, timeout: Duration) -> WincentResult<()> {
     mutate(
         path.as_ref(),
@@ -125,7 +127,9 @@ pub fn add_to_recent_files<P: AsRef<Path>>(path: P, timeout: Duration) -> Wincen
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
 /// [`WincentError::InvalidPath`] for an empty, non-Unicode, missing or non-directory path,
 /// [`WincentError::AlreadyExists`] when already pinned,
-/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying error.
+/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying
+/// error. [`WincentError::Timeout`] and [`WincentError::WorkerSaturated`] can
+/// leave the mutation outcome indeterminate; inspect state before retrying.
 pub fn pin_to_frequent_folders<P: AsRef<Path>>(path: P, timeout: Duration) -> WincentResult<()> {
     mutate(
         path.as_ref(),
@@ -144,7 +148,9 @@ pub fn pin_to_frequent_folders<P: AsRef<Path>>(path: P, timeout: Duration) -> Wi
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
 /// [`WincentError::InvalidPath`] for an empty, non-Unicode, missing or non-file path,
 /// [`WincentError::NotInQuickAccess`] when absent from the category query,
-/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying error.
+/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying
+/// error. [`WincentError::Timeout`] and [`WincentError::WorkerSaturated`] can
+/// leave the mutation outcome indeterminate; inspect state before retrying.
 pub fn remove_from_recent_files<P: AsRef<Path>>(path: P, timeout: Duration) -> WincentResult<()> {
     mutate(
         path.as_ref(),
@@ -164,7 +170,9 @@ pub fn remove_from_recent_files<P: AsRef<Path>>(path: P, timeout: Duration) -> W
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
 /// [`WincentError::InvalidPath`] for an empty, non-Unicode, missing or non-directory path,
 /// [`WincentError::NotInQuickAccess`] when absent from the category query,
-/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying error.
+/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying
+/// error. [`WincentError::Timeout`] and [`WincentError::WorkerSaturated`] can
+/// leave the mutation outcome indeterminate; inspect state before retrying.
 pub fn remove_from_frequent_folders<P: AsRef<Path>>(
     path: P,
     timeout: Duration,
@@ -300,8 +308,9 @@ pub fn refresh_quick_access(timeout: Duration) -> WincentResult<()> {
 /// # Errors
 ///
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
-/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying
-/// cleanup/refresh error.
+/// [`WincentError::QuickAccessLocked`] for a denied mutation,
+/// [`WincentError::PostEmptyRefresh`] when cleanup succeeded but the refresh
+/// failed, or an underlying cleanup/refresh error.
 pub fn empty_recent_files(timeout: Duration) -> WincentResult<()> {
     empty_category(QuickAccess::RecentFiles, timeout, &SystemQuickAccessBackend)
 }
@@ -316,8 +325,9 @@ pub fn empty_recent_files(timeout: Duration) -> WincentResult<()> {
 /// # Errors
 ///
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
-/// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying
-/// cleanup/refresh error.
+/// [`WincentError::QuickAccessLocked`] for a denied mutation,
+/// [`WincentError::PostEmptyRefresh`] when cleanup succeeded but the refresh
+/// failed, or an underlying cleanup/refresh error.
 pub fn empty_frequent_folders(timeout: Duration) -> WincentResult<()> {
     empty_category(
         QuickAccess::FrequentFolders,

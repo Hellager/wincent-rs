@@ -358,7 +358,7 @@ fn cmd_empty(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()>
     let qa_type = parse_category(&args[0], true)?;
 
     manager.empty_items(qa_type)?;
-    println!("cleared {}", category_name(qa_type));
+    println!("cleared {qa_type}");
     Ok(())
 }
 
@@ -414,15 +414,6 @@ fn parse_visibility_target(value: &str) -> WincentResult<VisibilityTarget> {
     }
 }
 
-fn category_name(qa_type: QuickAccess) -> &'static str {
-    match qa_type {
-        QuickAccess::RecentFiles => "Recent Files",
-        QuickAccess::FrequentFolders => "Frequent Folders",
-        QuickAccess::All => "All",
-        _ => "Unknown",
-    }
-}
-
 fn print_paths(label: &str, values: &[PathBuf]) {
     println!("{label}: {}", values.len());
     for value in values {
@@ -434,16 +425,16 @@ fn print_error(error: &WincentError) {
     eprintln!("error: {error}");
     match error {
         WincentError::InvalidPath(error) => {
-            eprintln!("invalid_path.reason: {}", error.reason_text());
+            eprintln!("invalid_path.reason: {}", error.reason());
             eprintln!("invalid_path.path: {:?}", error.path().map(Path::display));
         }
         WincentError::AlreadyExists { path, qa_type, .. } => {
             eprintln!("already_exists.path: {path}");
-            eprintln!("already_exists.qa_type: {qa_type:?}");
+            eprintln!("already_exists.qa_type: {qa_type}");
         }
         WincentError::NotInQuickAccess { path, qa_type, .. } => {
             eprintln!("not_in_quick_access.path: {path}");
-            eprintln!("not_in_quick_access.qa_type: {qa_type:?}");
+            eprintln!("not_in_quick_access.qa_type: {qa_type}");
         }
         WincentError::PartialEmpty {
             recent_files_cleared,

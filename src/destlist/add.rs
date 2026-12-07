@@ -508,29 +508,34 @@ fn create_destlist_shell_link(
                 // SAFETY: COM is initialized by run_on_sta_thread; CLSID and interface type are valid
                 // Shell Link identifiers and the returned object owns its COM reference.
                 let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|e| {
-                        WincentError::SystemError(format!("CoCreateInstance ShellLink failed: {e}"))
+                    .map_err(|error| {
+                        WincentError::operation_context("CoCreateInstance ShellLink failed", error)
                     })?;
                 let target_wide = wide(&target);
                 link.SetPath(PCWSTR::from_raw(target_wide.as_ptr()))
-                    .map_err(|e| {
-                        WincentError::SystemError(format!("IShellLinkW::SetPath failed: {e}"))
+                    .map_err(|error| {
+                        WincentError::operation_context("IShellLinkW::SetPath failed", error)
                     })?;
-                link.SetShowCmd(SW_SHOWNORMAL).map_err(|e| {
-                    WincentError::SystemError(format!("IShellLinkW::SetShowCmd failed: {e}"))
+                link.SetShowCmd(SW_SHOWNORMAL).map_err(|error| {
+                    WincentError::operation_context("IShellLinkW::SetShowCmd failed", error)
                 })?;
-                let data_list: IShellLinkDataList = link.cast().map_err(|e| {
-                    WincentError::SystemError(format!("IShellLinkDataList cast failed: {e}"))
+                let data_list: IShellLinkDataList = link.cast().map_err(|error| {
+                    WincentError::operation_context("IShellLinkDataList cast failed", error)
                 })?;
-                let flags = data_list
-                    .GetFlags()
-                    .map_err(|e| WincentError::SystemError(format!("GetFlags failed: {e}")))?;
+                let flags = data_list.GetFlags().map_err(|error| {
+                    WincentError::operation_context("IShellLinkDataList::GetFlags failed", error)
+                })?;
                 data_list
                     .SetFlags(flags | DESTLIST_LINK_FLAGS)
-                    .map_err(|e| WincentError::SystemError(format!("SetFlags failed: {e}")))?;
+                    .map_err(|error| {
+                        WincentError::operation_context(
+                            "IShellLinkDataList::SetFlags failed",
+                            error,
+                        )
+                    })?;
                 let store: windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore =
-                    link.cast().map_err(|e| {
-                        WincentError::SystemError(format!("IPropertyStore cast failed: {e}"))
+                    link.cast().map_err(|error| {
+                        WincentError::operation_context("IPropertyStore cast failed", error)
                     })?;
                 let value = PROPVARIANT {
                     Anonymous: PROPVARIANT_0 {
@@ -547,30 +552,32 @@ fn create_destlist_shell_link(
                 };
                 store
                     .SetValue(&PKEY_APP_USER_MODEL_IS_DEST_LIST_LINK, &value)
-                    .map_err(|e| {
-                        WincentError::SystemError(format!("IPropertyStore::SetValue failed: {e}"))
+                    .map_err(|error| {
+                        WincentError::operation_context("IPropertyStore::SetValue failed", error)
                     })?;
-                store.Commit().map_err(|e| {
-                    WincentError::SystemError(format!("IPropertyStore::Commit failed: {e}"))
+                store.Commit().map_err(|error| {
+                    WincentError::operation_context("IPropertyStore::Commit failed", error)
                 })?;
                 let stream: IStream =
                     CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL::default(), true)
-                        .map_err(|e| {
-                            WincentError::SystemError(format!("CreateStreamOnHGlobal failed: {e}"))
+                        .map_err(|error| {
+                            WincentError::operation_context("CreateStreamOnHGlobal failed", error)
                         })?;
-                let persist: IPersistStream = link.cast().map_err(|e| {
-                    WincentError::SystemError(format!("IPersistStream cast failed: {e}"))
+                let persist: IPersistStream = link.cast().map_err(|error| {
+                    WincentError::operation_context("IPersistStream cast failed", error)
                 })?;
-                persist.Save(&stream, true).map_err(|e| {
-                    WincentError::SystemError(format!("IPersistStream::Save failed: {e}"))
+                persist.Save(&stream, true).map_err(|error| {
+                    WincentError::operation_context("IPersistStream::Save failed", error)
                 })?;
-                stream
-                    .Seek(0, STREAM_SEEK_SET, None)
-                    .map_err(|e| WincentError::SystemError(format!("IStream::Seek failed: {e}")))?;
+                stream.Seek(0, STREAM_SEEK_SET, None).map_err(|error| {
+                    WincentError::operation_context("IStream::Seek failed", error)
+                })?;
                 let mut stat = std::mem::zeroed();
                 stream
                     .Stat(&mut stat, windows::Win32::System::Com::STATFLAG_NONAME)
-                    .map_err(|e| WincentError::SystemError(format!("IStream::Stat failed: {e}")))?;
+                    .map_err(|error| {
+                        WincentError::operation_context("IStream::Stat failed", error)
+                    })?;
                 let len = usize::try_from(stat.cbSize).map_err(|_| {
                     WincentError::DestListParse("Shell Link stream too large".to_string())
                 })?;
@@ -581,8 +588,9 @@ fn create_destlist_shell_link(
                     bytes.len() as u32,
                     Some(&mut read),
                 );
-                hr.ok()
-                    .map_err(|e| WincentError::SystemError(format!("IStream::Read failed: {e}")))?;
+                hr.ok().map_err(|error| {
+                    WincentError::operation_context("IStream::Read failed", error)
+                })?;
                 bytes.truncate(read as usize);
                 Ok(bytes)
             }
@@ -604,36 +612,43 @@ fn save_file_shell_link(
         move || unsafe {
             // SAFETY: COM is initialized by run_on_sta_thread and all PCWSTR buffers outlive calls.
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| {
-                    WincentError::SystemError(format!("CoCreateInstance ShellLink failed: {e}"))
+                .map_err(|error| {
+                    WincentError::operation_context("CoCreateInstance ShellLink failed", error)
                 })?;
             let target_wide = wide(&target);
             link.SetPath(PCWSTR::from_raw(target_wide.as_ptr()))
-                .map_err(|e| WincentError::SystemError(format!("SetPath failed: {e}")))?;
+                .map_err(|error| {
+                    WincentError::operation_context("IShellLinkW::SetPath failed", error)
+                })?;
             if !working_directory.is_empty() {
                 let dir_wide = wide(&working_directory);
                 link.SetWorkingDirectory(PCWSTR::from_raw(dir_wide.as_ptr()))
-                    .map_err(|e| {
-                        WincentError::SystemError(format!("SetWorkingDirectory failed: {e}"))
+                    .map_err(|error| {
+                        WincentError::operation_context(
+                            "IShellLinkW::SetWorkingDirectory failed",
+                            error,
+                        )
                     })?;
             }
-            let data_list: IShellLinkDataList = link.cast().map_err(|e| {
-                WincentError::SystemError(format!("IShellLinkDataList cast failed: {e}"))
+            let data_list: IShellLinkDataList = link.cast().map_err(|error| {
+                WincentError::operation_context("IShellLinkDataList cast failed", error)
             })?;
-            let flags = data_list
-                .GetFlags()
-                .map_err(|e| WincentError::SystemError(format!("GetFlags failed: {e}")))?;
+            let flags = data_list.GetFlags().map_err(|error| {
+                WincentError::operation_context("IShellLinkDataList::GetFlags failed", error)
+            })?;
             data_list
                 .SetFlags(flags | RECENT_LINK_FLAGS)
-                .map_err(|e| WincentError::SystemError(format!("SetFlags failed: {e}")))?;
-            let persist: IPersistFile = link
-                .cast()
-                .map_err(|e| WincentError::SystemError(format!("IPersistFile cast failed: {e}")))?;
+                .map_err(|error| {
+                    WincentError::operation_context("IShellLinkDataList::SetFlags failed", error)
+                })?;
+            let persist: IPersistFile = link.cast().map_err(|error| {
+                WincentError::operation_context("IPersistFile cast failed", error)
+            })?;
             let path_wide = wide(&link_path.to_string_lossy());
             persist
                 .Save(PCWSTR::from_raw(path_wide.as_ptr()), true)
-                .map_err(|e| {
-                    WincentError::SystemError(format!("IPersistFile::Save failed: {e}"))
+                .map_err(|error| {
+                    WincentError::operation_context("IPersistFile::Save failed", error)
                 })?;
             Ok(())
         },

@@ -1,10 +1,75 @@
-//! Error types returned by Windows Quick Access operations.
+//! Error types returned by wincent operations.
+//!
+//! [`WincentError`] is `#[non_exhaustive]`; downstream matches must include a
+//! wildcard arm. [`Display`](std::fmt::Display) output is intended for humans
+//! and is not a stable parsing format. Match the enum variants and fields when
+//! behavior depends on the failure category.
+//!
+//! # Error categories
+//!
+//! - Input errors: [`WincentError::InvalidPath`],
+//!   [`WincentError::InvalidArgument`], [`WincentError::AlreadyExists`], and
+//!   [`WincentError::NotInQuickAccess`].
+//! - System errors: [`WincentError::Io`], [`WincentError::WindowsApi`],
+//!   [`WincentError::SystemError`], [`WincentError::OperationContext`], and
+//!   [`WincentError::ComApartmentMismatch`].
+//! - Lifecycle errors: [`WincentError::Timeout`],
+//!   [`WincentError::WorkerSaturated`], and the Quick Access lock errors.
+//! - Aggregate errors: [`WincentError::MultipleErrors`],
+//!   [`WincentError::PartialEmpty`], and [`WincentError::PostEmptyRefresh`].
+//! - `DestList` errors: [`WincentError::DestListParse`],
+//!   [`WincentError::DestListConcurrentModification`],
+//!   [`WincentError::DestListPostCommit`], and
+//!   [`WincentError::DestListUnsupportedVersion`].
+//!
+//! # Indeterminate outcomes
+//!
+//! For Shell and COM mutations, [`WincentError::Timeout`] and
+//! [`WincentError::WorkerSaturated`] can mean the operation was started and may
+//! still complete later. Inspect the resulting state before retrying.
+//!
+//! # Examples
+//!
+//! ```rust
+//! use wincent::error::{InvalidPathError, WincentError};
+//!
+//! let error = WincentError::InvalidPath(InvalidPathError::new(
+//!     "C:\\missing.txt",
+//!     "Path does not exist",
+//! ));
+//!
+//! match error {
+//!     WincentError::InvalidPath(details) => {
+//!         assert_eq!(details.reason(), "Path does not exist");
+//!     }
+//!     WincentError::Timeout(message) => println!("still running: {message}"),
+//!     _ => {}
+//! }
+//! ```
 
-use crate::QuickAccess;
+use crate::{QuickAccess, QuickAccessLockTarget};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// Structured invalid path details.
+/// Structured details for [`WincentError::InvalidPath`].
+///
+/// The path is optional because some validation failures only have a reason.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::path::Path;
+/// use wincent::error::InvalidPathError;
+///
+/// let error = InvalidPathError::new("C:\\missing.txt", "Path does not exist");
+/// assert_eq!(error.path(), Some(Path::new("C:\\missing.txt")));
+/// assert_eq!(error.reason(), "Path does not exist");
+/// assert_eq!(error.to_string(), "Path does not exist: C:\\missing.txt");
+///
+/// let reason_only = InvalidPathError::without_path("Empty path provided");
+/// assert!(reason_only.path().is_none());
+/// assert_eq!(reason_only.to_string(), "Empty path provided");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidPathError {
     path: Option<PathBuf>,
@@ -14,7 +79,7 @@ pub struct InvalidPathError {
 impl InvalidPathError {
     /// Creates an invalid path error with a path and reason.
     #[must_use]
-    pub fn new<P: Into<PathBuf>, S: Into<String>>(path: P, reason: S) -> Self {
+    pub fn new(path: impl Into<PathBuf>, reason: impl Into<String>) -> Self {
         Self {
             path: Some(path.into()),
             reason: reason.into(),
@@ -23,7 +88,7 @@ impl InvalidPathError {
 
     /// Creates an invalid path error with only a reason.
     #[must_use]
-    pub fn reason<S: Into<String>>(reason: S) -> Self {
+    pub fn without_path(reason: impl Into<String>) -> Self {
         Self {
             path: None,
             reason: reason.into(),
@@ -38,7 +103,7 @@ impl InvalidPathError {
 
     /// Returns the reason the path is invalid.
     #[must_use]
-    pub fn reason_text(&self) -> &str {
+    pub fn reason(&self) -> &str {
         &self.reason
     }
 }
@@ -52,12 +117,18 @@ impl std::fmt::Display for InvalidPathError {
     }
 }
 
+impl std::error::Error for InvalidPathError {}
+
 /// Error type returned by wincent operations.
+///
+/// This enum is `#[non_exhaustive]`; always include a wildcard arm when
+/// matching. Several struct variants are also `#[non_exhaustive]` so fields can
+/// be added without breaking downstream matches.
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum WincentError {
     /// Filesystem or process I/O failed.
-    #[error("IO error: {0}")]
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
     /// UTF-8 decoding failed.
@@ -68,7 +139,7 @@ pub enum WincentError {
     #[error("Invalid path: {0}")]
     InvalidPath(InvalidPathError),
 
-    /// A function argument is outside the supported range.
+    /// A function argument or requested option is invalid.
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
 
@@ -76,21 +147,35 @@ pub enum WincentError {
     #[error("Operation not supported: {0}")]
     UnsupportedOperation(String),
 
-    /// A non-I/O system operation failed.
+    /// A non-I/O system or internal operation failed without a more specific
+    /// structured error.
     #[error("System error: {0}")]
     SystemError(String),
+
+    /// A higher-level operation failed and wrapped a lower-level error.
+    #[error("{context}: {source}")]
+    #[non_exhaustive]
+    OperationContext {
+        /// Description of the operation that failed.
+        context: String,
+        /// Underlying failure.
+        #[source]
+        source: Box<WincentError>,
+    },
 
     /// Fixed-size array conversion failed while parsing binary data.
     #[error("Array conversion error: {0}")]
     ArrayConversion(#[from] std::array::TryFromSliceError),
 
-    /// A numeric Quick Access category value is unknown.
-    #[error("Unknown quick access type: {0}")]
-    UnknownQuickAccessType(u32),
-
-    /// A Windows API call returned a failing HRESULT or status code.
-    #[error("Windows API error: {0}")]
-    WindowsApi(i32),
+    /// A Windows API call returned a failing HRESULT.
+    #[error("Windows API error: HRESULT 0x{code:08X}: {message}")]
+    #[non_exhaustive]
+    WindowsApi {
+        /// Raw failing HRESULT value.
+        code: i32,
+        /// Windows-provided or HRESULT-derived error message.
+        message: String,
+    },
 
     /// An operation exceeded its caller-provided wait timeout.
     ///
@@ -109,12 +194,12 @@ pub enum WincentError {
     #[error("Shell COM worker capacity is exhausted")]
     WorkerSaturated,
 
-    /// A cooperating Quick Access lock denies mutation of this category.
-    #[error("Quick Access category is locked: {qa_type:?}")]
+    /// A cooperating Quick Access lock denies mutation of this target.
+    #[error("Quick Access category is locked: {target}")]
     #[non_exhaustive]
     QuickAccessLocked {
-        /// Category whose mutation was refused.
-        qa_type: crate::lock::QuickAccessLockTarget,
+        /// Lock target whose mutation was refused.
+        target: QuickAccessLockTarget,
     },
 
     /// This manager already has an outstanding Quick Access lock.
@@ -126,7 +211,11 @@ pub enum WincentError {
     ManagerNotLocked,
 
     /// Multiple independent cleanup steps failed.
-    #[error("multiple errors: {first}; {second}")]
+    ///
+    /// This variant has no single [`std::error::Error::source`]; inspect both
+    /// fields instead.
+    #[error("Multiple errors: {first}; {second}")]
+    #[non_exhaustive]
     MultipleErrors {
         /// Error from the first failed cleanup step.
         first: Box<WincentError>,
@@ -134,9 +223,14 @@ pub enum WincentError {
         second: Box<WincentError>,
     },
 
-    /// A clear operation completed some categories before a later category failed.
+    /// A multi-category clear did not complete.
+    ///
+    /// Both flags can be `false` when every requested category failed. For
+    /// Frequent Folders, `frequent_folders_cleared == true` is intentionally
+    /// coarse-grained: the user-visited jump list was cleared, but pinned-folder
+    /// cleanup may still have failed and be reported by `source`.
     #[error(
-        "Quick Access clear partially succeeded (recent_files_cleared: {recent_files_cleared}, frequent_folders_cleared: {frequent_folders_cleared}): {source}"
+        "Quick Access clear incomplete (recent_files_cleared: {recent_files_cleared}, frequent_folders_cleared: {frequent_folders_cleared}): {source}"
     )]
     #[non_exhaustive]
     PartialEmpty {
@@ -153,8 +247,20 @@ pub enum WincentError {
         source: Box<WincentError>,
     },
 
+    /// Quick Access cleanup succeeded, but the follow-up Explorer refresh failed.
+    ///
+    /// The destructive cleanup has already completed. Do not repeat it merely
+    /// because this error was returned.
+    #[error("Quick Access clear succeeded but refresh failed: {source}")]
+    #[non_exhaustive]
+    PostEmptyRefresh {
+        /// Refresh failure.
+        #[source]
+        source: Box<WincentError>,
+    },
+
     /// The item is already present in the requested Quick Access category.
-    #[error("Item already exists in {qa_type:?}: {path}")]
+    #[error("Item already exists in {qa_type}: {path}")]
     #[non_exhaustive]
     AlreadyExists {
         /// Path that was already present.
@@ -164,7 +270,7 @@ pub enum WincentError {
     },
 
     /// The item is not present in the requested Quick Access category.
-    #[error("Item not found in {qa_type:?}: {path}")]
+    #[error("Item not found in {qa_type}: {path}")]
     #[non_exhaustive]
     NotInQuickAccess {
         /// Path that was not found.
@@ -177,38 +283,61 @@ pub enum WincentError {
     #[error("COM apartment model mismatch: {0}")]
     ComApartmentMismatch(String),
 
-    /// A DestList or Compound File Binary parse operation failed.
-    #[error("DestList parse error: {0}")]
+    /// A `DestList` or Compound File Binary operation failed during parsing,
+    /// validation, or serialization.
+    #[error("DestList error: {0}")]
     DestListParse(String),
 
-    /// The backing file changed after a direct DestList mutation took its snapshot.
+    /// The backing file changed after a direct `DestList` mutation took its snapshot.
     #[error("DestList backing file changed during direct mutation: {0}")]
     DestListConcurrentModification(PathBuf),
 
-    /// DestList bytes were committed, but a required Recent-link side effect failed.
+    /// `DestList` bytes were committed, but a required side effect failed.
+    ///
+    /// The backing file remains committed even when this error is returned.
     #[error("DestList commit succeeded but post-commit step `{step}` failed: {source}")]
+    #[non_exhaustive]
     DestListPostCommit {
         /// Post-commit step that failed.
+        ///
+        /// This is a diagnostic label. Do not rely on its exact value for
+        /// programmatic control flow; match `source` instead.
         step: &'static str,
         /// Underlying failure.
         #[source]
         source: Box<WincentError>,
     },
 
-    /// The DestList file uses a version that this parser does not support.
+    /// The `DestList` file uses a version that this parser does not support.
+    ///
+    /// Persisted versions 4 and 6 are supported. Version 0 represents an
+    /// uninitialized stream and is handled separately.
     #[error("Unsupported DestList version: {0}")]
     DestListUnsupportedVersion(u32),
 }
 
 impl From<windows::core::Error> for WincentError {
     fn from(err: windows::core::Error) -> Self {
-        WincentError::WindowsApi(err.code().0)
+        Self::WindowsApi {
+            code: err.code().0,
+            message: err.message(),
+        }
     }
 }
 
 impl WincentError {
-    pub(crate) fn invalid_path_reason(reason: impl Into<String>) -> Self {
-        Self::InvalidPath(InvalidPathError::reason(reason))
+    pub(crate) fn operation_context(
+        context: impl Into<String>,
+        source: impl Into<WincentError>,
+    ) -> Self {
+        Self::OperationContext {
+            context: context.into(),
+            source: Box::new(source.into()),
+        }
+    }
+
+    pub(crate) fn invalid_path_without_path(reason: impl Into<String>) -> Self {
+        Self::InvalidPath(InvalidPathError::without_path(reason))
     }
 
     pub(crate) fn invalid_path(path: impl Into<PathBuf>, reason: impl Into<String>) -> Self {
@@ -228,6 +357,19 @@ impl WincentError {
             qa_type,
         }
     }
+
+    /// Returns `true` when a partial clear made user-visible progress.
+    #[must_use]
+    pub const fn clear_made_progress(&self) -> bool {
+        match self {
+            Self::PartialEmpty {
+                recent_files_cleared,
+                frequent_folders_cleared,
+                ..
+            } => *recent_files_cleared || *frequent_folders_cleared,
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -236,25 +378,48 @@ mod tests {
     use crate::WincentResult;
     use std::io::{Error, ErrorKind};
 
+    fn assert_error<T: std::error::Error>() {}
+
     #[test]
-    fn test_error_conversions() {
+    fn error_conversions_preserve_variants() {
         let io_error = Error::new(ErrorKind::NotFound, "file not found");
         let wincent_error = WincentError::from(io_error);
         assert!(matches!(wincent_error, WincentError::Io(_)));
 
-        let invalid_path = WincentError::invalid_path("test/path", "test path");
-        assert!(format!("{}", invalid_path).contains("test/path"));
+        let utf8_error = String::from_utf8(vec![0xff]).unwrap_err();
+        assert!(matches!(
+            WincentError::from(utf8_error),
+            WincentError::Utf8(_)
+        ));
     }
 
     #[test]
-    fn test_result_type() {
+    fn invalid_path_error_exposes_path_and_reason() {
+        assert_error::<InvalidPathError>();
+
+        let error = InvalidPathError::new("test/path", "Path does not exist");
+        assert_eq!(error.path(), Some(Path::new("test/path")));
+        assert_eq!(error.reason(), "Path does not exist");
+        assert_eq!(error.to_string(), "Path does not exist: test/path");
+
+        let reason_only = InvalidPathError::without_path("Empty path provided");
+        assert!(reason_only.path().is_none());
+        assert_eq!(reason_only.reason(), "Empty path provided");
+        assert_eq!(reason_only.to_string(), "Empty path provided");
+    }
+
+    #[test]
+    fn result_alias_accepts_ok_and_err() {
         let success: WincentResult<()> = Ok(());
         assert!(success.is_ok());
 
         let failure: WincentResult<()> =
             Err(WincentError::InvalidArgument("missing value".to_string()));
         assert!(failure.is_err());
+    }
 
+    #[test]
+    fn partial_empty_reports_flags_and_source() {
         let partial_empty = WincentError::PartialEmpty {
             recent_files_cleared: true,
             frequent_folders_cleared: false,
@@ -262,9 +427,84 @@ mod tests {
                 "failed to clear pinned folders".into(),
             )),
         };
-        let rendered = format!("{}", partial_empty);
+        let rendered = partial_empty.to_string();
+        assert!(rendered.contains("clear incomplete"));
         assert!(rendered.contains("recent_files_cleared: true"));
         assert!(rendered.contains("frequent_folders_cleared: false"));
         assert!(rendered.contains("failed to clear pinned folders"));
+        assert!(partial_empty.clear_made_progress());
+        assert!(std::error::Error::source(&partial_empty).is_some());
+
+        let total_failure = WincentError::PartialEmpty {
+            recent_files_cleared: false,
+            frequent_folders_cleared: false,
+            source: Box::new(WincentError::SystemError("all failed".into())),
+        };
+        assert!(!total_failure.clear_made_progress());
+    }
+
+    #[test]
+    fn multiple_errors_reports_both_causes() {
+        let error = WincentError::MultipleErrors {
+            first: Box::new(WincentError::SystemError("recent failed".into())),
+            second: Box::new(WincentError::SystemError("frequent failed".into())),
+        };
+        let rendered = error.to_string();
+        assert!(rendered.starts_with("Multiple errors:"));
+        assert!(rendered.contains("recent failed"));
+        assert!(rendered.contains("frequent failed"));
+    }
+
+    #[test]
+    fn quick_access_error_messages_use_display_names() {
+        let already_exists = WincentError::AlreadyExists {
+            path: "C:\\Work\\report.docx".to_string(),
+            qa_type: QuickAccess::RecentFiles,
+        };
+        assert_eq!(
+            already_exists.to_string(),
+            "Item already exists in Recent Files: C:\\Work\\report.docx"
+        );
+
+        let locked = WincentError::QuickAccessLocked {
+            target: QuickAccessLockTarget::FrequentFolders,
+        };
+        assert_eq!(
+            locked.to_string(),
+            "Quick Access category is locked: Frequent Folders"
+        );
+    }
+
+    #[test]
+    fn windows_api_display_uses_hex_hresult() {
+        let error = WincentError::WindowsApi {
+            code: -2_147_024_891,
+            message: "Access is denied.".to_string(),
+        };
+        let rendered = error.to_string();
+        assert!(rendered.contains("0x80070005"));
+        assert!(rendered.contains("Access is denied."));
+    }
+
+    #[test]
+    fn post_empty_refresh_preserves_source() {
+        let error = WincentError::PostEmptyRefresh {
+            source: Box::new(WincentError::SystemError("refresh failed".into())),
+        };
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(error.to_string().contains("clear succeeded"));
+    }
+
+    #[test]
+    fn operation_context_preserves_source() {
+        let error = WincentError::operation_context(
+            "Failed to open Shell namespace",
+            WincentError::WindowsApi {
+                code: -2_147_024_891,
+                message: "Access is denied.".to_string(),
+            },
+        );
+        assert!(error.to_string().contains("Failed to open Shell namespace"));
+        assert!(std::error::Error::source(&error).is_some());
     }
 }

@@ -59,7 +59,13 @@ pub(crate) fn empty_items_with_backend(
     let result = backend.clear_items(qa_type, timeout);
 
     match refresh_policy_for_result(&result) {
-        Some(RefreshPolicy::PropagateFailure) => backend.refresh(timeout)?,
+        Some(RefreshPolicy::PropagateFailure) => {
+            if let Err(source) = backend.refresh(timeout) {
+                return Err(WincentError::PostEmptyRefresh {
+                    source: Box::new(source),
+                });
+            }
+        }
         Some(RefreshPolicy::BestEffort) => {
             // Preserve the cleanup failure while still trying to show any
             // successfully cleared category in Explorer.
@@ -363,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_recent_files_propagates_refresh_failure() {
+    fn empty_recent_files_reports_refresh_failure_after_clear() {
         let backend =
             FakeEmptyBackend::new(Vec::new()).with_refresh_explorer_error("refresh failed");
 
@@ -373,7 +379,8 @@ mod tests {
 
         assert!(matches!(
             error,
-            WincentError::SystemError(message) if message == "refresh failed"
+            WincentError::PostEmptyRefresh { source }
+                if matches!(*source, WincentError::SystemError(ref message) if message == "refresh failed")
         ));
         assert_eq!(
             backend.calls(),

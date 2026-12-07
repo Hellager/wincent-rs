@@ -327,7 +327,7 @@ mod tests {
         wait_for_idle_workers();
         // Tests that errors from the closure are properly propagated
         let result: WincentResult<()> = run_on_sta_thread(
-            || Err(WincentError::invalid_path_reason("test")),
+            || Err(WincentError::invalid_path_without_path("test")),
             std::time::Duration::from_secs(10),
         );
         assert!(matches!(result, Err(WincentError::InvalidPath(_))));

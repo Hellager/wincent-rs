@@ -102,7 +102,7 @@ pub mod status;
 
 /// Convenient re-exports for common Quick Access operations.
 pub mod prelude {
-    pub use crate::error::WincentError;
+    pub use crate::error::{InvalidPathError, WincentError};
     pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
     pub use crate::manager::{QuickAccessManager, QuickAccessManagerBuilder};
     pub use crate::standalone::{
@@ -126,7 +126,7 @@ pub mod prelude {
     };
 }
 
-use crate::error::WincentError;
+pub use crate::error::{InvalidPathError, WincentError};
 
 pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
 pub use crate::standalone::{
@@ -147,6 +147,24 @@ pub enum QuickAccess {
     RecentFiles,
     /// Both Recent Files and Frequent Folders.
     All,
+}
+
+impl QuickAccess {
+    /// Returns the user-facing name of this category.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FrequentFolders => "Frequent Folders",
+            Self::RecentFiles => "Recent Files",
+            Self::All => "All",
+        }
+    }
+}
+
+impl std::fmt::Display for QuickAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Result type used by wincent APIs.

@@ -235,7 +235,9 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
-    /// or validation, Shell Link serialization, concurrency, or I/O errors.
+    /// validation, Shell Link serialization, concurrency, or I/O errors.
+    /// After the Recent Files commit succeeds, a Frequent Folders commit failure
+    /// is reported as [`WincentError::DestListPostCommit`].
     pub fn add_recent_file<P: AsRef<Path>>(&self, path: P) -> WincentResult<DestListEntry> {
         let path = path_to_shell_string(path.as_ref())?;
         let mut edit = self.edit(QuickAccess::RecentFiles)?;
@@ -343,7 +345,9 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns validation, concurrency, link-cleanup, or I/O errors.
+    /// Returns validation, concurrency, link-cleanup, or I/O errors. A
+    /// post-commit side effect or verification failure is reported as
+    /// [`WincentError::DestListPostCommit`].
     pub fn empty_entries(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
         self.empty_items_with_cleanup(qa_type, false)
     }
@@ -358,7 +362,9 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns validation, concurrency, link-cleanup, or I/O errors.
+    /// Returns validation, concurrency, link-cleanup, or I/O errors. A
+    /// post-commit side effect or verification failure is reported as
+    /// [`WincentError::DestListPostCommit`].
     pub fn empty_entries_with_broad_link_cleanup(
         &self,
         qa_type: QuickAccess,

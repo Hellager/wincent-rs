@@ -359,10 +359,10 @@ pub(super) fn replace_file_atomically(
             )
         }
         .map_err(|error| {
-            WincentError::SystemError(format!(
-                "failed to atomically replace {}: {error}",
-                path.display()
-            ))
+            WincentError::operation_context(
+                format!("failed to atomically replace {}", path.display()),
+                error,
+            )
         })
     })();
 

@@ -28,7 +28,7 @@ fn item_path(item: &FolderItem) -> WincentResult<Option<String>> {
     // SAFETY: Callers pass a live FolderItem interface obtained from Shell COM;
     // Path returns a COM BSTR copied into an owned Rust String before returning.
     let path = unsafe { item.Path() }.map_err(|error| {
-        WincentError::SystemError(format!("Failed to read Shell item path: {error}"))
+        WincentError::operation_context("Failed to read Shell item path", error)
     })?;
     let value = path.to_string();
     if value.trim().is_empty() {
@@ -44,7 +44,7 @@ fn folder_items(folder: &Folder) -> WincentResult<FolderItems> {
     // by the caller's STA worker.
     unsafe {
         folder.Items().map_err(|error| {
-            WincentError::SystemError(format!("Failed to enumerate Quick Access items: {error}"))
+            WincentError::operation_context("Failed to enumerate Quick Access items", error)
         })
     }
 }
@@ -52,9 +52,9 @@ fn folder_items(folder: &Folder) -> WincentResult<FolderItems> {
 fn items_count(items: &FolderItems) -> WincentResult<i32> {
     // SAFETY: `items` is a live FolderItems collection on the current STA thread.
     unsafe {
-        items.Count().map_err(|error| {
-            WincentError::SystemError(format!("Failed to get item count: {error}"))
-        })
+        items
+            .Count()
+            .map_err(|error| WincentError::operation_context("Failed to get item count", error))
     }
 }
 
@@ -64,7 +64,7 @@ fn item_at(items: &FolderItems, index: i32) -> WincentResult<FolderItem> {
     // until Item returns.
     unsafe {
         items.Item(&index_variant).map_err(|error| {
-            WincentError::SystemError(format!("Failed to read Shell item {index}: {error}"))
+            WincentError::operation_context(format!("Failed to read Shell item {index}"), error)
         })
     }
 }
@@ -129,9 +129,7 @@ fn shell_dispatch() -> WincentResult<IShellDispatch> {
     // interface pointer managed by the windows crate wrapper.
     unsafe {
         CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER).map_err(
-            |error| {
-                WincentError::SystemError(format!("Failed to create Shell COM object: {error}"))
-            },
+            |error| WincentError::operation_context("Failed to create Shell COM object", error),
         )
     }
 }
@@ -145,9 +143,10 @@ pub(crate) fn shell_folder(namespace: &str) -> WincentResult<Folder> {
     // contains a namespace string that lives until NameSpace returns.
     unsafe {
         shell.NameSpace(&variant).map_err(|error| {
-            WincentError::SystemError(format!(
-                "Failed to open shell namespace {namespace}: {error}"
-            ))
+            WincentError::operation_context(
+                format!("Failed to open shell namespace {namespace}"),
+                error,
+            )
         })
     }
 }

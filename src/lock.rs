@@ -49,6 +49,24 @@ pub enum QuickAccessLockTarget {
     All,
 }
 
+impl QuickAccessLockTarget {
+    /// Returns the user-facing name of this lock target.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecentFiles => "Recent Files",
+            Self::FrequentFolders => "Frequent Folders",
+            Self::All => "All",
+        }
+    }
+}
+
+impl std::fmt::Display for QuickAccessLockTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl From<QuickAccess> for QuickAccessLockTarget {
     fn from(value: QuickAccess) -> Self {
         match value {
@@ -186,16 +204,19 @@ impl MutationPermit {
                 if error.code() == windows::Win32::Foundation::ERROR_SHARING_VIOLATION.into() {
                     if exclusive {
                         WincentError::SystemError(format!(
-                            "Quick Access category {category:?} is already locked or has an active mutation"
+                            "Quick Access category {category} is already locked or has an active mutation"
                         ))
                     } else {
-                        WincentError::QuickAccessLocked { qa_type: category }
+                        WincentError::QuickAccessLocked { target: category }
                     }
                 } else {
-                    WincentError::SystemError(format!(
-                        "Failed to open Quick Access admission file '{}': {error}",
-                        path.display()
-                    ))
+                    WincentError::operation_context(
+                        format!(
+                            "Failed to open Quick Access admission file '{}'",
+                            path.display()
+                        ),
+                        error,
+                    )
                 }
             })?;
             gates.push(Self { handle });
@@ -317,8 +338,8 @@ impl LockedFile {
                 None,
             )
         }
-        .map_err(|err| {
-            WincentError::SystemError(format!("Failed to lock '{}': {err}", path.display()))
+        .map_err(|error| {
+            WincentError::operation_context(format!("Failed to lock '{}'", path.display()), error)
         })?;
 
         Ok(Self { handle })

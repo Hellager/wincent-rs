@@ -91,28 +91,38 @@ impl DirectWriteGuard {
         let mutex_handle =
             unsafe { CreateMutexW(None, false, PCWSTR::from_raw(wide_name.as_ptr())) }.map_err(
                 |error| {
-                    WincentError::SystemError(format!(
-                        "failed to create direct DestList mutex for {}: {error}",
-                        path.display()
-                    ))
+                    WincentError::operation_context(
+                        format!(
+                            "failed to create direct DestList mutex for {}",
+                            path.display()
+                        ),
+                        error,
+                    )
                 },
             )?;
 
         // SAFETY: mutex_handle is a live waitable mutex handle owned by this function.
         let wait_result = unsafe { WaitForSingleObject(mutex_handle, INFINITE) };
         if wait_result != WAIT_OBJECT_0 && wait_result != WAIT_ABANDONED {
+            // Capture the thread error before CloseHandle can overwrite it.
+            let wait_error = (wait_result == WAIT_FAILED).then(windows::core::Error::from_thread);
             // SAFETY: mutex_handle is live and has not been transferred or closed.
             unsafe {
                 let _ = CloseHandle(mutex_handle);
             }
-            let detail = if wait_result == WAIT_FAILED {
-                windows::core::Error::from_thread().to_string()
-            } else {
-                format!("unexpected wait result 0x{:08x}", wait_result.0)
-            };
+            if let Some(error) = wait_error {
+                return Err(WincentError::operation_context(
+                    format!(
+                        "failed to acquire direct DestList mutex for {}",
+                        path.display()
+                    ),
+                    error,
+                ));
+            }
             return Err(WincentError::SystemError(format!(
-                "failed to acquire direct DestList mutex for {}: {detail}",
-                path.display()
+                "failed to acquire direct DestList mutex for {}: unexpected wait result 0x{:08x}",
+                path.display(),
+                wait_result.0
             )));
         }
 
@@ -339,7 +349,7 @@ fn current_process_identity() -> WincentResult<ProcessIdentity> {
     // closed and is used only for the duration of GetProcessTimes.
     let handle = unsafe { GetCurrentProcess() };
     let creation_time = process_creation_time(handle).map_err(|error| {
-        WincentError::SystemError(format!("failed to query current process identity: {error}"))
+        WincentError::operation_context("failed to query current process identity", error)
     })?;
     Ok(ProcessIdentity {
         pid: std::process::id(),
@@ -388,7 +398,7 @@ fn process_creation_time(handle: HANDLE) -> windows::core::Result<u64> {
 }
 
 fn cleanup_io_error(action: &str, path: &Path, error: std::io::Error) -> WincentError {
-    WincentError::SystemError(format!("failed to {action} {}: {error}", path.display()))
+    WincentError::operation_context(format!("failed to {action} {}", path.display()), error)
 }
 
 impl Drop for DirectWriteGuard {
@@ -435,9 +445,7 @@ fn file_identity(file: &File) -> WincentResult<FileIdentity> {
     // SAFETY: as_raw_handle returns the live handle borrowed from file. info points to writable,
     // properly aligned storage and remains valid for the duration of the call.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(
-        |error| {
-            WincentError::SystemError(format!("failed to read DestList file identity: {error}"))
-        },
+        |error| WincentError::operation_context("failed to read DestList file identity", error),
     )?;
     Ok(FileIdentity {
         volume_serial_number: info.dwVolumeSerialNumber,

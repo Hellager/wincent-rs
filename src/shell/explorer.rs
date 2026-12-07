@@ -80,12 +80,12 @@ fn shell_windows_with_count() -> WincentResult<(IShellWindows, i32)> {
     let shell_windows: IShellWindows = unsafe {
         CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
     }
-    .map_err(|e| WincentError::SystemError(format!("Failed to create ShellWindows: {}", e)))?;
+    .map_err(|error| WincentError::operation_context("Failed to create ShellWindows", error))?;
 
     // SAFETY: `shell_windows` came from a successful CoCreateInstance call and
     // remains alive for the duration of the Count call.
     let count = unsafe { shell_windows.Count() }
-        .map_err(|e| WincentError::SystemError(format!("Failed to get window count: {}", e)))?;
+        .map_err(|error| WincentError::operation_context("Failed to get window count", error))?;
 
     Ok((shell_windows, count))
 }
@@ -201,25 +201,25 @@ fn browser_location_path(web_browser: &IWebBrowser2) -> String {
 }
 
 fn refresh_shell_view(dispatch: &IDispatch) -> WincentResult<()> {
-    let service_provider: IServiceProvider = dispatch.cast().map_err(|e| {
-        WincentError::SystemError(format!(
-            "Failed to cast Explorer dispatch to IServiceProvider: {}",
-            e
-        ))
+    let service_provider: IServiceProvider = dispatch.cast().map_err(|error| {
+        WincentError::operation_context(
+            "Failed to cast Explorer dispatch to IServiceProvider",
+            error,
+        )
     })?;
     // SAFETY: QueryService is called on the IServiceProvider interface obtained
     // from the Explorer dispatch and returns the active top-level Shell browser.
     let browser: IShellBrowser = unsafe {
         service_provider
             .QueryService(&SID_STopLevelBrowser)
-            .map_err(|e| {
-                WincentError::SystemError(format!("Failed to query top-level Shell browser: {}", e))
+            .map_err(|error| {
+                WincentError::operation_context("Failed to query top-level Shell browser", error)
             })?
     };
     // SAFETY: `browser` is a live IShellBrowser returned by QueryService.
     let view = unsafe {
-        browser.QueryActiveShellView().map_err(|e| {
-            WincentError::SystemError(format!("Failed to query active Shell view: {}", e))
+        browser.QueryActiveShellView().map_err(|error| {
+            WincentError::operation_context("Failed to query active Shell view", error)
         })?
     };
 
@@ -227,7 +227,7 @@ fn refresh_shell_view(dispatch: &IDispatch) -> WincentResult<()> {
     // valid for this immediate Refresh call.
     unsafe {
         view.Refresh()
-            .map_err(|e| WincentError::SystemError(format!("Failed to refresh Shell view: {}", e)))
+            .map_err(|error| WincentError::operation_context("Failed to refresh Shell view", error))
     }
 }
 

@@ -436,6 +436,10 @@ impl QuickAccessManager {
     /// [`WincentError::QuickAccessLocked`] when a cooperating lock denies the
     /// mutation; or the underlying operation error.
     ///
+    /// [`WincentError::Timeout`] and [`WincentError::WorkerSaturated`] can
+    /// leave the mutation outcome indeterminate. Inspect the resulting state
+    /// before retrying.
+    ///
     /// # Examples
     ///
     /// ```rust,no_run
@@ -474,6 +478,10 @@ impl QuickAccessManager {
     /// [`WincentError::NotInQuickAccess`] if Frequent Folders metadata does not contain
     /// the item; [`WincentError::QuickAccessLocked`] when a cooperating lock
     /// denies the mutation; or an underlying Shell/COM error.
+    ///
+    /// [`WincentError::Timeout`] and [`WincentError::WorkerSaturated`] can
+    /// leave the mutation outcome indeterminate. Inspect the resulting state
+    /// before retrying.
     ///
     /// # Examples
     ///
@@ -652,6 +660,12 @@ impl QuickAccessManager {
     /// partial progress from a complete failure. Returns
     /// [`WincentError::QuickAccessLocked`] before clearing either category
     /// when a cooperating lock denies the request.
+    ///
+    /// When cleanup succeeds but the follow-up Explorer refresh fails, returns
+    /// [`WincentError::PostEmptyRefresh`]; the destructive cleanup has already
+    /// completed in that case. [`WincentError::Timeout`] and
+    /// [`WincentError::WorkerSaturated`] can also leave individual steps
+    /// indeterminate.
     ///
     /// The configured timeout bounds native Recent Files work and Explorer
     /// refreshes. Frequent Folders filesystem cleanup is synchronous and is
@@ -1286,7 +1300,9 @@ mod tests {
     #[test]
     fn add_item_path_type_error_skips_membership_preflight() {
         let backend = Arc::new(FakeBackend::default());
-        backend.fail_path_type_with(WincentError::invalid_path_reason("Path is not a directory"));
+        backend.fail_path_type_with(WincentError::invalid_path_without_path(
+            "Path is not a directory",
+        ));
         let manager =
             QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend.clone());
 

@@ -55,7 +55,7 @@ const EMPTY_PATH_REASON: &str = "Empty path provided";
 /// representable as UTF-8.
 pub(crate) fn path_to_shell_string(path: &Path) -> WincentResult<String> {
     if path.as_os_str().is_empty() {
-        return Err(WincentError::invalid_path_reason(EMPTY_PATH_REASON));
+        return Err(WincentError::invalid_path_without_path(EMPTY_PATH_REASON));
     }
 
     path.to_str()
@@ -226,7 +226,7 @@ where
     F: FnOnce(&Path) -> io::Result<Option<PathType>>,
 {
     if path.is_empty() {
-        return Err(WincentError::invalid_path_reason(EMPTY_PATH_REASON));
+        return Err(WincentError::invalid_path_without_path(EMPTY_PATH_REASON));
     }
 
     let path_type = probe(Path::new(path)).map_err(|error| match error.kind() {

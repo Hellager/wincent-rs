@@ -25,6 +25,18 @@
 - Path comparison caches are reused across lock cleanup, status lookup, DestList
   loops, and Shell item scans. UNC paths skip canonicalization to avoid blocking
   on unavailable network shares.
+- `WincentError::WindowsApi` now preserves the failing HRESULT and its Windows
+  message, displays the HRESULT in hexadecimal, and is used through the new
+  `OperationContext` wrapper for Shell/COM failures instead of losing the code
+  in a formatted `SystemError`.
+- `InvalidPathError` now implements `std::error::Error`; `reason()` is the
+  reason accessor and the reason-only constructor is `without_path()`.
+- `QuickAccess` and `QuickAccessLockTarget` now implement `Display` and expose
+  `as_str()`, so error messages use user-facing category names instead of
+  `Debug` names.
+- `PartialEmpty` now reports an incomplete clear rather than claiming partial
+  success when both categories failed, and exposes `clear_made_progress()`.
+- `MultipleErrors` and `DestListPostCommit` are now `#[non_exhaustive]`.
 
 ### Fixed
 - Invalid file-name and NUL-containing paths are reported as
@@ -37,12 +49,17 @@
   the misleading "still contains" error.
 - Shell item path read failures are no longer collapsed into
   `NotInQuickAccess` without an underlying error.
+- A successful Quick Access clear followed by a failed Explorer refresh now
+  returns `WincentError::PostEmptyRefresh`, so callers can tell that the
+  destructive cleanup already completed.
 
 ### Removed
 - `VisibilityTarget::All`; use the precise `RecentFiles`, `FrequentFolders`,
   or `StartRecommended` targets instead.
 - `QuickAccessStatus::is_visible`; use `lists().is_some()` or inspect the
   individual status slots instead.
+- `WincentError::UnknownQuickAccessType`; no public API produces a numeric
+  Quick Access category.
 
 ## [0.3.4-alpha.4] - 2026-11-24
 
