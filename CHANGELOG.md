@@ -16,9 +16,9 @@
 - `WincentError::WorkerSaturated` also covers post-mutation verification
   capacity failures; that case leaves the mutation outcome indeterminate.
 - Path matching now normalizes separators, duplicate separators, and `.`
-  components lexically, uses an ASCII case-insensitive fast path, and defers
-  non-ASCII case handling to canonicalization. Explorer-style UI deduplication
-  retains full Unicode lowercase behavior.
+  components lexically, uses an ASCII case-insensitive fast path, and compares
+  other case variants with Windows ordinal rules even for missing or UNC paths.
+  Explorer-style UI deduplication retains full Unicode lowercase behavior.
 - Direct DestList add, update, remove, and membership APIs now share the
   canonicalizing comparison cache; empty and non-Unicode paths return
   `WincentError::InvalidPath` consistently.

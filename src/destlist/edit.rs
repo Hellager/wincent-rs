@@ -523,6 +523,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remove_missing_entry_with_non_ascii_case_variant() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let backing = directory.path().join("recent.automaticDestinations-ms");
+        let stored = "Z:\\WincentMissing\\CAF\u{00c9}.txt";
+        fs::write(&backing, build_test_cfb_with_paths(&[stored]))?;
+
+        let manager = DestListManager::new();
+        let mut edit = DestListEditSession::open_at(
+            &manager,
+            backing,
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+        )?;
+        let removed = edit.remove_entry("z:/wincentmissing/caf\u{00e9}.txt")?;
+
+        assert_eq!(removed.path(), stored);
+        assert!(edit.items()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn add_recent_file_detects_canonical_duplicate_alias() -> WincentResult<()> {
         let directory = tempfile::tempdir()?;
         let nested = directory.path().join("nested");

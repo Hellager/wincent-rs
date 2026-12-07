@@ -9,12 +9,12 @@
 //! applies the same lexical normalization but uses full Unicode lowercase for
 //! Explorer-style display deduplication.
 //!
-//! [`PathComparisonCache::paths_equal`] first compares those lightweight forms.
-//! If they differ, it canonicalizes both paths when possible so symlinks,
-//! junctions, short names, and non-ASCII case variants of existing paths
-//! resolve to the same path.
-//! Canonicalization failures fall back to the lightweight form. UNC paths are
-//! not canonicalized to avoid blocking on unavailable network shares.
+//! [`PathComparisonCache::paths_equal`] first compares those lightweight forms,
+//! then applies Windows ordinal case-insensitive comparison. If they differ, it
+//! canonicalizes both paths when possible so symlinks, junctions, and short
+//! names resolve to the same path. Canonicalization failures fall back to
+//! ordinal comparison. UNC paths are not canonicalized to avoid blocking on
+//! unavailable network shares.
 //!
 //! ## Limitations
 //!
@@ -22,8 +22,8 @@
 //!   non-Unicode OS paths instead of silently replacing them. DestList parsing
 //!   still decodes stored UTF-16 paths lossily, so exact non-Unicode matching
 //!   against persisted entries is not guaranteed.
-//! - The lightweight matching fast path folds ASCII case only. Non-ASCII case
-//!   variants match only when canonicalization succeeds.
+//! - The lightweight matching fast path folds ASCII case only. Other case
+//!   variants use Windows ordinal comparison without accessing the filesystem.
 //! - UI deduplication uses full Unicode lowercase for Explorer compatibility;
 //!   it is not used for destructive matching because full case folding can
 //!   conflate distinct compatibility characters.
@@ -41,6 +41,7 @@ use crate::{WincentResult, error::WincentError};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
 const EMPTY_PATH_REASON: &str = "Empty path provided";
 
@@ -77,11 +78,25 @@ fn normalize_path_lexically(path: &str) -> String {
 /// components, and lowercases ASCII letters. Root prefixes such as `C:\`, UNC
 /// shares, and `\\?\` verbatim roots are preserved. `..` components are not
 /// resolved; canonicalization handles them when the path exists. Non-ASCII
-/// case variants are not folded here, so destructive matching should combine
-/// this with canonicalization.
+/// case variants are not folded here; use [`normalized_paths_equal`] when
+/// comparing normalized paths.
 #[must_use]
 pub(crate) fn normalize_path_lightweight(path: &str) -> String {
     normalize_path_lexically(path).to_ascii_lowercase()
+}
+
+/// Compares lexically normalized paths using Windows' non-linguistic case rules.
+pub(crate) fn normalized_paths_equal(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.is_ascii() && right.is_ascii() {
+        return false;
+    }
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+    // SAFETY: Both UTF-16 slices remain valid for the synchronous comparison.
+    unsafe { CompareStringOrdinal(&left, &right, true) == CSTR_EQUAL }
 }
 
 /// Normalizes a path for Explorer-style UI deduplication.
@@ -143,13 +158,16 @@ impl PathComparisonCache {
     {
         let left_key = normalize_path_lightweight(left);
         let right_key = normalize_path_lightweight(right);
-        if left_key == right_key {
+        if normalized_paths_equal(&left_key, &right_key) {
             return true;
         }
 
         self.ensure_normalized(&left_key, left, &canonicalize);
         self.ensure_normalized(&right_key, right, &canonicalize);
-        self.normalized_paths[&left_key] == self.normalized_paths[&right_key]
+        normalized_paths_equal(
+            &self.normalized_paths[&left_key],
+            &self.normalized_paths[&right_key],
+        )
     }
 
     fn ensure_normalized<F>(&mut self, key: &str, path: &str, canonicalize: &F)
@@ -417,8 +435,23 @@ mod tests {
     }
 
     #[test]
+    fn missing_non_ascii_paths_compare_without_canonicalization() {
+        let mut cache = PathComparisonCache::default();
+        assert!(cache.paths_equal_with(
+            "Z:\\Missing\\CAF\u{00c9}.txt",
+            "z:/missing/caf\u{00e9}.txt",
+            |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+        ));
+    }
+
+    #[test]
     fn comparison_does_not_canonicalize_network_paths() {
         let mut cache = PathComparisonCache::default();
+        assert!(cache.paths_equal_with(
+            "\\\\offline\\share\\CAF\u{00c9}.txt",
+            "//offline/share/caf\u{00e9}.txt",
+            |_| panic!("UNC path must not be canonicalized"),
+        ));
         assert!(!cache.paths_equal_with(
             "\\\\offline\\share\\one.txt",
             "\\\\offline\\share\\two.txt",

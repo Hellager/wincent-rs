@@ -6,11 +6,11 @@
 //! the ID list are treated as unresolved and are left untouched by target-based
 //! cleanup.
 //!
-//! Target-based deletion compares Windows paths with ASCII case-insensitive,
-//! slash-insensitive lightweight semantics and only canonicalizes paths when
-//! the lightweight comparison misses. Non-ASCII case variants of existing
-//! paths resolve through canonicalization. UNC targets are never canonicalized,
-//! though other targets may still be probed by canonicalization on a miss.
+//! Target-based deletion normalizes paths lexically and compares them with
+//! Windows ordinal case-insensitive rules before canonicalizing on a miss.
+//! This also matches non-ASCII case variants for missing and UNC targets.
+//! UNC targets are never canonicalized, though other targets may still be
+//! probed by canonicalization on a miss.
 //!
 //! By-kind deletion classifies links from the Shell Link header directory
 //! attribute. It intentionally removes every recognizable link of that kind,
@@ -27,7 +27,7 @@ mod shell_link;
 use crate::WincentResult;
 use crate::destlist::DestListKind;
 use crate::error::WincentError;
-use crate::path::normalize_path_lightweight;
+use crate::path::{normalize_path_lightweight, normalized_paths_equal};
 use crate::windows::get_windows_recent_folder;
 #[cfg(test)]
 use shell_link::{
@@ -126,7 +126,10 @@ pub(crate) fn find_windows_recent_links_for_target(target: &str) -> WincentResul
             continue;
         };
 
-        if normalize_path_lightweight(&resolved_target) == normalized_target {
+        if normalized_paths_equal(
+            &normalize_path_lightweight(&resolved_target),
+            &normalized_target,
+        ) {
             matches.push(lnk_path);
         }
     }
@@ -197,7 +200,12 @@ impl<'a> TargetMatcher<'a> {
 
     fn matches_with(&self, target: &str, canonicalize: impl Fn(&str) -> String) -> bool {
         let normalized = normalize_path_lightweight(target);
-        if self.raw.contains(&normalized) {
+        if self.raw.contains(&normalized)
+            || self
+                .raw
+                .iter()
+                .any(|candidate| normalized_paths_equal(candidate, &normalized))
+        {
             return true;
         }
         if self.raw.is_empty() || normalized.starts_with("\\\\") {
@@ -210,7 +218,14 @@ impl<'a> TargetMatcher<'a> {
                 .map(|path| canonicalize(path))
                 .collect()
         });
-        !canonical.is_empty() && canonical.contains(&canonicalize(target))
+        if canonical.is_empty() {
+            return false;
+        }
+        let target = canonicalize(target);
+        canonical.contains(&target)
+            || canonical
+                .iter()
+                .any(|candidate| normalized_paths_equal(candidate, &target))
     }
 }
 
@@ -312,6 +327,34 @@ mod tests {
         assert!(!matcher.matches_with("C:\\Unrelated.txt", |_| {
             panic!("UNC path must not be canonicalized")
         }));
+    }
+
+    #[test]
+    fn target_matcher_matches_non_ascii_unc_without_canonicalization() {
+        let targets = vec!["\\\\offline\\share\\CAF\u{00c9}.txt".to_string()];
+        let matcher = TargetMatcher::new(&targets);
+        assert!(
+            matcher.matches_with("//offline/share/caf\u{00e9}.txt", |_| {
+                panic!("UNC path must not be canonicalized")
+            })
+        );
+    }
+
+    #[test]
+    fn target_cleanup_deletes_non_ascii_unc_case_variant() -> WincentResult<()> {
+        let recent_folder = tempfile::tempdir()?;
+        let link = recent_folder.path().join("report.lnk");
+        fs::write(&link, b"link")?;
+
+        let deleted = delete_recent_links_for_targets_in(
+            recent_folder.path(),
+            &["\\\\offline\\share\\CAF\u{00c9}.txt".to_string()],
+            |_| Ok(Some("//offline/share/caf\u{00e9}.txt".to_string())),
+        )?;
+
+        assert_eq!(deleted, vec![link.clone()]);
+        assert!(!link.exists());
+        Ok(())
     }
 
     #[test]

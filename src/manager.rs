@@ -263,10 +263,10 @@ impl QuickAccessManager {
     /// Checks whether Quick Access contains the given path.
     ///
     /// This is exact **path** membership using Windows matching semantics.
-    /// ASCII case, separators, duplicate separators, and `.` components are
+    /// Case, separators, duplicate separators, and `.` components are
     /// normalized. Paths are canonicalized when possible, so symlinks,
-    /// junctions, short names, and non-ASCII case variants of existing paths
-    /// also match. Canonicalization failures fall back to the lightweight form.
+    /// junctions, and short names also match. Missing and UNC paths use
+    /// Windows ordinal case-insensitive comparison without filesystem access.
     /// It is not a substring search; use
     /// [`QuickAccessManager::contains_keyword`] for keyword matching.
     ///

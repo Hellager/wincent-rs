@@ -57,7 +57,7 @@ fn main() -> WincentResult<()> {
         println!("  {}", path.display());
     }
 
-    // 精确成员检查（ASCII 不区分大小写；路径存在时优先规范化）。
+    // 精确成员检查（按 Windows 规则不区分大小写；路径存在时优先规范化）。
     let exists = manager.contains_path("C:\\Projects\\report.docx", QuickAccess::RecentFiles)?;
     println!("report.docx 在最近文件中：{exists}");
 
