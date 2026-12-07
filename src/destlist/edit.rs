@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::WincentError;
-use crate::path::{
+use crate::platform::path::{
     PathComparisonCache, normalize_path_for_ui_dedupe, normalize_path_lightweight,
     path_to_shell_string,
 };

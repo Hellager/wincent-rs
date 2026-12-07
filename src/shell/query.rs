@@ -3,7 +3,7 @@
 //! All functions in this module require COM to be initialized on the current
 //! thread and must run on one of the STA workers in [`super::thread`].
 
-use crate::path::PathComparisonCache;
+use crate::platform::path::PathComparisonCache;
 use crate::{WincentResult, error::WincentError};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;

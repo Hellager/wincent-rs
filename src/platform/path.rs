@@ -1,4 +1,4 @@
-//! Windows path conversion, validation, and comparison helpers.
+//! Windows path conversion, validation, and comparison helpers used across the crate.
 //!
 //! ## Comparison semantics
 //!

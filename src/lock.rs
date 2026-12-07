@@ -7,9 +7,9 @@
 //! Windows may still create Recent-folder `.lnk` shortcuts during the lock.
 
 use crate::error::WincentError;
-use crate::path::PathComparisonCache;
+use crate::platform::path::PathComparisonCache;
+use crate::platform::windows::{get_windows_recent_folder, os_str_to_wide_null};
 use crate::recent_links::recent_lnk_paths;
-use crate::windows::{get_windows_recent_folder, os_str_to_wide_null};
 use crate::{QuickAccess, WincentResult};
 use std::fs;
 use std::io;

@@ -36,7 +36,7 @@ use crate::destlist::FrequentFolderPinStatus;
 use crate::empty;
 use crate::error::WincentError;
 use crate::lock::{QuickAccessLock, UnlockReport};
-use crate::path::{PathComparisonCache, PathType, path_to_shell_string};
+use crate::platform::path::{PathComparisonCache, PathType, path_to_shell_string};
 use crate::shell::thread::validate_timeout;
 use crate::{QuickAccess, WincentResult};
 use std::fmt;

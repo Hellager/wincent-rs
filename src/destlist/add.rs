@@ -21,10 +21,10 @@ use crate::destlist::parser::{
     AutomaticDestinations, DestListEntry, DestListKind, parse_bytes_with_kind,
 };
 use crate::error::WincentError;
-use crate::path::PathComparisonCache;
+use crate::platform::path::PathComparisonCache;
+use crate::platform::windows::get_windows_recent_folder;
 use crate::recent_links::resolve_lnk_target;
 use crate::shell::thread::run_on_sta_thread;
-use crate::windows::get_windows_recent_folder;
 use crate::{QuickAccess, WincentResult};
 
 const DEST_LIST_HEADER_LEN: usize = 0x20;

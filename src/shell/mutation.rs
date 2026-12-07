@@ -570,7 +570,7 @@ pub(crate) fn remove_pinned_frequent_folder_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::path::PathComparisonCache;
+    use crate::platform::path::PathComparisonCache;
     use std::cell::{Cell, RefCell};
 
     #[test]

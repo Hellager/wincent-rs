@@ -70,11 +70,10 @@ mod empty;
 pub mod error;
 mod lock;
 pub mod manager;
-mod path;
+mod platform;
 mod recent_links;
 mod shell;
 pub mod standalone;
-mod windows;
 
 #[cfg(test)]
 extern crate self as wincent;

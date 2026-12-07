@@ -7,7 +7,7 @@ use crate::{
     empty,
     error::WincentError,
     lock::{QuickAccessLock, QuickAccessLockTarget, UnlockReport},
-    path::{PathComparisonCache, path_to_shell_string},
+    platform::path::{PathComparisonCache, path_to_shell_string},
     status::QuickAccessStatus,
 };
 use std::fmt;
@@ -735,8 +735,8 @@ impl QuickAccessManager {
     fn resolve_path_category(&self, path: &str) -> WincentResult<QuickAccess> {
         let path_type = self.backend.path_type(path)?;
         match path_type {
-            crate::path::PathType::File => Ok(QuickAccess::RecentFiles),
-            crate::path::PathType::Directory => Ok(QuickAccess::FrequentFolders),
+            crate::platform::path::PathType::File => Ok(QuickAccess::RecentFiles),
+            crate::platform::path::PathType::Directory => Ok(QuickAccess::FrequentFolders),
         }
     }
 
@@ -915,14 +915,14 @@ mod tests {
     }
 
     impl crate::backend::QuickAccessBackend for FakeBackend {
-        fn path_type(&self, path: &str) -> WincentResult<crate::path::PathType> {
+        fn path_type(&self, path: &str) -> WincentResult<crate::platform::path::PathType> {
             if let Some(error) = self.path_type_error.lock().unwrap().take() {
                 return Err(error);
             }
             if Path::new(path).extension().is_some() {
-                Ok(crate::path::PathType::File)
+                Ok(crate::platform::path::PathType::File)
             } else {
-                Ok(crate::path::PathType::Directory)
+                Ok(crate::platform::path::PathType::Directory)
             }
         }
 

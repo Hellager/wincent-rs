@@ -43,7 +43,7 @@ use crate::destlist::{
     AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry,
     frequent_folders_dest_path, parse_file_if_exists, recent_files_dest_path,
 };
-use crate::path::PathComparisonCache;
+use crate::platform::path::PathComparisonCache;
 use crate::{QuickAccess, WincentResult};
 
 /// Position and pin state in a UI-visible Frequent Folders query result.

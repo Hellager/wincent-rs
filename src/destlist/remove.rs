@@ -13,7 +13,7 @@ use windows::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFile
 use windows::core::PCWSTR;
 
 use crate::error::WincentError;
-use crate::path::PathComparisonCache;
+use crate::platform::path::PathComparisonCache;
 use crate::{QuickAccess, WincentResult};
 
 use super::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};

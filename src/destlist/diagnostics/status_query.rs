@@ -114,7 +114,8 @@ impl Checks {
 }
 
 fn same_path(left: &str, right: &str) -> bool {
-    crate::path::normalize_path_lightweight(left) == crate::path::normalize_path_lightweight(right)
+    crate::platform::path::normalize_path_lightweight(left)
+        == crate::platform::path::normalize_path_lightweight(right)
 }
 
 fn measure<F: FnMut()>(iterations: usize, mut body: F) -> Option<Stats> {

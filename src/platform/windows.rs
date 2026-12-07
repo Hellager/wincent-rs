@@ -1,4 +1,4 @@
-//! Windows platform information and known-folder helpers.
+//! Windows version information and known-folder helpers.
 //!
 //! Kernel version information is read with `RtlGetVersion`, avoiding the
 //! application-manifest compatibility behavior of `GetVersionExW`. Optional

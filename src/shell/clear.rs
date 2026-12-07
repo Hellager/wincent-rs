@@ -14,7 +14,7 @@ use crate::{
     destlist::{frequent_folders_dest_path, parse_file_if_exists},
     error::WincentError,
     lock::MutationPermit,
-    path::normalize_path_for_comparison_with,
+    platform::path::normalize_path_for_comparison_with,
     recent_links,
 };
 use std::{collections::HashSet, io::ErrorKind, path::Path, time::Duration};

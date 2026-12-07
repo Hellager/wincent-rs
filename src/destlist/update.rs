@@ -3,7 +3,7 @@
 use crate::destlist::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};
 use crate::destlist::{DestListItemUpdate, DestListPosition};
 use crate::error::WincentError;
-use crate::path::PathComparisonCache;
+use crate::platform::path::PathComparisonCache;
 use crate::{QuickAccess, WincentResult};
 use std::io::{Cursor, Write};
 

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::WincentResult;
 use crate::error::WincentError;
-use crate::path::{PathComparisonCache, normalize_path_for_ui_dedupe};
-use crate::windows::get_windows_recent_folder;
+use crate::platform::path::{PathComparisonCache, normalize_path_for_ui_dedupe};
+use crate::platform::windows::get_windows_recent_folder;
 
 use super::cfb::{CompoundFile, decode_utf16_lossy, read_i32, read_u16, read_u32, read_u64};
 

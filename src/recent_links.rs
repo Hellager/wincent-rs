@@ -27,8 +27,8 @@ mod shell_link;
 use crate::WincentResult;
 use crate::destlist::DestListKind;
 use crate::error::WincentError;
-use crate::path::{normalize_path_lightweight, normalized_paths_equal};
-use crate::windows::get_windows_recent_folder;
+use crate::platform::path::{normalize_path_lightweight, normalized_paths_equal};
+use crate::platform::windows::get_windows_recent_folder;
 #[cfg(test)]
 use shell_link::{
     COMMON_NETWORK_RELATIVE_LINK_AND_PATH_SUFFIX, HAS_LINK_INFO, HAS_LINK_TARGET_ID_LIST, HAS_NAME,
@@ -230,7 +230,7 @@ impl<'a> TargetMatcher<'a> {
 }
 
 fn normalized_canonical_path(path: &str) -> String {
-    crate::path::normalize_path_for_comparison_with(path, |value| value.canonicalize())
+    crate::platform::path::normalize_path_for_comparison_with(path, |value| value.canonicalize())
 }
 
 fn sorted_lnk_file_paths(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Vec<PathBuf> {

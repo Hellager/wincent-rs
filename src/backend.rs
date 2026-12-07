@@ -5,7 +5,7 @@ use crate::{
         parse_file_if_exists, recent_files_dest_path,
     },
     lock::{MutationPermit, QuickAccessLockTarget},
-    path::{PathType, normalize_path_for_ui_dedupe},
+    platform::path::{PathType, normalize_path_for_ui_dedupe},
     shell::{
         clear,
         mutation::{
@@ -27,7 +27,7 @@ use std::time::Duration;
 /// mutation methods.
 pub(crate) trait QuickAccessBackend: Send + Sync {
     fn path_type(&self, path: &str) -> WincentResult<PathType> {
-        crate::path::detect_path_type(path)
+        crate::platform::path::detect_path_type(path)
     }
 
     fn get_items(&self, qa_type: QuickAccess, timeout: Duration) -> WincentResult<Vec<String>>;
