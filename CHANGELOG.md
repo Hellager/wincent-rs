@@ -3,6 +3,22 @@
 ### Changed
 - `QuickAccessManager::item_status` now applies the same Folder Options
   hidden/protected-item filtering as `item_paths`.
+- Path matching now normalizes separators, duplicate separators, and `.`
+  components lexically, uses an ASCII case-insensitive fast path, and defers
+  non-ASCII case handling to canonicalization. Explorer-style UI deduplication
+  retains full Unicode lowercase behavior.
+- Direct DestList add, update, remove, and membership APIs now share the
+  canonicalizing comparison cache; empty and non-Unicode paths return
+  `WincentError::InvalidPath` consistently.
+- Path comparison caches are reused across lock cleanup, status lookup, DestList
+  loops, and Shell item scans. UNC paths skip canonicalization to avoid blocking
+  on unavailable network shares.
+
+### Fixed
+- Invalid file-name and NUL-containing paths are reported as
+  `WincentError::InvalidPath` instead of `WincentError::Io`.
+- Path conversion rejects non-Unicode OS paths with `WincentError::InvalidPath`
+  instead of silently replacing invalid sequences.
 
 ### Removed
 - `VisibilityTarget::All`; use the precise `RecentFiles`, `FrequentFolders`,

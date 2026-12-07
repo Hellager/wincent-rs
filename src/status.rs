@@ -43,7 +43,7 @@ use crate::destlist::{
     AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry,
     frequent_folders_dest_path, parse_file_if_exists, recent_files_dest_path,
 };
-use crate::path::paths_equal;
+use crate::path::PathComparisonCache;
 use crate::{QuickAccess, WincentResult};
 
 /// Position and pin state in a UI-visible Frequent Folders query result.
@@ -194,10 +194,19 @@ pub(crate) fn frequent_visible(
 }
 
 /// Returns the position of `path` inside a visible entry list.
+#[cfg(test)]
 pub(crate) fn locate(entries: &[DestListEntry], path: &str) -> Option<usize> {
+    locate_with(entries, path, &mut PathComparisonCache::default())
+}
+
+fn locate_with(
+    entries: &[DestListEntry],
+    path: &str,
+    path_comparisons: &mut PathComparisonCache,
+) -> Option<usize> {
     entries
         .iter()
-        .position(|entry| paths_equal(entry.path(), path))
+        .position(|entry| path_comparisons.paths_equal(entry.path(), path))
 }
 
 /// Evaluates both lists from already parsed backing files.
@@ -208,15 +217,17 @@ pub(crate) fn status_for_parsed(
     show_hidden_items: bool,
     show_super_hidden_items: bool,
 ) -> QuickAccessStatus {
+    let mut path_comparisons = PathComparisonCache::default();
     let recent_position = recent.and_then(|dest| {
-        locate(
+        locate_with(
             &recent_visible(dest, show_hidden_items, show_super_hidden_items),
             path,
+            &mut path_comparisons,
         )
     });
     let frequent_slot = frequent.and_then(|dest| {
         let visible = frequent_visible(dest, show_hidden_items, show_super_hidden_items);
-        let position = locate(&visible, path)?;
+        let position = locate_with(&visible, path, &mut path_comparisons)?;
         Some(FrequentFolderSlot::new(
             position,
             visible[position].is_pinned(),

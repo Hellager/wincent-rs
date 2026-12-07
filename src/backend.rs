@@ -5,7 +5,7 @@ use crate::{
         parse_file_if_exists, recent_files_dest_path,
     },
     lock::{MutationPermit, QuickAccessLockTarget},
-    path::{PathComparisonCache, PathType},
+    path::{PathType, normalize_path_for_ui_dedupe},
     shell::{
         clear,
         mutation::{
@@ -15,6 +15,7 @@ use crate::{
         },
     },
 };
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// Owns system mutation admission for every backend mutation operation.
@@ -120,13 +121,13 @@ pub(crate) fn ui_visible_items(qa_type: QuickAccess) -> WincentResult<Vec<String
         QuickAccess::All => {
             let recent = ui_visible_items(QuickAccess::RecentFiles)?;
             let frequent = ui_visible_items(QuickAccess::FrequentFolders)?;
+            let mut seen: HashSet<String> = recent
+                .iter()
+                .map(|path| normalize_path_for_ui_dedupe(path))
+                .collect();
             let mut merged = recent;
-            let mut path_comparisons = PathComparisonCache::default();
             for path in frequent {
-                if !merged
-                    .iter()
-                    .any(|existing| path_comparisons.paths_equal(existing, &path))
-                {
+                if seen.insert(normalize_path_for_ui_dedupe(&path)) {
                     merged.push(path);
                 }
             }

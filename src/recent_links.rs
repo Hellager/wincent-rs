@@ -6,10 +6,11 @@
 //! the ID list are treated as unresolved and are left untouched by target-based
 //! cleanup.
 //!
-//! Target-based deletion compares Windows paths with case-insensitive,
-//! slash-insensitive semantics and only canonicalizes paths when the
-//! lightweight comparison misses. UNC targets are never canonicalized, though
-//! other targets may still be probed by canonicalization on a miss.
+//! Target-based deletion compares Windows paths with ASCII case-insensitive,
+//! slash-insensitive lightweight semantics and only canonicalizes paths when
+//! the lightweight comparison misses. Non-ASCII case variants of existing
+//! paths resolve through canonicalization. UNC targets are never canonicalized,
+//! though other targets may still be probed by canonicalization on a miss.
 //!
 //! By-kind deletion classifies links from the Shell Link header directory
 //! attribute. It intentionally removes every recognizable link of that kind,
@@ -214,11 +215,7 @@ impl<'a> TargetMatcher<'a> {
 }
 
 fn normalized_canonical_path(path: &str) -> String {
-    let normalized = Path::new(path).canonicalize().map_or_else(
-        |_| path.to_string(),
-        |value| value.to_string_lossy().into_owned(),
-    );
-    normalize_path_lightweight(&normalized)
+    crate::path::normalize_path_for_comparison_with(path, |value| value.canonicalize())
 }
 
 fn sorted_lnk_file_paths(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Vec<PathBuf> {

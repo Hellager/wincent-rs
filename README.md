@@ -57,7 +57,7 @@ fn main() -> WincentResult<()> {
         println!("  {}", path.display());
     }
 
-    // Check exact membership (Windows path semantics: case-insensitive).
+    // Check exact membership (ASCII case-insensitive; canonicalized when possible).
     let exists = manager.contains_path("C:\\Projects\\report.docx", QuickAccess::RecentFiles)?;
     println!("report.docx in Recent Files: {exists}");
 

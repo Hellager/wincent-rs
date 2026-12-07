@@ -113,16 +113,8 @@ impl Checks {
     }
 }
 
-fn normalize(path: &str) -> String {
-    let mut value = path.to_lowercase().replace('/', "\\");
-    if value.len() > 3 && value.ends_with('\\') {
-        value.pop();
-    }
-    value
-}
-
 fn same_path(left: &str, right: &str) -> bool {
-    normalize(left) == normalize(right)
+    crate::path::normalize_path_lightweight(left) == crate::path::normalize_path_lightweight(right)
 }
 
 fn measure<F: FnMut()>(iterations: usize, mut body: F) -> Option<Stats> {

@@ -21,7 +21,7 @@ use crate::destlist::parser::{
     AutomaticDestinations, DestListEntry, DestListKind, parse_bytes_with_kind,
 };
 use crate::error::WincentError;
-use crate::path::{normalize_path_lightweight, paths_equal};
+use crate::path::PathComparisonCache;
 use crate::recent_links::resolve_lnk_target;
 use crate::shell::thread::run_on_sta_thread;
 use crate::windows::get_windows_recent_folder;
@@ -81,21 +81,24 @@ pub(super) fn rewrite_add_bytes(
         ));
     }
     if qa_type == QuickAccess::RecentFiles && !target.is_file() {
-        return Err(WincentError::invalid_path(target_path, "Not a valid file"));
+        return Err(WincentError::invalid_path(
+            target_path,
+            "Expected a file path",
+        ));
     }
     if qa_type == QuickAccess::FrequentFolders && !target.is_dir() {
         return Err(WincentError::invalid_path(
             target_path,
-            "Not a valid directory",
+            "Expected a directory path",
         ));
     }
 
     let parsed = parse_bytes_with_kind(original.clone(), kind)?;
     super::validation::validate_editor_input(&parsed, kind)?;
-    let target_key = normalize_path_lightweight(target_path);
+    let mut path_comparisons = PathComparisonCache::default();
     if parsed.dest_list().entries().iter().any(|entry| {
-        normalize_path_lightweight(entry.path()) == target_key
-            || normalize_path_lightweight(entry.raw_path()) == target_key
+        path_comparisons.paths_equal(entry.path(), target_path)
+            || path_comparisons.paths_equal(entry.raw_path(), target_path)
     }) {
         return Err(WincentError::already_exists(target_path, qa_type));
     }
@@ -128,10 +131,10 @@ pub(super) fn rewrite_folder_usage_bytes(
     let kind = DestListKind::FrequentFolders;
     let parsed = parse_bytes_with_kind(original.clone(), kind)?;
     super::validation::validate_editor_input(&parsed, kind)?;
-    let target_key = normalize_path_lightweight(target_path);
+    let mut path_comparisons = PathComparisonCache::default();
     let matching = parsed.dest_list().entries().iter().find(|entry| {
-        normalize_path_lightweight(entry.path()) == target_key
-            || normalize_path_lightweight(entry.raw_path()) == target_key
+        path_comparisons.paths_equal(entry.path(), target_path)
+            || path_comparisons.paths_equal(entry.raw_path(), target_path)
     });
     let Some(existing) = matching else {
         return rewrite_add_bytes(
@@ -233,6 +236,7 @@ pub(super) fn notify_shell_change() {
 }
 
 fn choose_link_path(recent_folder: &Path, stem: &str, target: &str) -> WincentResult<PathBuf> {
+    let mut path_comparisons = PathComparisonCache::default();
     // An unreadable existing candidate is an error rather than a reason to try
     // the next suffix, so creation never silently duplicates an unknown link.
     for suffix in 1..=u32::MAX {
@@ -247,7 +251,7 @@ fn choose_link_path(recent_folder: &Path, stem: &str, target: &str) -> WincentRe
         }
         if resolve_lnk_target(&candidate)?
             .as_deref()
-            .is_some_and(|existing| paths_equal(existing, target))
+            .is_some_and(|existing| path_comparisons.paths_equal(existing, target))
         {
             return Ok(candidate);
         }
@@ -298,15 +302,15 @@ fn validate_rewritten(
             "rewritten CFB is missing numeric stream {stream_name}"
         )));
     }
-    let target_key = normalize_path_lightweight(target_path);
     let candidates = if mode == AddMode::FolderUsage {
         parsed.cfb_entries().to_vec()
     } else {
         parsed.rule_entries()
     };
+    let mut path_comparisons = PathComparisonCache::default();
     if !candidates.iter().any(|entry| {
-        normalize_path_lightweight(entry.path()) == target_key
-            || normalize_path_lightweight(entry.raw_path()) == target_key
+        path_comparisons.paths_equal(entry.path(), target_path)
+            || path_comparisons.paths_equal(entry.raw_path(), target_path)
     }) {
         return Err(WincentError::DestListParse(
             "rewritten DestList entry is not visible under v4 rules".to_string(),

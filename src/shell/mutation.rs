@@ -22,7 +22,7 @@ use crate::{
     destlist::FrequentFolderPinStatus,
     error::WincentError,
     lock::MutationPermit,
-    path::{PathType, paths_equal, validate_path},
+    path::{PathComparisonCache, PathType, validate_path},
     shell::query::{FREQUENT_FOLDERS_NAMESPACE, folder_items, item_path, shell_folder},
 };
 use std::ffi::OsString;
@@ -100,6 +100,7 @@ fn invoke_verb_on_self_current_sta(path: &str, verb: &str) -> WincentResult<()> 
 fn contains_frequent_folder_current_sta(path: &str) -> WincentResult<bool> {
     let folder = shell_folder(FREQUENT_FOLDERS_NAMESPACE)?;
     let items = folder_items(&folder)?;
+    let mut path_comparisons = PathComparisonCache::default();
 
     // SAFETY: `items` is a live FolderItems collection on the current STA thread.
     let count = unsafe {
@@ -120,7 +121,7 @@ fn contains_frequent_folder_current_sta(path: &str) -> WincentResult<bool> {
         };
 
         if let Some(item_path_str) = item_path(&item) {
-            if paths_equal(&item_path_str, path) {
+            if path_comparisons.paths_equal(&item_path_str, path) {
                 return Ok(true);
             }
         }
@@ -132,6 +133,7 @@ fn contains_frequent_folder_current_sta(path: &str) -> WincentResult<bool> {
 fn try_invoke_verb_on_frequent_folder_current_sta(path: &str, verb: &str) -> WincentResult<bool> {
     let folder = shell_folder(FREQUENT_FOLDERS_NAMESPACE)?;
     let items = folder_items(&folder)?;
+    let mut path_comparisons = PathComparisonCache::default();
 
     // SAFETY: `items` is a live FolderItems collection on the current STA thread.
     let count = unsafe {
@@ -152,7 +154,7 @@ fn try_invoke_verb_on_frequent_folder_current_sta(path: &str, verb: &str) -> Win
         };
 
         if let Some(item_path_str) = item_path(&item) {
-            if paths_equal(&item_path_str, path) {
+            if path_comparisons.paths_equal(&item_path_str, path) {
                 let verb_variant = VARIANT::from(verb);
                 // SAFETY: `item` is a live FolderItem and `verb_variant`
                 // remains alive for the synchronous InvokeVerb call.
@@ -437,7 +439,7 @@ pub(crate) fn add_file_to_recent_native(
 /// 1. Opens the Recent Items namespace
 /// 2. Enumerates all items in the namespace
 /// 3. Filters out folders (only processes files)
-/// 4. Compares each file path using [`paths_equal()`]
+/// 4. Compares each file path using a [`PathComparisonCache`]
 /// 5. Invokes "remove" verb on the matching file
 ///
 /// # Arguments
@@ -455,10 +457,10 @@ pub(crate) fn add_file_to_recent_native(
 ///
 /// # Path Matching
 ///
-/// Uses [`paths_equal()`] for path comparison, which handles:
-/// - Case insensitivity
+/// Uses [`PathComparisonCache`] for path comparison, which handles:
+/// - ASCII case insensitivity plus canonicalized non-ASCII paths
 /// - Forward slash vs backslash normalization
-/// - Trailing slash differences
+/// - Trailing slash and `.` component differences
 /// - Symlinks and relative paths (via canonicalization)
 ///
 /// # Performance
@@ -490,6 +492,7 @@ fn remove_recent_file_native(
             let recent_namespace = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}";
             let folder = shell_folder(recent_namespace)?;
             let items = folder_items(&folder)?;
+            let mut path_comparisons = PathComparisonCache::default();
 
             // SAFETY: `items` is a live FolderItems collection on the STA worker.
             let count = unsafe {
@@ -518,7 +521,7 @@ fn remove_recent_file_native(
                 }
 
                 if let Some(item_path_str) = item_path(&item) {
-                    if paths_equal(&item_path_str, &path) {
+                    if path_comparisons.paths_equal(&item_path_str, &path) {
                         // Found the file, invoke remove verb
                         let verb_variant = VARIANT::from("remove");
                         // SAFETY: `item` is a live FolderItem and the verb
@@ -655,8 +658,9 @@ mod tests {
 
     #[test]
     fn path_comparison_uses_windows_semantics() {
-        assert!(paths_equal("C:\\Users\\Test", "c:/users/test/"));
-        assert!(!paths_equal("C:\\Users\\Test", "D:\\Users\\Test"));
+        let mut path_comparisons = PathComparisonCache::default();
+        assert!(path_comparisons.paths_equal("C:\\Users\\Test", "c:/users/test/"));
+        assert!(!path_comparisons.paths_equal("C:\\Users\\Test", "D:\\Users\\Test"));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use windows::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFile
 use windows::core::PCWSTR;
 
 use crate::error::WincentError;
-use crate::path::normalize_path_lightweight;
+use crate::path::PathComparisonCache;
 use crate::{QuickAccess, WincentResult};
 
 use super::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};
@@ -45,11 +45,11 @@ pub(super) fn rewrite_cfb_bytes(
     super::validation::validate_editor_input(&parsed, kind)?;
     let dest_list = parsed.dest_list();
 
-    let target_key = normalize_path_lightweight(target_path);
+    let mut path_comparisons = PathComparisonCache::default();
     let removed: Vec<RemovedEntry> = dest_list
         .entries()
         .iter()
-        .filter(|entry| entry_matches_path(entry, &target_key))
+        .filter(|entry| entry_matches_path(entry, target_path, &mut path_comparisons))
         .map(|entry| RemovedEntry {
             offset: entry.entry_offset(),
             len: entry.entry_len(),
@@ -65,7 +65,7 @@ pub(super) fn rewrite_cfb_bytes(
     }
 
     for entry in dest_list.entries() {
-        if !entry_matches_path(entry, &target_key)
+        if !entry_matches_path(entry, target_path, &mut path_comparisons)
             && removed.iter().any(|removed| {
                 removed
                     .stream_name
@@ -124,13 +124,23 @@ pub(super) fn rewrite_cfb_bytes(
     }
     compound.flush().map_err(WincentError::Io)?;
     let rewritten = compound.into_inner().into_inner();
-    validate_rewritten(&rewritten, kind, &target_key, &removed)?;
+    validate_rewritten(
+        &rewritten,
+        kind,
+        target_path,
+        &removed,
+        &mut path_comparisons,
+    )?;
     Ok(rewritten)
 }
 
-fn entry_matches_path(entry: &DestListEntry, target_key: &str) -> bool {
-    normalize_path_lightweight(entry.path()) == target_key
-        || normalize_path_lightweight(entry.raw_path()) == target_key
+fn entry_matches_path(
+    entry: &DestListEntry,
+    target_path: &str,
+    path_comparisons: &mut PathComparisonCache,
+) -> bool {
+    path_comparisons.paths_equal(entry.path(), target_path)
+        || path_comparisons.paths_equal(entry.raw_path(), target_path)
 }
 
 fn unique_stream_names(entries: &[RemovedEntry]) -> Vec<String> {
@@ -289,8 +299,9 @@ fn entry_checksum(entry: &[u8]) -> WincentResult<u64> {
 fn validate_rewritten(
     rewritten: &[u8],
     kind: DestListKind,
-    target_key: &str,
+    target_path: &str,
     removed: &[RemovedEntry],
+    path_comparisons: &mut PathComparisonCache,
 ) -> WincentResult<()> {
     let parsed = parse_bytes_with_kind(rewritten.to_vec(), kind)?;
     super::validation::validate_writer_input(&parsed, kind)?;
@@ -298,7 +309,7 @@ fn validate_rewritten(
         .dest_list()
         .entries()
         .iter()
-        .any(|entry| entry_matches_path(entry, target_key))
+        .any(|entry| entry_matches_path(entry, target_path, path_comparisons))
     {
         return Err(WincentError::DestListParse(
             "rewritten DestList still contains the requested path".to_string(),

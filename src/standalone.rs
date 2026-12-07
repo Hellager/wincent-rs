@@ -80,9 +80,9 @@ pub fn get_frequent_folders() -> WincentResult<Vec<PathBuf>> {
 ///
 /// # Errors
 ///
-/// Returns [`WincentError::InvalidPath`] for an empty path, or the underlying
-/// I/O or parsing error. Errors other than a missing backing file are not
-/// converted to `false`.
+/// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path, or
+/// the underlying I/O or parsing error. Errors other than a missing backing
+/// file are not converted to `false`.
 pub fn is_folder_pinned<P: AsRef<Path>>(path: P) -> WincentResult<bool> {
     let path = path_to_shell_string(path.as_ref())?;
     Ok(matches!(
@@ -100,7 +100,7 @@ pub fn is_folder_pinned<P: AsRef<Path>>(path: P) -> WincentResult<bool> {
 /// # Errors
 ///
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
-/// [`WincentError::InvalidPath`] for an empty, missing or non-file path,
+/// [`WincentError::InvalidPath`] for an empty, non-Unicode, missing or non-file path,
 /// [`WincentError::AlreadyExists`] for a visible duplicate,
 /// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying error.
 pub fn add_to_recent_files<P: AsRef<Path>>(path: P, timeout: Duration) -> WincentResult<()> {
@@ -121,7 +121,7 @@ pub fn add_to_recent_files<P: AsRef<Path>>(path: P, timeout: Duration) -> Wincen
 /// # Errors
 ///
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
-/// [`WincentError::InvalidPath`] for an empty, missing or non-directory path,
+/// [`WincentError::InvalidPath`] for an empty, non-Unicode, missing or non-directory path,
 /// [`WincentError::AlreadyExists`] when already pinned,
 /// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying error.
 pub fn pin_to_frequent_folders<P: AsRef<Path>>(path: P, timeout: Duration) -> WincentResult<()> {
@@ -140,7 +140,7 @@ pub fn pin_to_frequent_folders<P: AsRef<Path>>(path: P, timeout: Duration) -> Wi
 /// # Errors
 ///
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
-/// [`WincentError::InvalidPath`] for an empty, missing or non-file path,
+/// [`WincentError::InvalidPath`] for an empty, non-Unicode, missing or non-file path,
 /// [`WincentError::NotInQuickAccess`] when absent from the category query,
 /// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying error.
 pub fn remove_from_recent_files<P: AsRef<Path>>(path: P, timeout: Duration) -> WincentResult<()> {
@@ -160,7 +160,7 @@ pub fn remove_from_recent_files<P: AsRef<Path>>(path: P, timeout: Duration) -> W
 /// # Errors
 ///
 /// Returns [`WincentError::InvalidArgument`] for a zero timeout,
-/// [`WincentError::InvalidPath`] for an empty, missing or non-directory path,
+/// [`WincentError::InvalidPath`] for an empty, non-Unicode, missing or non-directory path,
 /// [`WincentError::NotInQuickAccess`] when absent from the category query,
 /// [`WincentError::QuickAccessLocked`] for a denied mutation, or an underlying error.
 pub fn remove_from_frequent_folders<P: AsRef<Path>>(
@@ -356,7 +356,7 @@ fn mutate(
     if backend.path_type(&path)? != expected {
         return Err(WincentError::invalid_path(
             &path,
-            format!("Expected a {expected:?} path"),
+            format!("Expected a {} path", expected.as_str()),
         ));
     }
     if matches!(operation, Mutation::PinFolder) {

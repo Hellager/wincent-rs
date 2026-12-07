@@ -1,10 +1,11 @@
 //! Direct manager for Explorer Quick Access DestList files.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::WincentError;
-use crate::path::paths_equal;
+use crate::path::{PathComparisonCache, normalize_path_for_ui_dedupe, path_to_shell_string};
 use crate::{QuickAccess, WincentResult};
 
 use super::parser::{
@@ -156,11 +157,12 @@ impl DestListManager {
             QuickAccess::FrequentFolders => ui_entries(parse_frequent()?, false),
             QuickAccess::All => {
                 let mut entries = self.ui_entries(QuickAccess::RecentFiles)?;
+                let mut seen: HashSet<String> = entries
+                    .iter()
+                    .map(|entry| normalize_path_for_ui_dedupe(entry.path()))
+                    .collect();
                 for entry in self.ui_entries(QuickAccess::FrequentFolders)? {
-                    if !entries
-                        .iter()
-                        .any(|existing| paths_equal(existing.path(), entry.path()))
-                    {
+                    if seen.insert(normalize_path_for_ui_dedupe(entry.path())) {
                         entries.push(entry);
                     }
                 }
@@ -171,19 +173,25 @@ impl DestListManager {
 
     /// Returns whether a raw entry matches `path`.
     ///
+    /// Matching normalizes ASCII case, separators, and `.` components, and
+    /// canonicalizes paths when possible, consistent with
+    /// [`crate::manager::QuickAccessManager::contains_path`].
+    ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::entries`].
+    /// Returns [`WincentError::InvalidPath`] when `path` is empty or is not
+    /// representable as UTF-8, or the same errors as [`Self::entries`].
     pub fn contains_path<P: AsRef<Path>>(
         &self,
         path: P,
         qa_type: QuickAccess,
     ) -> WincentResult<bool> {
-        let path = path.as_ref().to_string_lossy();
+        let path = path_to_shell_string(path.as_ref())?;
+        let mut path_comparisons = PathComparisonCache::default();
         Ok(self
             .entries(qa_type)?
             .iter()
-            .any(|entry| paths_equal(entry.path(), &path)))
+            .any(|entry| path_comparisons.paths_equal(entry.path(), &path)))
     }
 
     /// Returns raw entries whose resolved or stored path contains `keyword`.
@@ -224,9 +232,10 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns validation, Shell Link serialization, concurrency, or I/O errors.
+    /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
+    /// or validation, Shell Link serialization, concurrency, or I/O errors.
     pub fn add_recent_file<P: AsRef<Path>>(&self, path: P) -> WincentResult<DestListEntry> {
-        let path = path.as_ref().to_string_lossy().into_owned();
+        let path = path_to_shell_string(path.as_ref())?;
         let mut edit = self.edit(QuickAccess::RecentFiles)?;
         let added = edit.add_recent_file(&path)?;
         let parent = Path::new(&path).parent().ok_or_else(|| {
@@ -248,7 +257,8 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns validation, serialization, concurrency, or I/O errors.
+    /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
+    /// or validation, serialization, concurrency, or I/O errors.
     pub fn add_frequent_folder<P: AsRef<Path>>(&self, path: P) -> WincentResult<DestListEntry> {
         let mut edit = self.edit(QuickAccess::FrequentFolders)?;
         let added = edit.add_frequent_folder(path)?;
@@ -260,7 +270,8 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns validation, serialization, concurrency, or I/O errors.
+    /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
+    /// or validation, serialization, concurrency, or I/O errors.
     pub fn add_pinned_frequent_folder<P: AsRef<Path>>(
         &self,
         path: P,
@@ -275,13 +286,14 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns validation, concurrency, link-cleanup, or I/O errors.
+    /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
+    /// or validation, concurrency, link-cleanup, or I/O errors.
     pub fn remove_entry<P: AsRef<Path>>(
         &self,
         path: P,
         qa_type: QuickAccess,
     ) -> WincentResult<DestListEntry> {
-        let path = path.as_ref().to_string_lossy().into_owned();
+        let path = path_to_shell_string(path.as_ref())?;
         let mut edit = self.edit(qa_type)?;
         let removed = edit.remove_entry(&path)?;
         edit.commit()?;
@@ -292,14 +304,15 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns validation, concurrency, or I/O errors.
+    /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
+    /// or validation, concurrency, or I/O errors.
     pub(crate) fn update_item<P: AsRef<Path>>(
         &self,
         path: P,
         qa_type: QuickAccess,
         update: DestListItemUpdate,
     ) -> WincentResult<DestListEntry> {
-        let path = path.as_ref().to_string_lossy().into_owned();
+        let path = path_to_shell_string(path.as_ref())?;
         let mut edit = self.edit(qa_type)?;
         let updated = edit.update_item(&path, update)?;
         edit.commit()?;

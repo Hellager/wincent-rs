@@ -1,38 +1,130 @@
-//! Windows path validation and comparison helpers.
+//! Windows path conversion, validation, and comparison helpers.
+//!
+//! ## Comparison semantics
+//!
+//! [`normalize_path_lightweight`] performs lexical normalization without file
+//! system I/O: it resolves `.` components and repeated separators with
+//! [`std::path::Path::components`], converts separators to `\`, and folds ASCII
+//! case. It does not resolve `..` components. [`normalize_path_for_ui_dedupe`]
+//! applies the same lexical normalization but uses full Unicode lowercase for
+//! Explorer-style display deduplication.
+//!
+//! [`PathComparisonCache::paths_equal`] first compares those lightweight forms.
+//! If they differ, it canonicalizes both paths when possible so symlinks,
+//! junctions, short names, and non-ASCII case variants of existing paths
+//! resolve to the same path.
+//! Canonicalization failures fall back to the lightweight form. UNC paths are
+//! not canonicalized to avoid blocking on unavailable network shares.
+//!
+//! ## Limitations
+//!
+//! - Paths are represented as UTF-8 strings. [`path_to_shell_string`] rejects
+//!   non-Unicode OS paths instead of silently replacing them. DestList parsing
+//!   still decodes stored UTF-16 paths lossily, so exact non-Unicode matching
+//!   against persisted entries is not guaranteed.
+//! - The lightweight matching fast path folds ASCII case only. Non-ASCII case
+//!   variants match only when canonicalization succeeds.
+//! - UI deduplication uses full Unicode lowercase for Explorer compatibility;
+//!   it is not used for destructive matching because full case folding can
+//!   conflate distinct compatibility characters.
+//! - Hard links are distinct paths and are not detected as the same file.
+//! - Shell namespace paths such as `shell:` or `::{...}` are not validated by
+//!   [`detect_path_type`].
+//! - Per-directory case-sensitive Windows volumes are not modeled by the
+//!   lightweight fast path.
+//!
+//! [`PathComparisonCache`] caches successful and failed canonicalization results
+//! for one batch. Reuse one cache inside a loop rather than keeping it alive
+//! across unrelated file system changes.
 
 use crate::{WincentResult, error::WincentError};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Converts a path to the string representation used by Shell APIs.
+const EMPTY_PATH_REASON: &str = "Empty path provided";
+
+/// Converts a path to the UTF-8 string representation used by Shell APIs.
+///
+/// This does not make relative paths absolute and does not validate existence.
+///
+/// # Errors
+///
+/// Returns [`WincentError::InvalidPath`] when `path` is empty or is not
+/// representable as UTF-8.
 pub(crate) fn path_to_shell_string(path: &Path) -> WincentResult<String> {
     if path.as_os_str().is_empty() {
-        return Err(WincentError::invalid_path_reason("Empty path provided"));
+        return Err(WincentError::invalid_path_reason(EMPTY_PATH_REASON));
     }
-    Ok(path.to_string_lossy().into_owned())
+
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| WincentError::invalid_path(path, "Path is not representable as UTF-8"))
 }
 
-/// Lightweight path normalization without I/O operations.
+fn normalize_path_lexically(path: &str) -> String {
+    let with_backslashes = path.replace('/', "\\");
+    Path::new(&with_backslashes)
+        .components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Normalizes a path lexically for matching without file system I/O.
+///
+/// The result converts `/` to `\`, removes repeated separators and `.`
+/// components, and lowercases ASCII letters. Root prefixes such as `C:\`, UNC
+/// shares, and `\\?\` verbatim roots are preserved. `..` components are not
+/// resolved; canonicalization handles them when the path exists. Non-ASCII
+/// case variants are not folded here, so destructive matching should combine
+/// this with canonicalization.
+#[must_use]
 pub(crate) fn normalize_path_lightweight(path: &str) -> String {
-    let mut result = path.to_lowercase().replace('/', "\\");
-    if result.len() > 3 && result.ends_with('\\') {
-        result.pop();
-    }
-    result
+    normalize_path_lexically(path).to_ascii_lowercase()
 }
 
-fn normalize_path_for_comparison_with<F>(path: &str, canonicalize: F) -> String
+/// Normalizes a path for Explorer-style UI deduplication.
+///
+/// This uses full Unicode lowercase, matching the historical UI preview
+/// behavior. Do not use it for destructive matching; compatibility characters
+/// can fold to the same value even when they are distinct files.
+#[must_use]
+pub(crate) fn normalize_path_for_ui_dedupe(path: &str) -> String {
+    normalize_path_lexically(path).to_lowercase()
+}
+
+fn is_network_path(normalized: &str) -> bool {
+    (normalized.starts_with("\\\\")
+        && !normalized.starts_with("\\\\?\\")
+        && !normalized.starts_with("\\\\.\\"))
+        || normalized.starts_with("\\\\?\\unc\\")
+}
+
+/// Normalizes a path for comparison, using canonicalization when available.
+///
+/// UNC paths are not canonicalized so an unavailable network share cannot block
+/// the comparison. Canonicalization failures fall back to the lightweight form.
+#[must_use]
+pub(crate) fn normalize_path_for_comparison_with<F>(path: &str, canonicalize: F) -> String
 where
     F: Fn(&Path) -> io::Result<PathBuf>,
 {
-    let normalized = canonicalize(Path::new(path)).map_or_else(
-        |_| path.to_string(),
-        |value| value.to_string_lossy().into_owned(),
-    );
-    normalize_path_lightweight(&normalized)
+    let lightweight = normalize_path_lightweight(path);
+    if is_network_path(&lightweight) {
+        return lightweight;
+    }
+
+    canonicalize(Path::new(path)).map_or(lightweight, |value| {
+        normalize_path_lightweight(&value.to_string_lossy())
+    })
 }
 
+/// Per-batch cache for canonicalized path comparisons.
+///
+/// Successful and failed canonicalization results are cached by lightweight
+/// normalized path. Reuse one cache across a loop; do not keep it alive across
+/// unrelated file system changes.
 #[derive(Default)]
 pub(crate) struct PathComparisonCache {
     normalized_paths: HashMap<String, String>,
@@ -40,6 +132,7 @@ pub(crate) struct PathComparisonCache {
 
 impl PathComparisonCache {
     /// Compares paths while reusing canonicalization results within a batch.
+    #[must_use]
     pub(crate) fn paths_equal(&mut self, left: &str, right: &str) -> bool {
         self.paths_equal_with(left, right, |value| value.canonicalize())
     }
@@ -48,40 +141,54 @@ impl PathComparisonCache {
     where
         F: Fn(&Path) -> io::Result<PathBuf>,
     {
-        let normalized_left = normalize_path_lightweight(left);
-        let normalized_right = normalize_path_lightweight(right);
-        if normalized_left == normalized_right {
+        let left_key = normalize_path_lightweight(left);
+        let right_key = normalize_path_lightweight(right);
+        if left_key == right_key {
             return true;
         }
 
-        let canonicalized_left = self.normalized_path_with(left, &canonicalize);
-        let canonicalized_right = self.normalized_path_with(right, &canonicalize);
-        canonicalized_left == canonicalized_right
+        self.ensure_normalized(&left_key, left, &canonicalize);
+        self.ensure_normalized(&right_key, right, &canonicalize);
+        self.normalized_paths[&left_key] == self.normalized_paths[&right_key]
     }
 
-    fn normalized_path_with<F>(&mut self, path: &str, canonicalize: &F) -> String
+    fn ensure_normalized<F>(&mut self, key: &str, path: &str, canonicalize: &F)
     where
         F: Fn(&Path) -> io::Result<PathBuf>,
     {
-        self.normalized_paths
-            .entry(path.to_owned())
-            .or_insert_with(|| normalize_path_for_comparison_with(path, canonicalize))
-            .clone()
+        if self.normalized_paths.contains_key(key) {
+            return;
+        }
+
+        let normalized = normalize_path_for_comparison_with(path, canonicalize);
+        self.normalized_paths.insert(key.to_owned(), normalized);
     }
 }
 
-/// Checks whether two Windows paths refer to the same location.
-pub(crate) fn paths_equal(left: &str, right: &str) -> bool {
-    PathComparisonCache::default().paths_equal(left, right)
-}
-
+/// Kind of existing file system entry.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum PathType {
+    /// A regular file.
     File,
+    /// A directory.
     Directory,
 }
 
+impl PathType {
+    /// Returns `file` or `directory` for diagnostics.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+        }
+    }
+}
+
 /// Identifies an existing path as a regular file or directory.
+///
+/// Symlinks and junctions are followed. Other metadata failures are returned as
+/// [`WincentError::Io`].
 pub(crate) fn detect_path_type(path: &str) -> WincentResult<PathType> {
     detect_path_type_with(path, |value| {
         let metadata = std::fs::metadata(value)?;
@@ -100,21 +207,27 @@ where
     F: FnOnce(&Path) -> io::Result<Option<PathType>>,
 {
     if path.is_empty() {
-        return Err(WincentError::invalid_path_reason("Empty path provided"));
+        return Err(WincentError::invalid_path_reason(EMPTY_PATH_REASON));
     }
 
-    let path_type = probe(Path::new(path)).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            WincentError::invalid_path(path, "Path does not exist")
-        } else {
-            WincentError::Io(error)
+    let path_type = probe(Path::new(path)).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => WincentError::invalid_path(path, "Path does not exist"),
+        io::ErrorKind::InvalidFilename | io::ErrorKind::InvalidInput => {
+            WincentError::invalid_path(path, "Path is malformed")
         }
+        _ => WincentError::Io(error),
     })?;
     path_type
         .ok_or_else(|| WincentError::invalid_path(path, "Path is neither a file nor a directory"))
 }
 
 /// Validates that a path exists and matches the expected type.
+///
+/// # Errors
+///
+/// Returns [`WincentError::InvalidPath`] when the path is empty, missing,
+/// malformed, or has a different type. Other metadata failures are returned as
+/// [`WincentError::Io`].
 pub(crate) fn validate_path(path: &str, expected_type: PathType) -> WincentResult<()> {
     validate_path_with(path, expected_type, detect_path_type)
 }
@@ -127,11 +240,14 @@ where
     if actual_type == expected_type {
         Ok(())
     } else {
-        let reason = match expected_type {
-            PathType::File => "Not a valid file",
-            PathType::Directory => "Not a valid directory",
-        };
-        Err(WincentError::invalid_path(path, reason))
+        Err(WincentError::invalid_path(
+            path,
+            format!(
+                "Expected a {} path, found a {}",
+                expected_type.as_str(),
+                actual_type.as_str()
+            ),
+        ))
     }
 }
 
@@ -139,6 +255,8 @@ where
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
 
     #[test]
     fn detects_file_and_directory_paths_without_file_system_access() -> WincentResult<()> {
@@ -154,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_and_missing_paths() {
+    fn rejects_empty_missing_and_malformed_paths() {
         assert!(matches!(
             detect_path_type_with("", |_| Ok(Some(PathType::File))),
             Err(WincentError::InvalidPath(_))
@@ -162,6 +280,18 @@ mod tests {
         assert!(matches!(
             detect_path_type_with("Z:\\WincentMissing\\item.txt", |_| {
                 Err(io::Error::from(io::ErrorKind::NotFound))
+            }),
+            Err(WincentError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            detect_path_type_with("C:\\Bad<Name", |_| {
+                Err(io::Error::from(io::ErrorKind::InvalidFilename))
+            }),
+            Err(WincentError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            detect_path_type_with("C:\\bad\0name", |_| {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
             }),
             Err(WincentError::InvalidPath(_))
         ));
@@ -178,23 +308,85 @@ mod tests {
     }
 
     #[test]
-    fn nonexistent_path_comparison_uses_lightweight_fallback() {
+    fn converts_non_empty_unicode_paths_to_shell_strings() -> WincentResult<()> {
         assert_eq!(
-            normalize_path_for_comparison_with("Z:/NonExistent/Path/", |_| {
-                Err(io::Error::from(io::ErrorKind::NotFound))
-            }),
-            normalize_path_lightweight("Z:/NonExistent/Path/")
+            path_to_shell_string(Path::new("C:\\fixture\\file.txt"))?,
+            "C:\\fixture\\file.txt"
         );
-        assert!(paths_equal("Z:/NonExistent/Path/", "z:\\nonexistent\\path"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_empty_and_non_unicode_shell_paths() {
+        assert!(matches!(
+            path_to_shell_string(Path::new("")),
+            Err(WincentError::InvalidPath(_))
+        ));
+
+        let invalid = PathBuf::from(OsString::from_wide(&[0xD800]));
+        assert!(matches!(
+            path_to_shell_string(&invalid),
+            Err(WincentError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn lightweight_normalization_handles_windows_path_forms() {
+        assert_eq!(normalize_path_lightweight("C:\\Windows\\\\"), "c:\\windows");
+        assert_eq!(normalize_path_lightweight("C:\\a\\.\\b"), "c:\\a\\b");
+        assert_eq!(normalize_path_lightweight("C:/Windows"), "c:\\windows");
+        assert_eq!(
+            normalize_path_lightweight("//server/share/file.txt"),
+            "\\\\server\\share\\file.txt"
+        );
+        assert_eq!(normalize_path_lightweight("//?/C:/"), "\\\\?\\c:\\");
+        assert_eq!(normalize_path_lightweight("C:\\"), "c:\\");
+        assert_eq!(
+            normalize_path_lightweight("\\\\server\\share"),
+            "\\\\server\\share\\"
+        );
+        assert_eq!(
+            normalize_path_lightweight("\\\\server\\share\\"),
+            "\\\\server\\share\\"
+        );
+        assert_eq!(normalize_path_lightweight("\\\\?\\C:\\"), "\\\\?\\c:\\");
+        assert_eq!(normalize_path_lightweight(""), "");
+        assert_ne!(
+            normalize_path_lightweight("\u{212A}.txt"),
+            normalize_path_lightweight("k.txt")
+        );
+    }
+
+    #[test]
+    fn ui_dedupe_uses_full_unicode_case_folding() {
+        assert_eq!(
+            normalize_path_for_ui_dedupe("C:/Folder/\u{0130}tem.txt/"),
+            normalize_path_for_ui_dedupe("c:\\folder\\i\u{307}tem.txt")
+        );
+    }
+
+    #[test]
+    fn nonexistent_path_comparison_uses_lightweight_fallback() {
+        let mut cache = PathComparisonCache::default();
+        assert!(cache.paths_equal_with(
+            "Z:/NonExistent/Path/",
+            "z:\\nonexistent\\path",
+            |_| panic!("lightweight equality must not canonicalize"),
+        ));
+        assert!(!cache.paths_equal_with(
+            "Z:/NonExistent/Path/one",
+            "z:\\nonexistent\\path\\two",
+            |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+        ));
     }
 
     #[test]
     fn canonicalized_existing_paths_compare_equal_without_file_system_access() {
         let left = normalize_path_for_comparison_with("C:\\fixture\\nested\\..\\item.txt", |_| {
-            Ok(std::path::PathBuf::from("C:\\fixture\\item.txt"))
+            Ok(PathBuf::from("C:\\fixture\\item.txt"))
         });
         let right = normalize_path_for_comparison_with("c:/fixture/item.txt", |_| {
-            Ok(std::path::PathBuf::from("C:\\fixture\\item.txt"))
+            Ok(PathBuf::from("C:\\fixture\\item.txt"))
         });
         assert_eq!(left, right);
     }
@@ -215,11 +407,57 @@ mod tests {
         ));
         assert_eq!(canonicalize_calls.get(), 2);
         assert!(!cache.paths_equal_with(
-            "Z:/NonExistent/Path/one",
-            "z:\\nonexistent\\path\\two",
+            "z:\\nonexistent\\path\\ONE",
+            "Z:/NonExistent/Path/two/",
             canonicalize,
         ));
         assert_eq!(canonicalize_calls.get(), 2);
+    }
+
+    #[test]
+    fn comparison_cache_reuses_successful_canonicalization() {
+        let mut cache = PathComparisonCache::default();
+        let canonicalize_calls = Cell::new(0);
+        let canonicalize = |_: &Path| {
+            canonicalize_calls.set(canonicalize_calls.get() + 1);
+            Ok(PathBuf::from("C:\\fixture\\item.txt"))
+        };
+
+        assert!(cache.paths_equal_with(
+            "C:\\fixture\\nested\\..\\item.txt",
+            "c:/fixture/item.txt",
+            canonicalize,
+        ));
+        assert_eq!(canonicalize_calls.get(), 2);
+        assert!(cache.paths_equal_with(
+            "c:/fixture/nested/../item.txt",
+            "C:\\fixture\\item.txt",
+            canonicalize,
+        ));
+        assert_eq!(canonicalize_calls.get(), 2);
+    }
+
+    #[test]
+    fn comparison_does_not_fold_distinct_compatibility_characters() {
+        let mut cache = PathComparisonCache::default();
+        assert!(
+            !cache.paths_equal_with("\u{212A}.txt", "k.txt", |path| { Ok(path.to_path_buf()) })
+        );
+    }
+
+    #[test]
+    fn comparison_does_not_canonicalize_network_paths() {
+        let mut cache = PathComparisonCache::default();
+        assert!(!cache.paths_equal_with(
+            "\\\\offline\\share\\one.txt",
+            "\\\\offline\\share\\two.txt",
+            |_| panic!("UNC path must not be canonicalized"),
+        ));
+        assert!(!cache.paths_equal_with(
+            "\\\\?\\UNC\\offline\\share\\one.txt",
+            "\\\\?\\UNC\\offline\\share\\two.txt",
+            |_| panic!("extended UNC path must not be canonicalized"),
+        ));
     }
 
     #[test]

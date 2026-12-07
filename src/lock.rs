@@ -7,7 +7,7 @@
 //! Windows may still create Recent-folder `.lnk` shortcuts during the lock.
 
 use crate::error::WincentError;
-use crate::path::paths_equal;
+use crate::path::PathComparisonCache;
 use crate::recent_links::recent_lnk_paths;
 use crate::windows::{get_windows_recent_folder, os_str_to_wide_null};
 use crate::{QuickAccess, WincentResult};
@@ -336,19 +336,22 @@ impl Drop for LockedFile {
 }
 
 fn diff_new_paths(initial: &[PathBuf], current: &[PathBuf]) -> Vec<PathBuf> {
+    let initial_paths: Vec<String> = initial
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let mut path_comparisons = PathComparisonCache::default();
+
     current
         .iter()
         .filter(|path| {
-            !initial
+            let path = path.to_string_lossy();
+            !initial_paths
                 .iter()
-                .any(|initial_path| paths_equal_path(initial_path, path))
+                .any(|initial_path| path_comparisons.paths_equal(initial_path, &path))
         })
         .cloned()
         .collect()
-}
-
-fn paths_equal_path(left: &Path, right: &Path) -> bool {
-    paths_equal(&left.to_string_lossy(), &right.to_string_lossy())
 }
 
 #[cfg(test)]

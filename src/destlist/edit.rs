@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::WincentError;
-use crate::path::{normalize_path_lightweight, paths_equal};
+use crate::path::{
+    PathComparisonCache, normalize_path_for_ui_dedupe, normalize_path_lightweight,
+    path_to_shell_string,
+};
 use crate::recent_links::{delete_recent_links_by_kind, delete_recent_links_for_targets};
 use crate::{QuickAccess, WincentResult};
 
@@ -57,6 +60,8 @@ enum LinkCleanup {
 /// Operations update only staged bytes. [`Self::commit`] rechecks the original
 /// file snapshot, validates the final v4 or uninitialized state, replaces the backing
 /// file, and then applies the matching Recent-directory shortcut changes.
+/// Path-accepting methods reject empty or non-Unicode paths with
+/// [`WincentError::InvalidPath`].
 pub struct DestListEditSession {
     path: PathBuf,
     kind: DestListKind,
@@ -145,33 +150,31 @@ impl DestListEditSession {
         &mut self,
         path: P,
     ) -> WincentResult<DestListEntry> {
-        let path = path.as_ref();
         if self.kind != DestListKind::FrequentFolders {
             return Err(WincentError::InvalidArgument(
                 "pinned folder requires a Frequent Folders edit".to_string(),
             ));
         }
+        let path = path_to_shell_string(path.as_ref())?;
         let entries = self.items()?;
+        let mut path_comparisons = PathComparisonCache::default();
         if let Some(existing) = entries
             .iter()
-            .find(|entry| paths_equal(entry.path(), &path.to_string_lossy()))
+            .find(|entry| path_comparisons.paths_equal(entry.path(), &path))
         {
             if existing.is_pinned() {
-                return Err(WincentError::already_exists(
-                    path.to_string_lossy().into_owned(),
-                    self.qa_type,
-                ));
+                return Err(WincentError::already_exists(path, self.qa_type));
             }
             let order = i32::try_from(entries.iter().filter(|entry| entry.is_pinned()).count())
                 .map_err(|_| WincentError::DestListParse("pin order overflow".to_string()))?;
             return self.update_item(
-                path,
+                &path,
                 DestListItemUpdate::new()
                     .with_pin_status(order)
                     .with_rank(-1),
             );
         }
-        self.add_entry(path, AddMode::PinnedFrequentFolder)
+        self.add_entry(&path, AddMode::PinnedFrequentFolder)
     }
 
     fn add_entry<P: AsRef<Path>>(
@@ -184,7 +187,7 @@ impl DestListEditSession {
                 "add mode does not match the edit session category".to_string(),
             ));
         }
-        let path = path.as_ref().to_string_lossy().into_owned();
+        let path = path_to_shell_string(path.as_ref())?;
         let rewritten = super::add::rewrite_add_bytes(
             self.staged.clone(),
             self.kind,
@@ -210,11 +213,12 @@ impl DestListEditSession {
                 "folder usage requires a Frequent Folders edit".to_string(),
             ));
         }
-        let path = path.as_ref().to_string_lossy().into_owned();
+        let path = path_to_shell_string(path.as_ref())?;
+        let mut path_comparisons = PathComparisonCache::default();
         let existed = self
             .items()?
             .iter()
-            .any(|entry| paths_equal(entry.path(), &path));
+            .any(|entry| path_comparisons.paths_equal(entry.path(), &path));
         let rewritten =
             super::add::rewrite_folder_usage_bytes(self.staged.clone(), &path, self.timeout)?;
         self.dirty |= rewritten != self.staged;
@@ -227,7 +231,7 @@ impl DestListEditSession {
 
     /// Physically removes the matching staged entry and numeric stream.
     pub fn remove_entry<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<DestListEntry> {
-        let path = path.as_ref().to_string_lossy().into_owned();
+        let path = path_to_shell_string(path.as_ref())?;
         let removed = self.unique_entry(&path)?;
         let rewritten =
             super::remove::rewrite_cfb_bytes(self.staged.clone(), self.kind, self.qa_type, &path)?;
@@ -247,7 +251,7 @@ impl DestListEditSession {
                 "direct DestList update must request at least one change".to_string(),
             ));
         }
-        let path = path.as_ref().to_string_lossy().into_owned();
+        let path = path_to_shell_string(path.as_ref())?;
         let rewritten = super::update::rewrite_cfb_bytes(
             self.staged.clone(),
             self.kind,
@@ -416,10 +420,10 @@ impl DestListEditSession {
     }
 
     fn unique_entry(&self, path: &str) -> WincentResult<DestListEntry> {
-        let key = normalize_path_lightweight(path);
+        let mut path_comparisons = PathComparisonCache::default();
         let mut matches = self.items()?.into_iter().filter(|entry| {
-            normalize_path_lightweight(entry.path()) == key
-                || normalize_path_lightweight(entry.raw_path()) == key
+            path_comparisons.paths_equal(entry.path(), path)
+                || path_comparisons.paths_equal(entry.raw_path(), path)
         });
         let entry = matches
             .next()
@@ -508,16 +512,8 @@ fn ui_items(
 }
 
 fn deduplicate_paths(entries: &mut Vec<DestListEntry>) {
-    let mut retained = Vec::with_capacity(entries.len());
-    for entry in entries.drain(..) {
-        if !retained
-            .iter()
-            .any(|existing: &DestListEntry| paths_equal(existing.path(), entry.path()))
-        {
-            retained.push(entry);
-        }
-    }
-    *entries = retained;
+    let mut seen = HashSet::with_capacity(entries.len());
+    entries.retain(|entry| seen.insert(normalize_path_for_ui_dedupe(entry.path())));
 }
 
 #[cfg(test)]
@@ -525,6 +521,84 @@ mod tests {
     use std::io::{Cursor, Write};
 
     use super::*;
+
+    #[test]
+    fn add_recent_file_detects_canonical_duplicate_alias() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let nested = directory.path().join("nested");
+        fs::create_dir(&nested)?;
+        let file = directory.path().join("report.txt");
+        fs::write(&file, b"report")?;
+        let entry_path = file.to_string_lossy().into_owned();
+        let backing = directory.path().join("recent.automaticDestinations-ms");
+        fs::write(&backing, build_test_cfb_with_paths(&[&entry_path]))?;
+
+        let manager = DestListManager::new();
+        let mut edit = DestListEditSession::open_at(
+            &manager,
+            backing,
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+        )?;
+        let alias = nested.join("..").join("report.txt");
+
+        assert!(matches!(
+            edit.add_recent_file(alias),
+            Err(WincentError::AlreadyExists { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn update_item_accepts_canonical_duplicate_alias() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let nested = directory.path().join("nested");
+        fs::create_dir(&nested)?;
+        let file = directory.path().join("report.txt");
+        fs::write(&file, b"report")?;
+        let entry_path = file.to_string_lossy().into_owned();
+        let backing = directory.path().join("recent.automaticDestinations-ms");
+        fs::write(&backing, build_test_cfb_with_paths(&[&entry_path]))?;
+
+        let manager = DestListManager::new();
+        let mut edit = DestListEditSession::open_at(
+            &manager,
+            backing,
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+        )?;
+        let alias = nested.join("..").join("report.txt");
+        let updated = edit.update_item(alias, DestListItemUpdate::new().with_score(9.0))?;
+
+        assert_eq!(updated.score(), 9.0);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_entry_accepts_canonical_duplicate_alias() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let nested = directory.path().join("nested");
+        fs::create_dir(&nested)?;
+        let file = directory.path().join("report.txt");
+        fs::write(&file, b"report")?;
+        let entry_path = file.to_string_lossy().into_owned();
+        let backing = directory.path().join("recent.automaticDestinations-ms");
+        fs::write(&backing, build_test_cfb_with_paths(&[&entry_path]))?;
+
+        let manager = DestListManager::new();
+        let mut edit = DestListEditSession::open_at(
+            &manager,
+            backing,
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+        )?;
+        let alias = nested.join("..").join("report.txt");
+        let removed = edit.remove_entry(alias)?;
+
+        assert_eq!(removed.path(), entry_path.as_str());
+        assert!(edit.items()?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn staged_operations_preview_without_touching_backing_file() -> WincentResult<()> {
@@ -653,15 +727,27 @@ mod tests {
     }
 
     fn build_test_cfb() -> Vec<u8> {
-        let entries = [
-            test_entry(1, "C:\\Work\\a.txt", 1.0, 1),
-            test_entry(2, "C:\\Work\\b.txt", 2.0, 2),
-        ];
+        build_test_cfb_with_paths(&["C:\\Work\\a.txt", "C:\\Work\\b.txt"])
+    }
+
+    fn build_test_cfb_with_paths(paths: &[&str]) -> Vec<u8> {
+        let entries: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                test_entry(
+                    index as u64 + 1,
+                    path,
+                    index as f32 + 1.0,
+                    u32::try_from(index + 1).expect("test entry index"),
+                )
+            })
+            .collect();
         let mut dest = vec![0_u8; 0x20];
         write_u32(&mut dest, 0, 4);
         write_u32(&mut dest, 4, entries.len() as u32);
-        write_u32(&mut dest, 0x0c, 3.0_f32.to_bits());
-        write_u64(&mut dest, 0x10, 2);
+        write_u32(&mut dest, 0x0c, ((entries.len() as f32) + 1.0).to_bits());
+        write_u64(&mut dest, 0x10, entries.len() as u64);
         for entry in entries {
             dest.extend_from_slice(&entry);
         }
@@ -674,9 +760,9 @@ mod tests {
             .expect("DestList should create")
             .write_all(&dest)
             .expect("DestList should write");
-        for name in ["1", "2"] {
+        for index in 1..=paths.len() {
             compound
-                .create_stream(format!("/{name}"))
+                .create_stream(format!("/{index}"))
                 .expect("numeric stream should create")
                 .write_all(b"payload")
                 .expect("numeric stream should write");

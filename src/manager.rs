@@ -262,15 +262,19 @@ impl QuickAccessManager {
 
     /// Checks whether Quick Access contains the given path.
     ///
-    /// This is exact **path** membership using Windows path semantics:
-    /// case-insensitive, slash-normalized, and canonicalized when the path
-    /// exists. It is not a substring search; use
+    /// This is exact **path** membership using Windows matching semantics.
+    /// ASCII case, separators, duplicate separators, and `.` components are
+    /// normalized. Paths are canonicalized when possible, so symlinks,
+    /// junctions, short names, and non-ASCII case variants of existing paths
+    /// also match. Canonicalization failures fall back to the lightweight form.
+    /// It is not a substring search; use
     /// [`QuickAccessManager::contains_keyword`] for keyword matching.
     ///
     /// # Errors
     ///
-    /// Returns [`WincentError::InvalidPath`] when `path` is empty. Also returns
-    /// query errors from [`Self::item_paths`].
+    /// Returns [`WincentError::InvalidPath`] when `path` is empty or is not
+    /// representable as UTF-8. Also returns query errors from
+    /// [`Self::item_paths`].
     ///
     /// # Examples
     ///
@@ -310,8 +314,8 @@ impl QuickAccessManager {
     ///
     /// # Errors
     ///
-    /// Returns [`WincentError::InvalidPath`] when `path` is empty, or an error
-    /// if its status cannot be retrieved.
+    /// Returns [`WincentError::InvalidPath`] when `path` is empty or is not
+    /// representable as UTF-8, or an error if its status cannot be retrieved.
     ///
     /// # Examples
     ///
@@ -426,10 +430,11 @@ impl QuickAccessManager {
     ///
     /// # Errors
     ///
-    /// Returns [`WincentError::InvalidPath`] when `path` is empty, missing, or
-    /// is neither a file nor directory; [`WincentError::AlreadyExists`] when the
-    /// item is already present; [`WincentError::QuickAccessLocked`] when a
-    /// cooperating lock denies the mutation; or the underlying operation error.
+    /// Returns [`WincentError::InvalidPath`] when `path` is empty, not
+    /// representable as UTF-8, missing, or is neither a file nor directory;
+    /// [`WincentError::AlreadyExists`] when the item is already present;
+    /// [`WincentError::QuickAccessLocked`] when a cooperating lock denies the
+    /// mutation; or the underlying operation error.
     ///
     /// # Examples
     ///
@@ -464,8 +469,8 @@ impl QuickAccessManager {
     ///
     /// # Errors
     ///
-    /// Returns [`WincentError::InvalidPath`] when `path` is empty, missing, or
-    /// is neither a file nor directory;
+    /// Returns [`WincentError::InvalidPath`] when `path` is empty, not
+    /// representable as UTF-8, missing, or is neither a file nor directory;
     /// [`WincentError::NotInQuickAccess`] if Frequent Folders metadata does not contain
     /// the item; [`WincentError::QuickAccessLocked`] when a cooperating lock
     /// denies the mutation; or an underlying Shell/COM error.

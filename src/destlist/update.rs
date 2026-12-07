@@ -3,7 +3,7 @@
 use crate::destlist::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};
 use crate::destlist::{DestListItemUpdate, DestListPosition};
 use crate::error::WincentError;
-use crate::path::normalize_path_lightweight;
+use crate::path::PathComparisonCache;
 use crate::{QuickAccess, WincentResult};
 use std::io::{Cursor, Write};
 
@@ -19,8 +19,8 @@ const RESERVED_78_OFFSET: usize = 0x78;
 #[derive(Clone)]
 struct MutableEntry {
     entry_id: u64,
-    path_key: String,
-    raw_path_key: String,
+    path: String,
+    raw_path: String,
     score: f32,
     pin_status: i32,
     rank: i32,
@@ -125,10 +125,13 @@ fn select_target(entries: &[MutableEntry], selector: UpdateSelector<'_>) -> Winc
             qa_type,
             target_path,
         } => {
-            let target_key = normalize_path_lightweight(target_path);
+            let mut path_comparisons = PathComparisonCache::default();
             let matches: Vec<_> = entries
                 .iter()
-                .filter(|entry| entry.path_key == target_key || entry.raw_path_key == target_key)
+                .filter(|entry| {
+                    path_comparisons.paths_equal(&entry.path, target_path)
+                        || path_comparisons.paths_equal(&entry.raw_path, target_path)
+                })
                 .map(|entry| entry.entry_id)
                 .collect();
             if matches.is_empty() {
@@ -180,8 +183,8 @@ fn mutable_entries(
                 .to_vec();
             Ok(MutableEntry {
                 entry_id: entry.entry_id(),
-                path_key: normalize_path_lightweight(entry.path()),
-                raw_path_key: normalize_path_lightweight(entry.raw_path()),
+                path: entry.path().to_string(),
+                raw_path: entry.raw_path().to_string(),
                 score: entry.score(),
                 pin_status: entry.pin_status(),
                 rank: entry.rank(),

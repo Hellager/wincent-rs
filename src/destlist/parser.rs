@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::WincentResult;
 use crate::error::WincentError;
-use crate::path::{normalize_path_lightweight, paths_equal};
+use crate::path::{PathComparisonCache, normalize_path_for_ui_dedupe};
 use crate::windows::get_windows_recent_folder;
 
 use super::cfb::{CompoundFile, decode_utf16_lossy, read_i32, read_u16, read_u32, read_u64};
@@ -1111,10 +1111,11 @@ pub(crate) fn frequent_folder_pin_status_from_entries(
     entries: &[DestListEntry],
 ) -> FrequentFolderPinStatus {
     let mut matched = false;
+    let mut path_comparisons = PathComparisonCache::default();
 
     for entry in entries
         .iter()
-        .filter(|entry| paths_equal(entry.path(), path))
+        .filter(|entry| path_comparisons.paths_equal(entry.path(), path))
     {
         matched = true;
         if entry.is_pinned() {
@@ -1304,7 +1305,7 @@ fn is_automatic_destinations_path(path: &str) -> bool {
 }
 
 fn visible_entry_path_key(path: &str) -> String {
-    normalize_path_lightweight(path)
+    normalize_path_for_ui_dedupe(path)
 }
 
 /// Returns the path to the Explorer recent-files `.automaticDestinations-ms` file.
