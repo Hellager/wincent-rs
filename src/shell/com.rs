@@ -1,13 +1,15 @@
-//! COM initialization infrastructure
+//! COM initialization infrastructure.
 //!
-//! Provides unified COM initialization classification logic and RAII lifetime management.
+//! Provides one classification path for `CoInitializeEx` results and one RAII
+//! guard that balances successful initialization, including `S_FALSE`.
+//! Failed initialization calls are not balanced by `CoUninitialize`.
 
-#[cfg(test)]
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HRESULT;
 
-/// Raw result classification for COM initialization
-#[derive(Debug, PartialEq)]
+/// Raw result classification for COM initialization.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ComInitStatus {
     /// S_OK (0): COM initialized successfully for the first time on this thread
     Success,
@@ -19,35 +21,30 @@ pub(crate) enum ComInitStatus {
     OtherError(i32),
 }
 
-/// Classifies a CoInitializeEx HRESULT into a ComInitStatus (single source of truth)
+/// Classifies a `CoInitializeEx` HRESULT into a [`ComInitStatus`].
 pub(crate) fn classify_coinit_result(hr: HRESULT) -> ComInitStatus {
-    const S_OK: i32 = 0;
-    const S_FALSE: i32 = 1;
-    const RPC_E_CHANGED_MODE: i32 = -2147417850_i32;
-
-    match hr.0 {
+    match hr {
         S_OK => ComInitStatus::Success,
         S_FALSE => ComInitStatus::AlreadyInitialized,
         RPC_E_CHANGED_MODE => ComInitStatus::ApartmentMismatch,
-        other => ComInitStatus::OtherError(other),
+        other => ComInitStatus::OtherError(other.0),
     }
 }
 
-/// RAII guard that uninitializes COM when dropped
-#[cfg(test)]
+/// RAII guard that uninitializes COM when dropped.
 #[derive(Debug)]
 pub(crate) struct ComGuard {
     should_uninitialize: bool,
 }
 
-#[cfg(test)]
 impl ComGuard {
-    /// Attempts to initialize COM in STA mode
+    /// Attempts to initialize COM in STA mode on the current thread.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// - `Ok(guard)`: initialization succeeded (S_OK or S_FALSE)
-    /// - `Err(ComInitStatus)`: initialization failed
+    /// Returns [`ComInitStatus::ApartmentMismatch`] when the thread already has
+    /// an incompatible COM apartment, or [`ComInitStatus::OtherError`] for any
+    /// other failing HRESULT.
     pub(crate) fn try_initialize() -> Result<Self, ComInitStatus> {
         // SAFETY: CoInitializeEx is called for the current thread with an STA
         // apartment request. Every successful HRESULT, including S_FALSE, is
@@ -56,22 +53,20 @@ impl ComGuard {
             let hr = CoInitializeEx(Some(std::ptr::null_mut()), COINIT_APARTMENTTHREADED);
 
             match classify_coinit_result(hr) {
-                ComInitStatus::Success => Ok(Self {
-                    should_uninitialize: true,
-                }),
-                // S_FALSE still represents a successful CoInitializeEx call.
-                // COM requires every successful call, including S_FALSE, to be
-                // balanced by CoUninitialize on the same thread.
-                ComInitStatus::AlreadyInitialized => Ok(Self {
-                    should_uninitialize: true,
-                }),
+                ComInitStatus::Success | ComInitStatus::AlreadyInitialized => {
+                    // S_FALSE still represents a successful CoInitializeEx call.
+                    // COM requires every successful call, including S_FALSE, to
+                    // be balanced by CoUninitialize on the same thread.
+                    Ok(Self {
+                        should_uninitialize: true,
+                    })
+                }
                 other => Err(other),
             }
         }
     }
 }
 
-#[cfg(test)]
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninitialize {
@@ -102,12 +97,12 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_s_ok() {
+    fn classifies_s_ok() {
         assert_eq!(classify_coinit_result(HRESULT(0)), ComInitStatus::Success);
     }
 
     #[test]
-    fn test_classify_s_false() {
+    fn classifies_s_false() {
         assert_eq!(
             classify_coinit_result(HRESULT(1)),
             ComInitStatus::AlreadyInitialized
@@ -115,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_apartment_mismatch() {
+    fn classifies_apartment_mismatch() {
         assert_eq!(
             classify_coinit_result(HRESULT(-2147417850_i32)),
             ComInitStatus::ApartmentMismatch
@@ -123,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_other_error() {
+    fn classifies_other_error() {
         assert_eq!(
             classify_coinit_result(HRESULT(-2147024809_i32)),
             ComInitStatus::OtherError(-2147024809_i32)
@@ -131,13 +126,13 @@ mod tests {
     }
 
     #[test]
-    fn test_guard_initialization() {
+    fn com_guard_initializes_sta() {
         let result = ComGuard::try_initialize();
         assert!(result.is_ok());
     }
 
     #[test]
-    fn test_guard_balances_already_initialized_sta() {
+    fn com_guard_balances_already_initialized_sta() {
         // SAFETY: The test pairs each successful CoInitializeEx with a
         // CoUninitialize via TestComGuard or explicit cleanup on the same thread.
         unsafe {
@@ -148,7 +143,10 @@ mod tests {
                         CoUninitialize();
                     }
                     eprintln!(
-                        "skipping test_guard_balances_already_initialized_sta: initial STA setup returned HRESULT {}",
+                        concat!(
+                            "skipping com_guard_balances_already_initialized_sta: ",
+                            "initial STA setup returned HRESULT {}"
+                        ),
                         hr.0
                     );
                     return;
@@ -181,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn test_guard_apartment_mismatch() {
+    fn com_guard_rejects_apartment_mismatch() {
         // SAFETY: The test initializes COM on the current thread and uses
         // TestComGuard to balance successful initialization before returning.
         unsafe {
@@ -192,7 +190,10 @@ mod tests {
                 assert!(matches!(result, Err(ComInitStatus::ApartmentMismatch)));
             } else {
                 eprintln!(
-                    "skipping test_guard_apartment_mismatch: MTA initialization failed with HRESULT {}",
+                    concat!(
+                        "skipping com_guard_rejects_apartment_mismatch: ",
+                        "MTA initialization failed with HRESULT {}"
+                    ),
                     hr.0
                 );
             }

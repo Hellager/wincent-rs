@@ -1,20 +1,20 @@
-//! Windows Quick Access item management
+//! Native Quick Access add, pin, and removal operations.
 //!
-//! Provides system-level manipulation of Quick Access locations including:
-//! - Recent files management
-//! - Frequent folders pinning
-//! - Native add and removal operations
+//! ## Behavior notes
 //!
-//! # Key Functionality
-//! - File addition/removal from Recent Items
-//! - Folder pinning/unpinning operations
-//! - Path validation and sanitization
-//! - Native SHAddToRecentDocs and Shell COM additions
-//!
-//! # Operation Safety
-//! 1. Dedicated STA threading for Shell COM operations
-//! 2. Path validation before execution
-//! 3. Clean error propagation
+//! - Every Shell call runs on a dedicated STA worker supplied by
+//!   [`crate::shell::thread`]. A caller timeout stops only the wait; the worker
+//!   may still complete and affect Explorer state.
+//! - Callers validate path kind before entering this module. These helpers do
+//!   not repeat filesystem metadata checks.
+//! - `pintohome` is a toggle. The pin preflight therefore checks the persisted
+//!   DestList pin state; it cannot observe Explorer UI state that has not been
+//!   persisted yet.
+//! - Recent removal invokes the `remove` verb and treats a successful verb call
+//!   as success. It does not wait for the item to disappear from the UI.
+//! - Frequent-folder removal verifies that the item disappears from the live
+//!   Shell namespace and reports worker-capacity exhaustion distinctly from a
+//!   still-present item.
 
 use super::SHARD_PATHW;
 use crate::{
@@ -22,11 +22,10 @@ use crate::{
     destlist::FrequentFolderPinStatus,
     error::WincentError,
     lock::MutationPermit,
-    path::{PathComparisonCache, PathType, validate_path},
-    shell::query::{FREQUENT_FOLDERS_NAMESPACE, folder_items, item_path, shell_folder},
+    shell::query::{
+        FREQUENT_FOLDERS_NAMESPACE, QUICK_ACCESS_NAMESPACE, find_item_by_path, shell_folder,
+    },
 };
-use std::ffi::OsString;
-use std::os::windows::prelude::*;
 use std::time::{Duration, Instant};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{Folder3, SHAddToRecentDocs};
@@ -37,6 +36,20 @@ const FREQUENT_FOLDER_VERIFICATION_POLL_INTERVAL: Duration = Duration::from_mill
 const FREQUENT_FOLDER_VERIFICATION_MAX_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const REMOVE_FROM_HOME_VERB: &str = "removefromhome";
 const UNPIN_FROM_HOME_VERB: &str = "unpinfromhome";
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum FolderCheck {
+    Present,
+    Absent,
+    WorkerSaturated,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum RemovalOutcome {
+    Removed,
+    StillPresent,
+    WorkerSaturated,
+}
 /// Invokes a Shell verb directly on a folder using the `Folder.Self` pattern.
 ///
 /// This function invokes the verb through the Shell `Namespace(path).Self`
@@ -99,81 +112,31 @@ fn invoke_verb_on_self_current_sta(path: &str, verb: &str) -> WincentResult<()> 
 
 fn contains_frequent_folder_current_sta(path: &str) -> WincentResult<bool> {
     let folder = shell_folder(FREQUENT_FOLDERS_NAMESPACE)?;
-    let items = folder_items(&folder)?;
-    let mut path_comparisons = PathComparisonCache::default();
-
-    // SAFETY: `items` is a live FolderItems collection on the current STA thread.
-    let count = unsafe {
-        items
-            .Count()
-            .map_err(|e| WincentError::SystemError(format!("Failed to get item count: {}", e)))?
-    };
-
-    for index in 0..count {
-        let index_variant = VARIANT::from(index);
-        // SAFETY: The collection is live for the loop and the index VARIANT
-        // lives until Item returns. Per-item failures are skipped.
-        let item = unsafe {
-            match items.Item(&index_variant) {
-                Ok(item) => item,
-                Err(_) => continue,
-            }
-        };
-
-        if let Some(item_path_str) = item_path(&item) {
-            if path_comparisons.paths_equal(&item_path_str, path) {
-                return Ok(true);
-            }
-        }
-    }
-
-    Ok(false)
+    Ok(find_item_by_path(&folder, path, |_| Ok(true))?.is_some())
 }
 
 fn try_invoke_verb_on_frequent_folder_current_sta(path: &str, verb: &str) -> WincentResult<bool> {
     let folder = shell_folder(FREQUENT_FOLDERS_NAMESPACE)?;
-    let items = folder_items(&folder)?;
-    let mut path_comparisons = PathComparisonCache::default();
-
-    // SAFETY: `items` is a live FolderItems collection on the current STA thread.
-    let count = unsafe {
-        items
-            .Count()
-            .map_err(|e| WincentError::SystemError(format!("Failed to get item count: {}", e)))?
+    let Some(item) = find_item_by_path(&folder, path, |_| Ok(true))? else {
+        return Ok(false);
     };
 
-    for index in 0..count {
-        let index_variant = VARIANT::from(index);
-        // SAFETY: The collection is live for the loop and the index VARIANT
-        // lives until Item returns. Per-item failures are skipped.
-        let item = unsafe {
-            match items.Item(&index_variant) {
-                Ok(item) => item,
-                Err(_) => continue,
-            }
-        };
-
-        if let Some(item_path_str) = item_path(&item) {
-            if path_comparisons.paths_equal(&item_path_str, path) {
-                let verb_variant = VARIANT::from(verb);
-                // SAFETY: `item` is a live FolderItem and `verb_variant`
-                // remains alive for the synchronous InvokeVerb call.
-                unsafe {
-                    item.InvokeVerb(&verb_variant).map_err(|e| {
-                        WincentError::SystemError(format!(
-                            "Failed to invoke verb '{}' on {}: {}",
-                            verb, path, e
-                        ))
-                    })?;
-                }
-                return Ok(true);
-            }
-        }
+    let verb_variant = VARIANT::from(verb);
+    // SAFETY: `item` is a live FolderItem and `verb_variant` remains alive for
+    // the synchronous InvokeVerb call.
+    unsafe {
+        item.InvokeVerb(&verb_variant).map_err(|error| {
+            WincentError::SystemError(format!("Failed to invoke verb '{verb}' on {path}: {error}"))
+        })?;
     }
-
-    Ok(false)
+    Ok(true)
 }
 
+/// Invokes a Frequent Folders removal verb and verifies the live Shell view.
+///
+/// Verification runs on separate STA workers while the mutation permit remains
+/// held. A capacity failure is reported as [`WincentError::WorkerSaturated`]
+/// rather than as a still-present item.
 fn remove_frequent_folder_with_verb(
     path: &str,
     verb: &str,
@@ -216,28 +179,25 @@ fn remove_frequent_folder_with_verb(
             )));
         }
         let candidate = candidate.to_owned();
-        match crate::shell::thread::run_on_sta_thread(
+        classify_folder_check(crate::shell::thread::run_on_sta_thread(
             move || contains_frequent_folder_current_sta(&candidate),
             remaining,
-        ) {
-            Err(error) if is_sta_worker_capacity_error(&error) => Ok(true),
-            result => result,
-        }
+        ))
     };
     let mut sleep = std::thread::sleep;
-    if wait_for_frequent_folder_removed(
+    match wait_for_frequent_folder_removed(
         path,
         verification_timeout,
         FREQUENT_FOLDER_VERIFICATION_POLL_INTERVAL,
         &mut contains,
         &mut sleep,
     )? {
-        return Ok(());
+        RemovalOutcome::Removed => Ok(()),
+        RemovalOutcome::StillPresent => Err(WincentError::SystemError(format!(
+            "{verb} completed but Frequent Folders still contains {path}"
+        ))),
+        RemovalOutcome::WorkerSaturated => Err(WincentError::WorkerSaturated),
     }
-
-    Err(WincentError::SystemError(format!(
-        "{verb} completed but Frequent Folders still contains {path}"
-    )))
 }
 
 /// Checks whether a folder is already pinned and invokes `pintohome` when it is not.
@@ -330,37 +290,43 @@ fn pin_frequent_folder_native(
     )
 }
 
+/// Polls until the folder disappears, the timeout expires, or worker capacity
+/// prevents a definitive check.
 fn wait_for_frequent_folder_removed<C, S>(
     path: &str,
     verification_timeout: Duration,
     poll_interval: Duration,
     contains: &mut C,
     sleep: &mut S,
-) -> WincentResult<bool>
+) -> WincentResult<RemovalOutcome>
 where
-    C: FnMut(&str) -> WincentResult<bool>,
+    C: FnMut(&str) -> WincentResult<FolderCheck>,
     S: FnMut(Duration),
 {
     let start = Instant::now();
     let mut poll_interval = poll_interval;
+    let mut last: FolderCheck;
 
-    while start.elapsed() < verification_timeout {
+    loop {
+        last = contains(path)?;
+        if last == FolderCheck::Absent {
+            return Ok(RemovalOutcome::Removed);
+        }
+
         let remaining = verification_timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             break;
         }
 
         sleep(std::cmp::min(poll_interval, remaining));
-        if start.elapsed() >= verification_timeout {
-            break;
-        }
         poll_interval = next_frequent_folder_verification_poll_interval(poll_interval);
-        if !contains(path)? {
-            return Ok(true);
-        }
     }
 
-    Ok(!contains(path)?)
+    Ok(match last {
+        FolderCheck::Present => RemovalOutcome::StillPresent,
+        FolderCheck::WorkerSaturated => RemovalOutcome::WorkerSaturated,
+        FolderCheck::Absent => RemovalOutcome::Removed,
+    })
 }
 
 fn next_frequent_folder_verification_poll_interval(current: Duration) -> Duration {
@@ -373,29 +339,34 @@ fn is_sta_worker_capacity_error(error: &WincentError) -> bool {
     matches!(error, WincentError::WorkerSaturated)
 }
 
+fn classify_folder_check(result: WincentResult<bool>) -> WincentResult<FolderCheck> {
+    match result {
+        Ok(true) => Ok(FolderCheck::Present),
+        Ok(false) => Ok(FolderCheck::Absent),
+        Err(error) if is_sta_worker_capacity_error(&error) => Ok(FolderCheck::WorkerSaturated),
+        Err(error) => Err(error),
+    }
+}
+
 /// Inner: runs on the current STA thread. Only call from within `run_on_sta_thread`.
-fn add_file_to_recent_native_current_sta(path: &str) -> WincentResult<()> {
+fn add_recent_file_native_current_sta(path: &str) -> WincentResult<()> {
     // SAFETY: `path` was validated before reaching here; the wide string is
     // null-terminated and its lifetime extends past the SHAddToRecentDocs call.
     // SHARD_PATHW instructs the Shell to accept a wide-string path pointer.
     unsafe {
-        let file_path_wide: Vec<u16> = OsString::from(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        SHAddToRecentDocs(SHARD_PATHW, Some(file_path_wide.as_ptr() as *const _));
+        let file_path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        SHAddToRecentDocs(SHARD_PATHW, Some(file_path_wide.as_ptr().cast()));
     }
     Ok(())
 }
 
 /// Adds a file to the Windows Recent Items list with `SHAddToRecentDocs`.
 ///
-/// The library requires `path` to exist and be a file before calling
-/// `SHAddToRecentDocs(SHARD_PATHW, path)`. The Windows function itself is more
-/// permissive: experiments accepted missing absolute file-like paths, ignored
-/// existing directories for DestList purposes, and returned no status because
-/// the API has a `void` return type. Keeping validation here gives the public
-/// API deterministic file-only semantics.
+/// The caller must validate that `path` exists and is a file before calling
+/// this function; `QuickAccessBackend` performs that preflight. The Windows
+/// function itself is more permissive: experiments accepted missing absolute
+/// file-like paths, ignored existing directories for DestList purposes, and
+/// returned no status because the API has a `void` return type.
 ///
 /// # Windows Behavior Notes
 ///
@@ -408,75 +379,44 @@ fn add_file_to_recent_native_current_sta(path: &str) -> WincentResult<()> {
 ///   duplicate. Shell persistence is session-sensitive and asynchronous.
 /// - `timeout` limits only how long the caller waits. The Shell operation can
 ///   still complete after the timeout is reported.
-pub(crate) fn add_file_to_recent_native(
+pub(crate) fn add_recent_file_native(
     path: &str,
     timeout: Duration,
     permits: Vec<MutationPermit>,
 ) -> WincentResult<()> {
-    validate_path(path, PathType::File)?;
     let path = path.to_owned();
     crate::shell::thread::run_on_sta_thread_with_permits(
-        move || add_file_to_recent_native_current_sta(&path),
+        move || add_recent_file_native_current_sta(&path),
         timeout,
         permits,
     )
 }
 
-/// Removes a file from the Windows Recent Items list using native COM API
+/// Removes a file from the Windows Quick Access/Home view using native COM.
 ///
-/// This function searches through the Recent Items namespace
-/// (`shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}`) to find a file matching
-/// the given path, then invokes the "remove" Shell verb on it.
+/// The combined Quick Access/Home namespace contains both Recent files and
+/// Frequent folders. This function filters out folders and matches the target
+/// file path before invoking the `remove` Shell verb.
 ///
 /// # Threading Model
 ///
-/// Runs on a dedicated STA thread to avoid the Windows 11 deadlock where
-/// the Recent Items namespace requires cross-process calls to explorer.exe
-/// that need a message pump the calling thread does not have.
+/// Runs on a dedicated STA worker because the namespace requires cross-process
+/// calls to explorer.exe that need a message pump the calling thread may not
+/// have.
 ///
-/// # Search Strategy
+/// # Success semantics
 ///
-/// 1. Opens the Recent Items namespace
-/// 2. Enumerates all items in the namespace
-/// 3. Filters out folders (only processes files)
-/// 4. Compares each file path using a [`PathComparisonCache`]
-/// 5. Invokes "remove" verb on the matching file
-///
-/// # Arguments
-///
-/// * `path` - The full path to the file to be removed
-///
-/// # Returns
-///
-/// Returns `Ok(())` if the file was found and successfully removed.
+/// `Ok(())` means the matching item was found and the `remove` verb was invoked
+/// successfully. It does not guarantee that the item has disappeared from the
+/// open Explorer view or from persisted backing data; inspect state after a
+/// timeout or failed follow-up operation.
 ///
 /// # Errors
 ///
-/// - `NotInQuickAccess`: The file was not found in the Recent Items namespace
-/// - `SystemError`: COM operation failed (e.g., failed to get item count, invoke verb)
-///
-/// # Path Matching
-///
-/// Uses [`PathComparisonCache`] for path comparison, which handles:
-/// - ASCII case insensitivity plus canonicalized non-ASCII paths
-/// - Forward slash vs backslash normalization
-/// - Trailing slash and `.` component differences
-/// - Symlinks and relative paths (via canonicalization)
-///
-/// # Performance
-///
-/// - Typical execution time: 10-50ms
-/// - Performance depends on the number of items in Recent Items (typically 20-50 items)
-///
-/// # Windows 11 Compatibility
-///
-/// This function is specifically designed to work around Windows 11 deadlock issues
-/// by using a dedicated STA thread with a message pump.
-///
-/// # Safety
-///
-/// This function performs unsafe COM operations. The dedicated STA thread ensures
-/// proper COM initialization and message pump availability.
+/// - [`WincentError::NotInQuickAccess`]: no matching file item was found.
+/// - [`WincentError::SystemError`]: Shell enumeration, item path, or verb invocation failed.
+/// - [`WincentError::Timeout`]: the caller stopped waiting; the operation may
+///   still complete later.
 ///
 /// # See Also
 ///
@@ -489,60 +429,36 @@ fn remove_recent_file_native(
     let path = path.to_owned();
     crate::shell::thread::run_on_sta_thread_with_permit(
         move || {
-            let recent_namespace = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}";
-            let folder = shell_folder(recent_namespace)?;
-            let items = folder_items(&folder)?;
-            let mut path_comparisons = PathComparisonCache::default();
-
-            // SAFETY: `items` is a live FolderItems collection on the STA worker.
-            let count = unsafe {
-                items.Count().map_err(|e| {
-                    WincentError::SystemError(format!("Failed to get item count: {}", e))
-                })?
+            let folder = shell_folder(QUICK_ACCESS_NAMESPACE)?;
+            let Some(item) = find_item_by_path(&folder, &path, |item| {
+                // Check if this is a file (not folder).
+                // SAFETY: `item` is a live FolderItem from the Shell collection.
+                unsafe { item.IsFolder() }
+                    .map(|is_folder| !bool::from(is_folder))
+                    .map_err(|error| {
+                        WincentError::SystemError(format!(
+                            "Failed to classify Shell item as file or folder: {error}"
+                        ))
+                    })
+            })?
+            else {
+                return Err(WincentError::not_in_quick_access(
+                    path,
+                    QuickAccess::RecentFiles,
+                ));
             };
 
-            // Search for the target file
-            for index in 0..count {
-                let index_variant = VARIANT::from(index);
-                // SAFETY: `items` is live for this loop and the VARIANT index
-                // lives until Item returns. Per-item failures are skipped.
-                let item = unsafe {
-                    match items.Item(&index_variant) {
-                        Ok(item) => item,
-                        Err(_) => continue,
-                    }
-                };
-
-                // Check if this is a file (not folder)
-                // SAFETY: `item` is a live FolderItem returned by the Shell collection.
-                let is_folder = unsafe { item.IsFolder().map(bool::from).unwrap_or(true) };
-                if is_folder {
-                    continue;
-                }
-
-                if let Some(item_path_str) = item_path(&item) {
-                    if path_comparisons.paths_equal(&item_path_str, &path) {
-                        // Found the file, invoke remove verb
-                        let verb_variant = VARIANT::from("remove");
-                        // SAFETY: `item` is a live FolderItem and the verb
-                        // VARIANT remains alive until InvokeVerb returns.
-                        unsafe {
-                            item.InvokeVerb(&verb_variant).map_err(|e| {
-                                WincentError::SystemError(format!(
-                                    "Failed to invoke 'remove' verb on {}: {}",
-                                    path, e
-                                ))
-                            })?;
-                        }
-                        return Ok(());
-                    }
-                }
+            let verb_variant = VARIANT::from("remove");
+            // SAFETY: `item` is a live FolderItem and the verb VARIANT remains
+            // alive until InvokeVerb returns.
+            unsafe {
+                item.InvokeVerb(&verb_variant).map_err(|error| {
+                    WincentError::SystemError(format!(
+                        "Failed to invoke 'remove' verb on {path}: {error}"
+                    ))
+                })?;
             }
-
-            Err(WincentError::not_in_quick_access(
-                path,
-                QuickAccess::RecentFiles,
-            ))
+            Ok(())
         },
         timeout,
         permit,
@@ -551,9 +467,9 @@ fn remove_recent_file_native(
 
 /// Pins a folder to the Windows Quick Access Frequent Folders list with COM.
 ///
-/// The folder must exist and be a directory. The implementation performs its
-/// pinned-state check and invokes the canonical `pintohome` verb through native
-/// Shell COM on one dedicated STA thread.
+/// The caller must validate that the folder exists and is a directory. The
+/// implementation performs its pinned-state check and invokes the canonical
+/// `pintohome` verb through native Shell COM on one dedicated STA worker.
 ///
 /// Observed Windows 10 22H2 behavior:
 ///
@@ -564,11 +480,16 @@ fn remove_recent_file_native(
 /// - `pintohome` can act like a toggle, so the same STA flow rejects an already
 ///   pinned path before invoking the verb.
 ///
+/// The pin preflight reads the persisted DestList pin state. It cannot observe
+/// an Explorer UI pin that has not yet been persisted, so a concurrent UI change
+/// can still race with this check.
+///
 /// # Errors
 ///
-/// - `InvalidPath`: Path validation failed (not a directory, doesn't exist)
-/// - `AlreadyExists`: The folder is already pinned
-/// - `SystemError` or `Timeout`: Native COM failed or the caller stopped waiting
+/// - [`WincentError::AlreadyExists`]: the folder is already pinned in persisted
+///   DestList state.
+/// - [`WincentError::SystemError`] or [`WincentError::Timeout`]: native COM
+///   failed or the caller stopped waiting.
 ///
 /// # See Also
 ///
@@ -579,16 +500,14 @@ pub(crate) fn pin_frequent_folder(
     timeout: std::time::Duration,
     permit: MutationPermit,
 ) -> WincentResult<()> {
-    validate_path(path, PathType::Directory)?;
     pin_frequent_folder_native(path, timeout, permit)
 }
 
-/****************************************************** Handle Quick Access ******************************************************/
-
-/// Removes a file from Windows Recent Files with a custom COM STA thread timeout.
+/// Removes a file from Windows Quick Access with a custom COM STA thread timeout.
 ///
 /// Internal timeout-aware variant used by [`crate::manager::QuickAccessManager::remove_item`].
-/// Removal is performed only through the native Shell COM path.
+/// Success means the `remove` verb was invoked, not that the item is already
+/// absent from the open view or persisted data.
 ///
 /// # Arguments
 ///
@@ -602,7 +521,6 @@ pub(crate) fn remove_from_recent_files_with_timeout(
     permit: MutationPermit,
 ) -> WincentResult<()> {
     crate::shell::thread::validate_timeout(timeout)?;
-    validate_path(path, PathType::File)?;
     remove_recent_file_native(path, timeout, permit)
 }
 
@@ -635,7 +553,6 @@ pub(crate) fn remove_unpinned_frequent_folder_with_timeout(
     permit: MutationPermit,
 ) -> WincentResult<()> {
     crate::shell::thread::validate_timeout(timeout)?;
-    validate_path(path, PathType::Directory)?;
     remove_frequent_folder_with_verb(path, REMOVE_FROM_HOME_VERB, timeout, permit)
 }
 
@@ -647,13 +564,13 @@ pub(crate) fn remove_pinned_frequent_folder_with_timeout(
     permit: MutationPermit,
 ) -> WincentResult<()> {
     crate::shell::thread::validate_timeout(timeout)?;
-    validate_path(path, PathType::Directory)?;
     remove_frequent_folder_with_verb(path, UNPIN_FROM_HOME_VERB, timeout, permit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path::PathComparisonCache;
     use std::cell::{Cell, RefCell};
 
     #[test]
@@ -718,20 +635,52 @@ mod tests {
     #[test]
     fn removal_wait_stops_when_folder_disappears() -> WincentResult<()> {
         let checks = Cell::new(0);
-        let removed = wait_for_frequent_folder_removed(
+        let outcome = wait_for_frequent_folder_removed(
             "C:\\Folder",
             Duration::from_millis(10),
             Duration::from_millis(1),
             &mut |_| {
                 let current = checks.get();
                 checks.set(current + 1);
-                Ok(current > 0)
+                Ok(if current == 0 {
+                    FolderCheck::Present
+                } else {
+                    FolderCheck::Absent
+                })
             },
             &mut std::thread::sleep,
         )?;
 
-        assert!(removed);
-        assert_eq!(checks.get(), 1);
+        assert_eq!(outcome, RemovalOutcome::Removed);
+        assert_eq!(checks.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn removal_wait_reports_worker_saturation() -> WincentResult<()> {
+        let outcome = wait_for_frequent_folder_removed(
+            "C:\\Folder",
+            Duration::ZERO,
+            Duration::from_millis(1),
+            &mut |_| Ok(FolderCheck::WorkerSaturated),
+            &mut |_| {},
+        )?;
+
+        assert_eq!(outcome, RemovalOutcome::WorkerSaturated);
+        Ok(())
+    }
+
+    #[test]
+    fn removal_wait_reports_still_present_after_timeout() -> WincentResult<()> {
+        let outcome = wait_for_frequent_folder_removed(
+            "C:\\Folder",
+            Duration::ZERO,
+            Duration::from_millis(1),
+            &mut |_| Ok(FolderCheck::Present),
+            &mut |_| {},
+        )?;
+
+        assert_eq!(outcome, RemovalOutcome::StillPresent);
         Ok(())
     }
 
@@ -757,10 +706,15 @@ mod tests {
     }
 
     #[test]
-    fn removal_verification_retries_when_sta_workers_are_temporarily_full() {
+    fn removal_verification_retries_when_sta_workers_are_temporarily_full() -> WincentResult<()> {
         assert!(is_sta_worker_capacity_error(&WincentError::WorkerSaturated));
         assert!(!is_sta_worker_capacity_error(&WincentError::Timeout(
             "COM STA thread timed out after 1s".to_string()
         )));
+        assert_eq!(
+            classify_folder_check(Err(WincentError::WorkerSaturated))?,
+            FolderCheck::WorkerSaturated
+        );
+        Ok(())
     }
 }

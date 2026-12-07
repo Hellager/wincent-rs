@@ -1,4 +1,14 @@
-use super::com::{ComInitStatus, classify_coinit_result};
+//! Dedicated STA workers and timeout handling for Shell COM calls.
+//!
+//! Each operation runs on a fresh thread initialized as an STA apartment. The
+//! caller waits only up to its timeout; a timed-out worker may still finish and
+//! mutate Explorer state later. Active workers are capped so repeated timeouts
+//! cannot accumulate unbounded Shell threads.
+//!
+//! Resource arguments (mutation permits, test probes) are moved onto the worker
+//! and remain held until the worker exits, not merely until the caller returns.
+
+use super::com::{ComGuard, ComInitStatus};
 use crate::lock::MutationPermit;
 use crate::{WincentResult, error::WincentError};
 use std::panic::AssertUnwindSafe;
@@ -7,7 +17,6 @@ use std::sync::{
     mpsc::{self, Receiver, RecvTimeoutError},
 };
 use std::time::Duration;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
 // Normal Quick Access use usually has at most one or two concurrent Shell COM
 // operations. This cap is a guardrail against repeated timeouts accumulating
@@ -15,6 +24,11 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 const MAX_ACTIVE_STA_WORKERS: usize = 4;
 static ACTIVE_STA_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Validates that a caller-supplied timeout is non-zero.
+///
+/// # Errors
+///
+/// Returns [`WincentError::InvalidArgument`] for `Duration::ZERO`.
 pub(crate) fn validate_timeout(timeout: Duration) -> WincentResult<()> {
     if timeout.is_zero() {
         return Err(WincentError::InvalidArgument(
@@ -22,18 +36,6 @@ pub(crate) fn validate_timeout(timeout: Duration) -> WincentResult<()> {
         ));
     }
     Ok(())
-}
-
-struct StaComGuard;
-
-impl Drop for StaComGuard {
-    fn drop(&mut self) {
-        // SAFETY: StaComGuard is created only after CoInitializeEx succeeds on
-        // this worker thread and is dropped before the thread exits.
-        unsafe {
-            CoUninitialize();
-        }
-    }
 }
 
 struct ActiveStaWorkerGuard;
@@ -60,11 +62,16 @@ fn acquire_active_sta_worker() -> WincentResult<ActiveStaWorkerGuard> {
     }
 }
 
+/// Waits for a worker result, distinguishing timeout from worker disconnect.
 fn recv_sta_result<T>(rx: Receiver<WincentResult<T>>, timeout: Duration) -> WincentResult<T> {
     match rx.recv_timeout(timeout) {
         Ok(result) => result,
         Err(RecvTimeoutError::Timeout) => Err(WincentError::Timeout(format!(
-            "COM STA thread timed out after {}s; the caller stopped waiting, but the underlying Shell COM operation may still complete later and affect Explorer state.",
+            concat!(
+                "COM STA thread timed out after {}s; the caller stopped waiting, ",
+                "but the underlying Shell COM operation may still complete later ",
+                "and affect Explorer state."
+            ),
             timeout.as_secs_f64()
         ))),
         Err(RecvTimeoutError::Disconnected) => Err(WincentError::SystemError(
@@ -105,39 +112,29 @@ where
         .name("wincent-com-sta".into())
         .spawn(move || {
             let _active_worker = active_worker;
-            // SAFETY: This is the first COM setup performed by the dedicated
-            // worker. Successful initialization is balanced by StaComGuard on
-            // the same thread.
-            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-
-            match classify_coinit_result(hr) {
-                ComInitStatus::Success => {
-                    // Normal case: new thread first-time initialization
-                }
-                ComInitStatus::AlreadyInitialized => {
-                    // Unexpected: new thread should not return S_FALSE.
-                    // Continue for robustness; S_FALSE is still a successful
-                    // CoInitializeEx call and is balanced by StaComGuard below.
-                }
-                ComInitStatus::ApartmentMismatch => {
-                    // Failed CoInitializeEx calls do not require CoUninitialize.
+            // The guard balances both S_OK and S_FALSE. Failed initialization
+            // calls return before a guard is created, as required by COM.
+            let _com = match ComGuard::try_initialize() {
+                Ok(guard) => guard,
+                Err(ComInitStatus::ApartmentMismatch) => {
                     let _ = tx.send(Err(WincentError::ComApartmentMismatch(
                         "Thread already initialized with incompatible COM apartment model"
                             .to_string(),
                     )));
                     return;
                 }
-                ComInitStatus::OtherError(hr_code) => {
-                    // Failed CoInitializeEx calls do not require CoUninitialize.
+                Err(ComInitStatus::OtherError(hr_code)) => {
                     let _ = tx.send(Err(WincentError::SystemError(format!(
                         "COM init on STA thread failed: 0x{:08X}",
                         hr_code
                     ))));
                     return;
                 }
-            }
+                Err(ComInitStatus::Success | ComInitStatus::AlreadyInitialized) => {
+                    unreachable!("successful COM initialization must return a guard")
+                }
+            };
 
-            let _com = StaComGuard;
             let result = std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
                 let msg = payload
                     .downcast_ref::<&str>()
@@ -158,7 +155,7 @@ where
     recv_sta_result(rx, timeout)
 }
 
-/// Keeps the admission handle on the worker even after the caller times out.
+/// Keeps one admission handle on the worker even after the caller times out.
 pub(crate) fn run_on_sta_thread_with_permit<F, T>(
     f: F,
     timeout: Duration,
@@ -168,9 +165,11 @@ where
     F: FnOnce() -> WincentResult<T> + Send + 'static,
     T: Send + 'static,
 {
-    run_on_sta_thread_with_permits(f, timeout, vec![permit])
+    run_on_sta_thread_with_resources(f, timeout, permit)
 }
 
+/// Keeps multiple admission handles on the worker even after the caller times
+/// out. All handles are released only when the worker exits.
 pub(crate) fn run_on_sta_thread_with_permits<F, T>(
     f: F,
     timeout: Duration,
@@ -229,7 +228,7 @@ mod tests {
 
     #[test]
     #[serial(com_thread_active_workers)]
-    fn test_run_on_sta_thread_zero_timeout_rejected() {
+    fn sta_worker_rejects_zero_timeout() {
         wait_for_idle_workers();
         // Duration::ZERO must be rejected immediately with InvalidArgument,
         // not silently converted to a near-instant recv_timeout that races.
@@ -242,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn test_recv_sta_result_timeout_is_distinct() {
+    fn recv_timeout_is_distinct() {
         let (_tx, rx) = mpsc::channel::<WincentResult<()>>();
         let result = recv_sta_result(rx, std::time::Duration::from_millis(1));
 
@@ -294,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn test_recv_sta_result_disconnected_is_distinct() {
+    fn recv_disconnect_is_distinct() {
         let (tx, rx) = mpsc::channel::<WincentResult<()>>();
         drop(tx);
 
@@ -315,7 +314,7 @@ mod tests {
 
     #[test]
     #[serial(com_thread_active_workers)]
-    fn test_run_on_sta_thread_success() {
+    fn sta_worker_returns_closure_result() {
         wait_for_idle_workers();
         // Tests the normal path: new thread, S_OK from CoInitializeEx
         let result = run_on_sta_thread(|| Ok(42), std::time::Duration::from_secs(10));
@@ -324,7 +323,7 @@ mod tests {
 
     #[test]
     #[serial(com_thread_active_workers)]
-    fn test_run_on_sta_thread_error_propagation() {
+    fn sta_worker_propagates_errors() {
         wait_for_idle_workers();
         // Tests that errors from the closure are properly propagated
         let result: WincentResult<()> = run_on_sta_thread(
@@ -336,7 +335,7 @@ mod tests {
 
     #[test]
     #[serial(com_thread_active_workers)]
-    fn test_run_on_sta_thread_multiple_calls() {
+    fn sta_worker_supports_sequential_calls() {
         wait_for_idle_workers();
         // Verify multiple calls work correctly (no COM reference leaks)
         // Each call spawns a new thread, so each should get S_OK
@@ -348,7 +347,7 @@ mod tests {
 
     #[test]
     #[serial(com_thread_active_workers)]
-    fn test_run_on_sta_thread_panic_becomes_system_error() {
+    fn sta_worker_panic_becomes_system_error() {
         wait_for_idle_workers();
         // A panicking closure must not leak COM state or produce a misleading
         // "timed out / disconnected" error — it should surface as SystemError.
@@ -365,7 +364,7 @@ mod tests {
 
     #[test]
     #[serial(com_thread_active_workers)]
-    fn test_active_worker_limit_rejects_extra_worker_and_recovers() {
+    fn active_worker_limit_rejects_extra_and_recovers() {
         wait_for_idle_workers();
         let release_pair = Arc::new((Mutex::new(false), Condvar::new()));
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -468,10 +467,7 @@ mod tests {
         );
     }
 
-    // Note: The S_FALSE and RPC_E_CHANGED_MODE branches in run_on_sta_thread()
-    // are defensive code paths that are difficult to trigger in tests:
-    // - S_FALSE: Would require COM to already be initialized on a new thread (unlikely)
-    // - RPC_E_CHANGED_MODE: Would require the new thread to have incompatible apartment (unlikely)
-    // These branches are tested indirectly through the main implementation tests
-    // (handle.rs, empty.rs, query.rs) which verify the same logic.
+    // The S_FALSE and RPC_E_CHANGED_MODE branches are covered directly by the
+    // ComGuard tests in `super::com`; spawning a fresh thread normally produces
+    // only S_OK.
 }

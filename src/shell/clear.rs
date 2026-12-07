@@ -1,18 +1,31 @@
 //! Native Quick Access clearing primitives.
+//!
+//! Recent Files are cleared through `SHAddToRecentDocs(SHARD_PATHW, NULL)` on
+//! an STA worker. Frequent Folders cleanup is synchronous filesystem work: it
+//! deletes matching Recent shortcuts first, then removes the Frequent Folders
+//! backing file. Partial cleanup is possible if a later step fails.
+//!
+//! The filesystem cleanup has no timeout boundary and does not cancel an
+//! in-flight Explorer write.
 
 use super::SHARD_PATHW;
 use crate::{
     WincentResult,
-    destlist::{frequent_folders_dest_path, parse_file},
+    destlist::{frequent_folders_dest_path, parse_file_if_exists},
     error::WincentError,
     lock::MutationPermit,
-    path::PathComparisonCache,
+    path::normalize_path_for_comparison_with,
     recent_links,
 };
-use std::{io::ErrorKind, path::Path, time::Duration};
+use std::{collections::HashSet, io::ErrorKind, path::Path, time::Duration};
 use windows::Win32::UI::Shell::SHAddToRecentDocs;
 
-/// Clears the Windows Recent Files list via a dedicated STA thread.
+/// Clears the Windows Recent Files list via a dedicated STA worker.
+///
+/// # Errors
+///
+/// Returns timeout, worker-capacity, or COM setup errors from
+/// [`super::thread::run_on_sta_thread_with_permit`].
 pub(crate) fn clear_recent_files(timeout: Duration, permit: MutationPermit) -> WincentResult<()> {
     super::thread::run_on_sta_thread_with_permit(
         || {
@@ -33,11 +46,21 @@ pub(crate) fn clear_recent_files(timeout: Duration, permit: MutationPermit) -> W
 /// remain. This is synchronous filesystem cleanup and has no timeout boundary.
 pub(crate) fn clear_frequent_folders_filesystem() -> WincentResult<()> {
     let jumplist_file = frequent_folders_dest_path()?;
-    if !jumplist_file.try_exists().map_err(WincentError::Io)? {
-        return Ok(());
-    }
+    clear_frequent_folders_filesystem_at(&jumplist_file, |targets| {
+        recent_links::delete_recent_links_for_targets(targets).map(|_| ())
+    })
+}
 
-    let parsed = parse_file(&jumplist_file)?;
+fn clear_frequent_folders_filesystem_at<F>(
+    jumplist_file: &Path,
+    delete_links: F,
+) -> WincentResult<()>
+where
+    F: FnOnce(&[String]) -> WincentResult<()>,
+{
+    let Some(parsed) = parse_file_if_exists(jumplist_file)? else {
+        return Ok(());
+    };
     let paths = unique_paths(
         parsed
             .dest_list()
@@ -46,26 +69,23 @@ pub(crate) fn clear_frequent_folders_filesystem() -> WincentResult<()> {
             .map(crate::destlist::DestListEntry::path),
     );
 
-    clear_frequent_folders_data(
-        &paths,
-        |targets| recent_links::delete_recent_links_for_targets(targets).map(|_| ()),
-        || remove_file_if_present(&jumplist_file),
-    )
+    clear_frequent_folders_data(&paths, delete_links, || {
+        remove_file_if_present(jumplist_file)
+    })
 }
 
 fn unique_paths<'path>(paths: impl IntoIterator<Item = &'path str>) -> Vec<String> {
-    let mut unique: Vec<String> = Vec::new();
-    let mut path_comparisons = PathComparisonCache::default();
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
 
     for path in paths {
-        if path.is_empty()
-            || unique
-                .iter()
-                .any(|existing| path_comparisons.paths_equal(existing, path))
-        {
+        if path.is_empty() {
             continue;
         }
-        unique.push(path.to_owned());
+        let key = normalize_path_for_comparison_with(path, |value| value.canonicalize());
+        if seen.insert(key) {
+            unique.push(path.to_owned());
+        }
     }
 
     unique
@@ -102,6 +122,17 @@ mod tests {
         let paths = ["", "C:\\Work", "c:/work/", "C:\\Other"];
 
         assert_eq!(unique_paths(paths), vec!["C:\\Work", "C:\\Other"]);
+    }
+
+    #[test]
+    fn missing_frequent_backing_file_is_already_clear() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let missing = directory.path().join("missing.automaticDestinations-ms");
+
+        clear_frequent_folders_filesystem_at(&missing, |_| {
+            panic!("missing backing file must not trigger link cleanup")
+        })?;
+        Ok(())
     }
 
     #[test]

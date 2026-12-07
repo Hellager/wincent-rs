@@ -3,6 +3,18 @@
 ### Changed
 - `QuickAccessManager::item_status` now applies the same Folder Options
   hidden/protected-item filtering as `item_paths`.
+- Shell COM initialization now uses one production RAII guard and the official
+  `S_OK`/`S_FALSE`/`RPC_E_CHANGED_MODE`/`SHARD_PATHW` constants.
+- Shell namespace identifiers are centralized, and Shell item enumeration is
+  shared across Recent and Frequent Folder operations.
+- Recent removal documents that `Ok(())` means the `remove` verb was invoked,
+  not that the item is already absent from the UI or persisted data.
+- Shell mutation entry points rely on the backend path-type preflight instead
+  of repeating metadata validation.
+- Explorer refresh matching checks both location URL and resolved path against
+  known non-recent namespaces, and reports failed window refreshes in errors.
+- `WincentError::WorkerSaturated` also covers post-mutation verification
+  capacity failures; that case leaves the mutation outcome indeterminate.
 - Path matching now normalizes separators, duplicate separators, and `.`
   components lexically, uses an ASCII case-insensitive fast path, and defers
   non-ASCII case handling to canonicalization. Explorer-style UI deduplication
@@ -19,6 +31,12 @@
   `WincentError::InvalidPath` instead of `WincentError::Io`.
 - Path conversion rejects non-Unicode OS paths with `WincentError::InvalidPath`
   instead of silently replacing invalid sequences.
+- Frequent Folders clearing treats a backing file that disappears between the
+  existence check and parsing as already cleared.
+- Frequent Folder removal verification reports STA worker saturation instead of
+  the misleading "still contains" error.
+- Shell item path read failures are no longer collapsed into
+  `NotInQuickAccess` without an underlying error.
 
 ### Removed
 - `VisibilityTarget::All`; use the precise `RecentFiles`, `FrequentFolders`,

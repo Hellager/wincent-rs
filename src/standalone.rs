@@ -4,7 +4,9 @@
 //! nonzero caller-supplied [`Duration`]. The timeout bounds each supported
 //! Shell/COM wait, not the entire multi-step workflow or filesystem access.
 //! It does not cancel native work already running. Do not automatically retry
-//! a timed-out mutation; inspect the resulting state first.
+//! a timed-out mutation; inspect the resulting state first. A
+//! [`WincentError::WorkerSaturated`] returned during post-mutation verification
+//! also leaves the outcome indeterminate and requires inspection.
 //!
 //! Lock functions return owned guards. Keep the guard alive until unlocking.
 //! Dropping it or calling `unlock` releases the lock without cleaning up new

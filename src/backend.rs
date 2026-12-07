@@ -9,7 +9,7 @@ use crate::{
     shell::{
         clear,
         mutation::{
-            add_file_to_recent_native, add_to_frequent_folders_with_timeout,
+            add_recent_file_native, add_to_frequent_folders_with_timeout,
             remove_from_recent_files_with_timeout, remove_pinned_frequent_folder_with_timeout,
             remove_unpinned_frequent_folder_with_timeout,
         },
@@ -20,8 +20,11 @@ use std::time::Duration;
 
 /// Owns system mutation admission for every backend mutation operation.
 ///
-/// Facade layers may perform validation and membership preflights, but must not
-/// acquire [`MutationPermit`] handles before calling these mutation methods.
+/// Facade layers perform path-type validation through [`Self::path_type`] and
+/// membership preflights before calling mutation methods. Implementations may
+/// rely on that preflight and should not repeat filesystem metadata validation.
+/// Facades must not acquire [`MutationPermit`] handles before calling these
+/// mutation methods.
 pub(crate) trait QuickAccessBackend: Send + Sync {
     fn path_type(&self, path: &str) -> WincentResult<PathType> {
         crate::path::detect_path_type(path)
@@ -182,7 +185,7 @@ impl QuickAccessBackend for SystemQuickAccessBackend {
 
     fn add_recent_file(&self, path: &str, timeout: Duration) -> WincentResult<()> {
         let permits = MutationPermit::acquire(QuickAccessLockTarget::All)?;
-        add_file_to_recent_native(path, timeout, permits)
+        add_recent_file_native(path, timeout, permits)
     }
 
     fn add_frequent_folder(&self, path: &str, timeout: Duration) -> WincentResult<()> {

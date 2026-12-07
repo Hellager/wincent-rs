@@ -187,7 +187,8 @@ impl PathType {
 
 /// Identifies an existing path as a regular file or directory.
 ///
-/// Symlinks and junctions are followed. Other metadata failures are returned as
+/// Symlinks and junctions are followed. Missing, malformed, or non-file entries
+/// become [`WincentError::InvalidPath`]; other metadata failures are returned as
 /// [`WincentError::Io`].
 pub(crate) fn detect_path_type(path: &str) -> WincentResult<PathType> {
     detect_path_type_with(path, |value| {
@@ -219,36 +220,6 @@ where
     })?;
     path_type
         .ok_or_else(|| WincentError::invalid_path(path, "Path is neither a file nor a directory"))
-}
-
-/// Validates that a path exists and matches the expected type.
-///
-/// # Errors
-///
-/// Returns [`WincentError::InvalidPath`] when the path is empty, missing,
-/// malformed, or has a different type. Other metadata failures are returned as
-/// [`WincentError::Io`].
-pub(crate) fn validate_path(path: &str, expected_type: PathType) -> WincentResult<()> {
-    validate_path_with(path, expected_type, detect_path_type)
-}
-
-fn validate_path_with<F>(path: &str, expected_type: PathType, probe: F) -> WincentResult<()>
-where
-    F: FnOnce(&str) -> WincentResult<PathType>,
-{
-    let actual_type = probe(path)?;
-    if actual_type == expected_type {
-        Ok(())
-    } else {
-        Err(WincentError::invalid_path(
-            path,
-            format!(
-                "Expected a {} path, found a {}",
-                expected_type.as_str(),
-                actual_type.as_str()
-            ),
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -458,26 +429,5 @@ mod tests {
             "\\\\?\\UNC\\offline\\share\\two.txt",
             |_| panic!("extended UNC path must not be canonicalized"),
         ));
-    }
-
-    #[test]
-    fn validates_expected_path_type_without_file_system_access() -> WincentResult<()> {
-        validate_path_with("C:\\directory", PathType::Directory, |_| {
-            Ok(PathType::Directory)
-        })?;
-        validate_path_with("C:\\file.txt", PathType::File, |_| Ok(PathType::File))?;
-        assert!(
-            validate_path_with("C:\\directory", PathType::File, |_| {
-                Ok(PathType::Directory)
-            })
-            .is_err()
-        );
-        assert!(
-            validate_path_with("C:\\file.txt", PathType::Directory, |_| {
-                Ok(PathType::File)
-            })
-            .is_err()
-        );
-        Ok(())
     }
 }

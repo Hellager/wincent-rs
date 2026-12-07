@@ -100,9 +100,12 @@ pub enum WincentError {
     #[error("Operation timed out: {0}")]
     Timeout(String),
 
-    /// The active Shell COM worker limit prevented a new operation from starting.
+    /// The active Shell COM worker limit prevented an operation or verification
+    /// step from starting.
     ///
-    /// Unlike [`WincentError::Timeout`], the rejected operation was not started.
+    /// When returned before a mutation starts, the operation was not started.
+    /// When returned during post-mutation verification, the mutation may already
+    /// have run and the outcome is indeterminate; inspect state before retrying.
     #[error("Shell COM worker capacity is exhausted")]
     WorkerSaturated,
 

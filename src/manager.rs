@@ -858,7 +858,7 @@ mod tests {
         get_item_timeouts: Mutex<Vec<Duration>>,
         get_items_error: Mutex<Option<WincentError>>,
         refresh_timeouts: Mutex<Vec<Duration>>,
-        validate_path_error: Mutex<Option<WincentError>>,
+        path_type_error: Mutex<Option<WincentError>>,
         add_frequent_folder_error: Mutex<Option<WincentError>>,
         remove_recent_file_error: Mutex<Option<WincentError>>,
         frequent_pin_status: Mutex<Option<crate::destlist::FrequentFolderPinStatus>>,
@@ -873,7 +873,7 @@ mod tests {
                 get_item_timeouts: Mutex::new(Vec::new()),
                 get_items_error: Mutex::new(None),
                 refresh_timeouts: Mutex::new(Vec::new()),
-                validate_path_error: Mutex::new(None),
+                path_type_error: Mutex::new(None),
                 add_frequent_folder_error: Mutex::new(None),
                 remove_recent_file_error: Mutex::new(None),
                 frequent_pin_status: Mutex::new(None),
@@ -893,8 +893,8 @@ mod tests {
             self.get_item_timeouts.lock().unwrap().clone()
         }
 
-        fn fail_validate_path_with(&self, error: WincentError) {
-            *self.validate_path_error.lock().unwrap() = Some(error);
+        fn fail_path_type_with(&self, error: WincentError) {
+            *self.path_type_error.lock().unwrap() = Some(error);
         }
 
         fn fail_get_items_with(&self, error: WincentError) {
@@ -916,7 +916,7 @@ mod tests {
 
     impl crate::backend::QuickAccessBackend for FakeBackend {
         fn path_type(&self, path: &str) -> WincentResult<crate::path::PathType> {
-            if let Some(error) = self.validate_path_error.lock().unwrap().take() {
+            if let Some(error) = self.path_type_error.lock().unwrap().take() {
                 return Err(error);
             }
             if Path::new(path).extension().is_some() {
@@ -1286,8 +1286,7 @@ mod tests {
     #[test]
     fn add_item_path_type_error_skips_membership_preflight() {
         let backend = Arc::new(FakeBackend::default());
-        backend
-            .fail_validate_path_with(WincentError::invalid_path_reason("Path is not a directory"));
+        backend.fail_path_type_with(WincentError::invalid_path_reason("Path is not a directory"));
         let manager =
             QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend.clone());
 
