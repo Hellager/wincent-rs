@@ -192,17 +192,6 @@ pub(crate) enum PathType {
     Directory,
 }
 
-impl PathType {
-    /// Returns `file` or `directory` for diagnostics.
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Directory => "directory",
-        }
-    }
-}
-
 /// Identifies an existing path as a regular file or directory.
 ///
 /// Symlinks and junctions are followed. Missing, malformed, or non-file entries

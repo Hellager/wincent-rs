@@ -60,6 +60,8 @@
   individual status slots instead.
 - `WincentError::UnknownQuickAccessType`; no public API produces a numeric
   Quick Access category.
+- The public `standalone` module, its crate-root and prelude re-exports, and the
+  `examples/standalone.rs` example; use `QuickAccessManager` instead.
 
 ## [0.3.4-alpha.4] - 2026-11-24
 

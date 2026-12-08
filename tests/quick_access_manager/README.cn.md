@@ -1,6 +1,6 @@
 # QuickAccessManager 综合 VM 测试
 
-面向新 Windows 系统版本的 manager 与独立函数公开 API 验收套件。只在指定 VMware guest 中执行；
+面向新 Windows 系统版本的 manager 公开 API 验收套件。只在指定 VMware guest 中执行；
 宿主只编译、传文件、取证和回滚，不运行任何 Quick Access 测试。
 
 ## 运行
@@ -165,8 +165,6 @@ Win11 使用同一套测试，仅改为 `-Platform win11` 并指定对应 VM。
 | 可见性 | 四种 target 的 hide/read/show/read；All 不含 Start；混合状态 All=false；fixture 前显式启用 Start 跟踪 |
 | 刷新 | 打开的 Quick Access/Home 窗口；有内容和清空后 API 返回成功，不将其描述为像素级 UI 验证 |
 | 清空 | 每种类别都先种入文件与目录；检查目标消失及另一类别保留；重复清空；允许 Windows 重建默认 pin |
-| 独立函数 | 与 manager 及独立 Shell 查询对照；显式超时、零超时拒绝、路径类型、固定状态、已有未固定目录转固定、两种目录移除、分类清空与刷新 |
-| 独立锁 | 类型化锁对象、不同类别共存、重复加锁、manager 互操作、跨进程阻断、普通解锁保留 `.lnk`、显式清理、删除失败报告和锁释放 |
 | 非 DestList 单元测试 | 自动枚举并逐项运行 `src` 下所有非 `destlist` 测试；覆盖纯逻辑、超时、并发资源生命周期和错误分类 |
 
 原生写入后使用有界轮询等待持久化，不将 `Ok(())` 等同于立即可见，不自动重试超时 mutation。
@@ -176,7 +174,6 @@ Win11 使用同一套测试，仅改为 `-Platform win11` 并指定对应 VM。
 前 3 个 Recent 文件按 **66 秒间隔**加入，以原生方式生成可见的未固定父目录。
 短时重复访问会合并计分，仅快速加入 25 个文件不足以生成该 fixture。
 这两个等待是测试数据的必要准备，不是性能计时；含快照和回滚，一轮需要数分钟。
-独立函数阶段在 manager 验证后使用全新路径，以同样的 66 秒访问间隔准备两个未固定父目录。
 guest 在综合验收前自动枚举库测试，排除 `destlist::` 后逐项精确运行；这些测试不在宿主执行，
 测试列表保存在 `unit-tests-list.txt`，避免新增模块后被静态过滤器漏掉。
 每个清空用例使用全新文件/目录路径。Recent 的 remove 可能留下 Shell 缓存中的屏蔽状态，
@@ -225,7 +222,7 @@ guest 在综合验收前自动枚举库测试，排除 `destlist::` 后逐项精
 
 ## 测试范围与边界
 
-本套件验证 `QuickAccessManager` 与 `quick_access` 公开 API 的正常行为与错误契约。验收结论仅适用于
+本套件验证 `QuickAccessManager` 公开 API 的正常行为与错误契约。验收结论仅适用于
 实际受测的库版本和 Windows build；每个目标系统版本都应重新运行本套件并保留证据，
 不能将一次通过外推为其他版本或未来版本的兼容保证。
 

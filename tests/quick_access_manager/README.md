@@ -1,6 +1,6 @@
 # QuickAccessManager VM acceptance suite
 
-End-to-end validation of the **current manager and standalone APIs** on a dedicated
+End-to-end validation of the **current manager APIs** on a dedicated
 Windows 10 or Windows 11 VMware guest. The default run is a correctness suite;
 the optional `-EmptyItemsStress` mode also records clear timings (not a
 controlled latency benchmark). See [README.cn.md](README.cn.md) for Chinese instructions.
@@ -81,8 +81,6 @@ manually recover the VM in that case.
 | Lock lifetime | Disjoint categories, clone lifetime, plain unlock preserving `.lnk`, cleanup success/failure reports, and lock release after failed deletion |
 | Refresh | Open Quick Access/Home window, populated and cleared state; checks API result, not pixels |
 | Clear | Recent/Frequent/All seeded with both file and folder, scoped preservation, repeated clear; does not incorrectly require Windows default pins to disappear |
-| Standalone functions | Query parity with manager and independent Shell results, explicit timeouts, zero-timeout rejection, path types, pin status, pinning existing unpinned folders, both removal routes, scoped clear and refresh |
-| Standalone locks | Typed guards, disjoint locks, overlapping acquisition, manager interoperability, cross-process mutation denial, plain unlock, explicit cleanup, delete-sharing failure and release on drop |
 | Non-DestList unit tests | Dynamically discovers and runs every library test outside `destlist::`, covering pure logic, timeout handling, concurrency resource lifetime and error categories |
 
 Every phase uses bounded convergence polling after native mutation. A failed
@@ -95,8 +93,6 @@ visible unpinned parent folder. Rapid repeated visits coalesce into one usage
 point, so adding all 25 files immediately is insufficient for this fixture.
 These two waits prepare test data; they are not performance measurements.
 Allow several minutes for a complete run, including snapshot creation and rollback.
-The standalone phase prepares two additional unpinned parents using the same
-66-second visit intervals. It runs after manager coverage, with fresh paths.
 Before the acceptance suite, the guest lists the library test binary, excludes
 `destlist::`, and runs every remaining test by exact name. The discovered names
 are saved in `unit-tests-list.txt`, so newly added modules cannot be missed by a

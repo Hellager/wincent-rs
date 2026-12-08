@@ -73,7 +73,6 @@ pub mod manager;
 mod platform;
 mod recent_links;
 mod shell;
-pub mod standalone;
 
 #[cfg(test)]
 extern crate self as wincent;
@@ -105,12 +104,6 @@ pub mod prelude {
     pub use crate::error::{InvalidPathError, WincentError};
     pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
     pub use crate::manager::{QuickAccessManager, QuickAccessManagerBuilder};
-    pub use crate::standalone::{
-        FrequentFoldersLock, RecentFilesLock, add_to_recent_files, empty_frequent_folders,
-        empty_recent_files, get_frequent_folders, get_recent_files, is_folder_pinned,
-        lock_frequent_folders, lock_recent_files, pin_to_frequent_folders, refresh_quick_access,
-        remove_from_frequent_folders, remove_from_recent_files,
-    };
     pub use crate::status::{FrequentFolderSlot, QuickAccessStatus};
 
     pub use crate::visible::{VisibilityTarget, is_visible, set_visible};
@@ -129,12 +122,6 @@ pub mod prelude {
 pub use crate::error::{InvalidPathError, WincentError};
 
 pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
-pub use crate::standalone::{
-    FrequentFoldersLock, RecentFilesLock, add_to_recent_files, empty_frequent_folders,
-    empty_recent_files, get_frequent_folders, get_recent_files, is_folder_pinned,
-    lock_frequent_folders, lock_recent_files, pin_to_frequent_folders, refresh_quick_access,
-    remove_from_frequent_folders, remove_from_recent_files,
-};
 pub use crate::visible::VisibilityTarget;
 
 /// Quick Access categories supported by this crate.
