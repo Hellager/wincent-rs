@@ -75,7 +75,7 @@ pub use parser::{
     Diagnostic, DiagnosticSeverity, FREQUENT_FOLDERS_MIN_ACCESS_COUNT, PathSource,
 };
 pub(crate) use parser::{FrequentFolderPinStatus, frequent_folder_pin_status};
-pub(crate) use parser::{frequent_folders_dest_path, parse_file_if_exists, recent_files_dest_path};
+pub(crate) use parser::{frequent_folders_dest_path, parse_file_if_exists};
 
 /// Zero-based destination for a direct DestList item move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

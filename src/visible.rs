@@ -150,7 +150,8 @@ pub(crate) fn explorer_shows_super_hidden_items() -> WincentResult<bool> {
 /// use wincent::prelude::*;
 ///
 /// # fn main() -> WincentResult<()> {
-/// let visible = is_visible(VisibilityTarget::RecentFiles)?;
+/// let manager = QuickAccessManager::new();
+/// let visible = manager.is_visible(VisibilityTarget::RecentFiles)?;
 /// println!("Recent Files visible: {visible}");
 /// # Ok(())
 /// # }
@@ -186,8 +187,9 @@ pub fn is_visible(target: VisibilityTarget) -> WincentResult<bool> {
 /// use wincent::prelude::*;
 ///
 /// # fn main() -> WincentResult<()> {
-/// set_visible(VisibilityTarget::FrequentFolders, false)?;
-/// set_visible(VisibilityTarget::RecentFiles, true)?;
+/// let manager = QuickAccessManager::new();
+/// manager.set_visible(VisibilityTarget::FrequentFolders, false)?;
+/// manager.set_visible(VisibilityTarget::RecentFiles, true)?;
 /// # Ok(())
 /// # }
 /// ```

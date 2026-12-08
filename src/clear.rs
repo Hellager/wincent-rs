@@ -33,7 +33,7 @@ use std::time::Duration;
 ///
 /// # fn main() -> WincentResult<()> {
 ///     let manager = QuickAccessManager::new();
-///     manager.empty_items(QuickAccess::All)?;
+///     manager.clear(QuickAccess::All)?;
 ///     Ok(())
 /// # }
 /// ```
@@ -51,7 +51,7 @@ fn refresh_policy_for_result(result: &WincentResult<()>) -> Option<RefreshPolicy
     }
 }
 
-pub(crate) fn empty_items_with_backend(
+pub(crate) fn clear_with_backend(
     qa_type: QuickAccess,
     timeout: Duration,
     backend: &dyn QuickAccessBackend,
@@ -84,7 +84,6 @@ mod tests {
     use std::time::Duration;
 
     struct FakeEmptyBackend {
-        items: Vec<String>,
         calls: Mutex<Vec<String>>,
         clear_recent_files_error: Option<String>,
         clear_frequent_folders_jumplist_error: Option<String>,
@@ -92,9 +91,8 @@ mod tests {
     }
 
     impl FakeEmptyBackend {
-        fn new(items: Vec<String>) -> Self {
+        fn new(_items: Vec<String>) -> Self {
             Self {
-                items,
                 calls: Mutex::new(Vec::new()),
                 clear_recent_files_error: None,
                 clear_frequent_folders_jumplist_error: None,
@@ -130,11 +128,6 @@ mod tests {
     }
 
     impl crate::backend::QuickAccessBackend for FakeEmptyBackend {
-        fn get_items(&self, qa_type: QuickAccess, timeout: Duration) -> WincentResult<Vec<String>> {
-            self.record(format!("get_items:{qa_type:?}:{}", timeout.as_secs()));
-            Ok(self.items.clone())
-        }
-
         fn add_recent_file(&self, _path: &str, _timeout: Duration) -> WincentResult<()> {
             Ok(())
         }
@@ -248,8 +241,8 @@ mod tests {
         let backend =
             FakeEmptyBackend::new(Vec::new()).with_clear_recent_files_error("recent failed");
 
-        let error = empty_items_with_backend(QuickAccess::All, Duration::from_secs(3), &backend)
-            .unwrap_err();
+        let error =
+            clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
 
         assert_partial_empty(error, false, true, "recent failed");
         assert_eq!(
@@ -269,8 +262,8 @@ mod tests {
             .with_clear_recent_files_error("recent failed")
             .with_clear_frequent_folders_jumplist_error("frequent failed");
 
-        let error = empty_items_with_backend(QuickAccess::All, Duration::from_secs(3), &backend)
-            .unwrap_err();
+        let error =
+            clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
 
         match &error {
             WincentError::PartialEmpty {
@@ -311,8 +304,8 @@ mod tests {
         let backend = FakeEmptyBackend::new(Vec::new())
             .with_clear_frequent_folders_jumplist_error("frequent failed");
 
-        let error = empty_items_with_backend(QuickAccess::All, Duration::from_secs(3), &backend)
-            .unwrap_err();
+        let error =
+            clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
 
         assert_partial_empty(error, true, false, "frequent failed");
         assert_eq!(
@@ -332,8 +325,8 @@ mod tests {
             .with_clear_recent_files_error("recent failed")
             .with_refresh_explorer_error("refresh failed");
 
-        let error = empty_items_with_backend(QuickAccess::All, Duration::from_secs(3), &backend)
-            .unwrap_err();
+        let error =
+            clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
 
         assert_partial_empty(error, false, true, "recent failed");
         assert_eq!(
@@ -351,7 +344,7 @@ mod tests {
     fn empty_frequent_folders_clears_then_refreshes() -> WincentResult<()> {
         let backend = FakeEmptyBackend::new(vec!["C:\\FolderA".to_string()]);
 
-        empty_items_with_backend(
+        clear_with_backend(
             QuickAccess::FrequentFolders,
             Duration::from_secs(3),
             &backend,
@@ -373,9 +366,8 @@ mod tests {
         let backend =
             FakeEmptyBackend::new(Vec::new()).with_refresh_explorer_error("refresh failed");
 
-        let error =
-            empty_items_with_backend(QuickAccess::RecentFiles, Duration::from_secs(3), &backend)
-                .unwrap_err();
+        let error = clear_with_backend(QuickAccess::RecentFiles, Duration::from_secs(3), &backend)
+            .unwrap_err();
 
         assert!(matches!(
             error,

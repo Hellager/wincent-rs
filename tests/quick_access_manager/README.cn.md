@@ -130,7 +130,7 @@ stream，而直接空容器没有；本轮 header 前 512 字节只有 MiniFAT �
 `temp/track_wincent/evidence/qam-win10-20261130-121131-1d35d1fe/`
 中的 `empty-rebuild-probe.tsv` 和 `evidence.zip` 内 `probe-*.cfb`；快照已恢复。
 
-完整 `tests/quick_access_manager` 流程调用的是 `QuickAccessManager::empty_items(All)`，
+完整 `tests/quick_access_manager` 流程调用的是 `QuickAccessManager::clear(All)`，
 首次添加前已观察到系统格式（Recent 2,560、Frequent 5,632 字节）；静置与
 Shell 枚举没有再次变化。首次运行在后段遇到 Windows 文件占用错误，已回滚；
 复跑 259 项检查、122 项非 DestList 单元测试通过，整机回滚成功。
@@ -155,9 +155,9 @@ Win11 使用同一套测试，仅改为 `-Platform win11` 并指定对应 VM。
 | 功能 | 检查内容 |
 | --- | --- |
 | 构造与超时 | `new/default/builder/build/timeout/try_timeout`、builder/manager clone、零超时错误和 panic 契约 |
-| 查询 | `item_paths` 三类同序、All 的 Recent-first 去重、精确路径与关键词区别、空关键词、大小写和无匹配 |
+| 查询 | `recent_files` 与 `frequent_folders` 的排序、分类内位置，以及基于 item 的路径匹配与 pin 状态 |
 | 独立 Shell 对照 | 独立 STA 中真实 COM 枚举，与 manager 返回结果逐项同序比较，不把 manager 查询冒充 Shell oracle |
-| 状态 | 原始 entry 全量检查：可见序号、窗口外不可见、pin 状态、缺失路径默认值、`lists/is_visible` |
+| Item 元数据 | 原始 entry 全量检查：可见序号、窗口外不可见、pin 状态；可见性通过 manager API 验证 |
 | 路径与错误 | 文件和目录、空格和中文、大小写、正斜线、canonical、目录末尾斜线和点；空路径、缺失路径、重复项、不在列表 |
 | 原生增删 | 25 个 Recent 文件、两个 pinned 目录、原生访问生成的 unpinned 父目录；新增可见、删除消失 |
 | 锁 | Recent/Frequent/All；克隆共享、重复 lock/unlock 错误、独立 manager 与跨进程阻断、backing 文件写拒绝、锁内查询 |

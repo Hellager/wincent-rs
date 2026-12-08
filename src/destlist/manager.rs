@@ -10,11 +10,13 @@ use crate::platform::path::{
 };
 use crate::{QuickAccess, WincentResult};
 
+use super::DestListEditSession;
+#[cfg(test)]
+use super::DestListItemUpdate;
 use super::parser::{
     AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListKind,
-    frequent_folders_dest_path, parse_bytes_with_kind, parse_file, recent_files_dest_path,
+    frequent_folders_dest_path, parse_file, parse_file_if_exists, recent_files_dest_path,
 };
-use super::{DestListEditSession, DestListItemUpdate};
 
 /// Direct reader and writer for Explorer's Quick Access DestList files.
 #[derive(Debug, Clone, Copy)]
@@ -52,42 +54,9 @@ impl DestListManager {
     /// # Errors
     ///
     /// Returns file I/O or DestList parsing errors.
+    #[cfg(test)]
     pub(crate) fn parse_file(path: impl AsRef<Path>) -> WincentResult<AutomaticDestinations> {
         parse_file(path)
-    }
-
-    /// Parses a renamed backing file with an explicit logical list kind.
-    ///
-    /// # Errors
-    ///
-    /// Returns file I/O or DestList parsing errors.
-    pub(crate) fn parse_file_with_kind(
-        path: impl AsRef<Path>,
-        kind: DestListKind,
-    ) -> WincentResult<AutomaticDestinations> {
-        let data = std::fs::read(path).map_err(WincentError::Io)?;
-        parse_bytes_with_kind(data, kind)
-    }
-
-    /// Parses an in-memory backing file without a known list kind.
-    ///
-    /// # Errors
-    ///
-    /// Returns DestList parsing errors.
-    pub(crate) fn parse_bytes(data: Vec<u8>) -> WincentResult<AutomaticDestinations> {
-        parse_bytes_with_kind(data, DestListKind::Unknown)
-    }
-
-    /// Parses an in-memory backing file with an explicit logical list kind.
-    ///
-    /// # Errors
-    ///
-    /// Returns DestList parsing errors.
-    pub(crate) fn parse_bytes_with_kind(
-        data: Vec<u8>,
-        kind: DestListKind,
-    ) -> WincentResult<AutomaticDestinations> {
-        parse_bytes_with_kind(data, kind)
     }
 
     /// Creates a manager with the specified nonzero Shell Link timeout.
@@ -155,8 +124,10 @@ impl DestListManager {
     /// Returns file I/O, registry, or DestList parsing errors.
     pub fn ui_entries(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
         match qa_type {
-            QuickAccess::RecentFiles => ui_entries(parse_recent()?, true),
-            QuickAccess::FrequentFolders => ui_entries(parse_frequent()?, false),
+            QuickAccess::RecentFiles => ui_entries_if_exists(recent_files_dest_path()?, true),
+            QuickAccess::FrequentFolders => {
+                ui_entries_if_exists(frequent_folders_dest_path()?, false)
+            }
             QuickAccess::All => {
                 let mut entries = self.ui_entries(QuickAccess::RecentFiles)?;
                 let mut seen: HashSet<String> = entries
@@ -310,6 +281,7 @@ impl DestListManager {
     ///
     /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
     /// or validation, concurrency, or I/O errors.
+    #[cfg(test)]
     pub(crate) fn update_item<P: AsRef<Path>>(
         &self,
         path: P,
@@ -319,19 +291,6 @@ impl DestListManager {
         let path = path_to_shell_string(path.as_ref())?;
         let mut edit = self.edit(qa_type)?;
         let updated = edit.update_item(&path, update)?;
-        edit.commit()?;
-        Ok(updated)
-    }
-
-    /// Updates one entry selected by its exact DestList entry id.
-    pub(crate) fn update_entry(
-        &self,
-        entry_id: u64,
-        qa_type: QuickAccess,
-        update: DestListItemUpdate,
-    ) -> WincentResult<DestListEntry> {
-        let mut edit = self.edit(qa_type)?;
-        let updated = edit.update_entry(entry_id, update)?;
         edit.commit()?;
         Ok(updated)
     }
@@ -424,6 +383,16 @@ impl DestListManager {
     }
 }
 
+fn ui_entries_if_exists(
+    path: PathBuf,
+    apply_recent_limit: bool,
+) -> WincentResult<Vec<DestListEntry>> {
+    let Some(parsed) = parse_file_if_exists(path)? else {
+        return Ok(Vec::new());
+    };
+    ui_entries(parsed, apply_recent_limit)
+}
+
 fn parse_recent() -> WincentResult<AutomaticDestinations> {
     parse_file(recent_files_dest_path()?)
 }
@@ -448,6 +417,18 @@ fn ui_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_backing_file_has_no_ui_entries() -> WincentResult<()> {
+        static TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "wincent-missing-ui-{}-{}.automaticDestinations-ms",
+            std::process::id(),
+            TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        assert!(ui_entries_if_exists(path, true)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn rejects_zero_timeout() {

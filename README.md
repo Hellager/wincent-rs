@@ -50,33 +50,20 @@ fn main() -> WincentResult<()> {
     manager.add_item("C:\\Projects")?;
 
     // --- Query ---
-    // List all recent files as PathBuf values.
-    let recent = manager.item_paths(QuickAccess::RecentFiles)?;
+    // Query each UI-visible category independently.
+    let recent = manager.recent_files()?;
     println!("Recent files ({}):", recent.len());
-    for path in &recent {
-        println!("  {}", path.display());
+    for item in &recent {
+        println!("  {}: {}", item.index(), item.path().display());
     }
 
-    // Check exact membership (Windows case-insensitive; canonicalized when possible).
-    let exists = manager.contains_path("C:\\Projects\\report.docx", QuickAccess::RecentFiles)?;
-    println!("report.docx in Recent Files: {exists}");
-
-    // Fuzzy check: any item whose path string contains the keyword, case-insensitively.
-    let any_match = manager.contains_keyword("projects", QuickAccess::All)?;
-    println!("Any Quick Access item contains 'projects': {any_match}");
-    for item in manager.find_items_containing("projects", QuickAccess::All)? {
-        println!("Matched Quick Access item: {}", item.display());
-    }
-
-    // Predict the default Shell query result from persisted DestList data:
-    // zero-based Recent Files position, zero-based Frequent Folders position
-    // and pin state, or neither.
-    let status = manager.item_status("C:\\Projects\\report.docx")?;
-    if let Some(position) = status.recent_file() {
-        println!("Recent Files position: {position}");
-    }
-    if let Some(slot) = status.frequent_folder() {
-        println!("Frequent Folders position {} pinned {}", slot.position(), slot.is_pinned());
+    for item in manager.frequent_folders()? {
+        println!(
+            "  {}: pinned={} {}",
+            item.index(),
+            item.is_pinned(),
+            item.path().display()
+        );
     }
 
     // Notify the Shell first, then refresh matching Quick Access/Home views.
@@ -99,7 +86,7 @@ fn main() -> WincentResult<()> {
 - **Mutation success**: `Ok(())` from `add_item` or `remove_item` means the selected Shell mutation returned successfully. It does not guarantee that DestList persistence, a later query, and an already-open Explorer view are immediately synchronized.
 - **Timeouts**: Timeout limits how long the caller waits, not how long the underlying Shell or COM call runs. A timed-out operation has an unknown final state and may still complete later. Mutations are not retried automatically; inspect state before issuing another mutation. If the active STA worker limit is reached, a new operation is rejected before it starts with `WincentError::WorkerSaturated`. During post-mutation verification, `WorkerSaturated` means the outcome could not be confirmed and should also be inspected.
 - **Automatic removal routing**: `remove_item(path)` detects files and directories. Recent files use the native `remove` Shell verb, unpinned Frequent Folders use `removefromhome`, and pinned Frequent Folders use `unpinfromhome`.
-- **Empty behavior**: `empty_items(...)` always refreshes Explorer after a successful clear. If cleanup succeeds but that refresh fails, the call returns `WincentError::PostEmptyRefresh`; the destructive cleanup has already completed. Clearing Frequent Folders removes user-created entries, including user pins; Windows may rebuild its system-default pins.
+- **Clear behavior**: `clear(...)` always refreshes Explorer after a successful clear. `QuickAccess::All` clears both categories. If cleanup succeeds but that refresh fails, the call returns `WincentError::PostEmptyRefresh`; the destructive cleanup has already completed. Clearing Frequent Folders removes user-created entries, including user pins; Windows may rebuild its system-default pins.
 - **Direct DestList clear**: `destlist::DestListManager::empty_entries(...)` rebuilds the selected CFB with only its root entry and deletes Recent shortcuts whose targets match removed DestList entry paths, without reading numeric stream targets. Links for entries re-added in the same edit session, unrelated links and orphan shortcuts (including parent-directory links) remain. `empty_entries_with_broad_link_cleanup(...)` instead deletes every recognizable shortcut of the selected file/folder type in the entire Recent directory, including other applications' and user-created links. Its classification uses the Shell Link header's directory attribute and can be wrong when that attribute is missing or incorrect; unreadable or unrecognized links are skipped. Both variants clear Recent Files before Frequent Folders for `All`; a link deletion error after the CFB commit is reported as a post-commit error.
 - **Start menu Recommended visibility**: `VisibilityTarget::StartRecommended` targets recently used files in the Windows 11 Start menu via the current user's `Explorer\Advanced\Start_TrackDocs` value. The value can also be read and written on Windows 10, but no visible Start menu Recommended effect has been observed there; the section is currently meaningful only on Windows 11. On some Windows 11 builds, hiding Start Recommended can also make Explorer Recent Files invisible; if `ShowRecent` alone does not restore Recent Files visibility, show Start Recommended first.
 - **Visibility writes**: `set_visible(target, bool)` writes exactly one current-user registry value per call; success does not guarantee an immediate UI change. `is_visible(target)` reads configured values, not the rendered UI.

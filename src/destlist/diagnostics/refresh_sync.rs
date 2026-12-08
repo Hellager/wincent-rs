@@ -355,9 +355,7 @@ impl Observation {
 fn observe(manager: &QuickAccessManager, marker: &Path) -> Observation {
     let marker = marker.to_string_lossy();
     let shell = shell_query().unwrap_or_default();
-    let rule = manager
-        .item_paths(QuickAccess::RecentFiles)
-        .unwrap_or_default();
+    let rule = manager.recent_files().unwrap_or_default();
     let path = DestListManager::recent_files_dest_path().expect("recent path");
     let parsed = DestListManager::parse_file(&path).expect("parse recent CFB");
     Observation {
@@ -365,9 +363,11 @@ fn observe(manager: &QuickAccessManager, marker: &Path) -> Observation {
         shell_has_marker: shell
             .iter()
             .any(|item| item.eq_ignore_ascii_case(marker.as_ref())),
-        rule_has_marker: rule
-            .iter()
-            .any(|item| item.to_string_lossy().eq_ignore_ascii_case(marker.as_ref())),
+        rule_has_marker: rule.iter().any(|item| {
+            item.path()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(marker.as_ref())
+        }),
         file_has_marker: parsed
             .cfb_entries()
             .iter()

@@ -28,6 +28,129 @@ const CATEGORIES: [QuickAccess; 3] = [
     QuickAccess::All,
 ];
 
+fn category_items(
+    manager: &QuickAccessManager,
+    category: QuickAccess,
+) -> WincentResult<Vec<QuickAccessItem>> {
+    match category {
+        QuickAccess::RecentFiles => manager.recent_files(),
+        QuickAccess::FrequentFolders => manager.frequent_folders(),
+        QuickAccess::All => {
+            let mut items = manager.recent_files()?;
+            items.extend(manager.frequent_folders()?);
+            Ok(items)
+        }
+    }
+}
+
+// The VM oracle retains its old check shape while obtaining every value from
+// the new category-specific public queries.
+trait QueryChecks {
+    fn item_paths(&self, category: QuickAccess) -> WincentResult<Vec<PathBuf>>;
+    fn contains_path(&self, path: impl AsRef<Path>, category: QuickAccess) -> WincentResult<bool>;
+    fn find_items_containing(
+        &self,
+        keyword: &str,
+        category: QuickAccess,
+    ) -> WincentResult<Vec<PathBuf>>;
+    fn contains_keyword(&self, keyword: &str, category: QuickAccess) -> WincentResult<bool>;
+    fn item_status(&self, path: impl AsRef<Path>) -> WincentResult<QuickAccessStatus>;
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct QuickAccessStatus {
+    recent: Option<usize>,
+    frequent: Option<FrequentFolderSlot>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FrequentFolderSlot {
+    position: usize,
+    pinned: bool,
+}
+
+impl QuickAccessStatus {
+    fn recent_file(&self) -> Option<usize> {
+        self.recent
+    }
+
+    fn frequent_folder(&self) -> Option<&FrequentFolderSlot> {
+        self.frequent.as_ref()
+    }
+
+    fn lists(&self) -> Option<QuickAccess> {
+        match (self.recent.is_some(), self.frequent.is_some()) {
+            (true, true) => Some(QuickAccess::All),
+            (true, false) => Some(QuickAccess::RecentFiles),
+            (false, true) => Some(QuickAccess::FrequentFolders),
+            (false, false) => None,
+        }
+    }
+}
+
+impl FrequentFolderSlot {
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+}
+
+impl QueryChecks for QuickAccessManager {
+    fn item_paths(&self, category: QuickAccess) -> WincentResult<Vec<PathBuf>> {
+        Ok(category_items(self, category)?
+            .into_iter()
+            .map(|item| item.path().to_path_buf())
+            .collect())
+    }
+
+    fn contains_path(&self, path: impl AsRef<Path>, category: QuickAccess) -> WincentResult<bool> {
+        let path = crate::platform::path::path_to_shell_string(path.as_ref())?;
+        let mut comparisons = crate::platform::path::PathComparisonCache::default();
+        Ok(category_items(self, category)?
+            .iter()
+            .any(|item| comparisons.paths_equal(&item.path().to_string_lossy(), &path)))
+    }
+
+    fn find_items_containing(
+        &self,
+        keyword: &str,
+        category: QuickAccess,
+    ) -> WincentResult<Vec<PathBuf>> {
+        let keyword = keyword.to_lowercase();
+        Ok(self
+            .item_paths(category)?
+            .into_iter()
+            .filter(|path| path.to_string_lossy().to_lowercase().contains(&keyword))
+            .collect())
+    }
+
+    fn contains_keyword(&self, keyword: &str, category: QuickAccess) -> WincentResult<bool> {
+        Ok(!self.find_items_containing(keyword, category)?.is_empty())
+    }
+
+    fn item_status(&self, path: impl AsRef<Path>) -> WincentResult<QuickAccessStatus> {
+        let path = crate::platform::path::path_to_shell_string(path.as_ref())?;
+        let mut comparisons = crate::platform::path::PathComparisonCache::default();
+        let recent = self
+            .recent_files()?
+            .iter()
+            .find(|item| comparisons.paths_equal(&item.path().to_string_lossy(), &path))
+            .map(QuickAccessItem::index);
+        let frequent = self
+            .frequent_folders()?
+            .iter()
+            .find(|item| comparisons.paths_equal(&item.path().to_string_lossy(), &path))
+            .map(|item| FrequentFolderSlot {
+                position: item.index(),
+                pinned: item.is_pinned(),
+            });
+        Ok(QuickAccessStatus { recent, frequent })
+    }
+}
+
 struct Checks {
     output: File,
     failures: usize,
@@ -373,7 +496,7 @@ fn remove_items_stress() -> TestResult {
         .timeout(Duration::from_secs(90))
         .build();
     let direct = DestListManager::new();
-    native.empty_items(QuickAccess::All)?;
+    native.clear(QuickAccess::All)?;
     let targets = root.join("targets");
     fs::create_dir(&targets)?;
     let mut fixture_log = File::create(root.join("remove-fixture.tsv"))?;
@@ -996,7 +1119,7 @@ fn empty_items_stress() -> TestResult {
         (QuickAccess::RecentFiles, &recent_path),
         (QuickAccess::FrequentFolders, &frequent_path),
     ] {
-        native.empty_items(category)?;
+        native.clear(category)?;
         // Frequent Folders deletes its backing file before Explorer recreates it.
         let recreated = wait_for(|| Ok(file.is_file()));
         checks.require(
@@ -1027,6 +1150,7 @@ fn capture_empty_probe(
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
+    fs::write(root.join(format!("probe-{category:?}-{stage}.cfb")), &data)?;
     let parsed = DestListManager::parse_file(source)?;
     report.push_str(&format!(
         "{category:?}\t{stage}\t{}\t{modified_ns}\t{}\t{}\n",
@@ -1034,7 +1158,6 @@ fn capture_empty_probe(
         parsed.cfb_info().streams().len(),
         parsed.cfb_info().directory_entries().len(),
     ));
-    fs::write(root.join(format!("probe-{category:?}-{stage}.cfb")), data)?;
     Ok(())
 }
 
@@ -1307,18 +1430,21 @@ fn fixture(
 fn queries(checks: &mut Checks, manager: &QuickAccessManager, root: &Path) -> TestResult {
     let recent = manager.item_paths(QuickAccess::RecentFiles)?;
     let frequent = manager.item_paths(QuickAccess::FrequentFolders)?;
-    let mut merged = recent.clone();
-    for item in &frequent {
-        if !merged.iter().any(|p| normalized(p) == normalized(item)) {
-            merged.push(item.clone());
-        }
-    }
     checks.check(
-        "query.all_recent_first_deduplicated",
-        same_paths(&manager.item_paths(QuickAccess::All)?, &merged),
-        &merged,
+        "query.category_indexes",
+        manager
+            .recent_files()?
+            .iter()
+            .enumerate()
+            .all(|(index, item)| item.index() == index)
+            && manager
+                .frequent_folders()?
+                .iter()
+                .enumerate()
+                .all(|(index, item)| item.index() == index),
+        "each category starts at index zero",
     )?;
-    for category in CATEGORIES {
+    for category in [QuickAccess::RecentFiles, QuickAccess::FrequentFolders] {
         let items = manager.item_paths(category)?;
         for keyword in ["QaM", "", "no-such-wincent-keyword-999999"] {
             let expected: Vec<_> = items
@@ -1502,7 +1628,7 @@ fn lock_checks(
             .into_iter()
             .filter(|clear| *clear == category || *clear == QuickAccess::All)
         {
-            let result = other.empty_items(clear);
+            let result = other.clear(clear);
             checks.check(
                 &format!("lock.clear.{category:?}.{clear:?}"),
                 matches!(result, Err(WincentError::QuickAccessLocked { .. })),
@@ -1614,7 +1740,7 @@ fn mutations_and_clear(
     manager: &QuickAccessManager,
     root: &Path,
 ) -> TestResult {
-    manager.empty_items(QuickAccess::All)?;
+    manager.clear(QuickAccess::All)?;
     let targets = root.join("targets");
     let file = targets.join("mutation \u{6587}\u{4ef6}.txt");
     let folder = targets.join("mutation \u{76ee}\u{5f55}");
@@ -1639,7 +1765,11 @@ fn mutations_and_clear(
             true,
             "API returned Ok",
         )?;
-        manager.remove_item(path)?;
+        let item = category_items(manager, category)?
+            .into_iter()
+            .find(|item| normalized(item.path()) == normalized(path))
+            .ok_or("new item missing from category query")?;
+        item.remove()?;
         membership(
             checks,
             manager,
@@ -1663,7 +1793,7 @@ fn mutations_and_clear(
         let folder = targets.join(format!("clear-{clear:?}-folder"));
         fs::write(&file, b"fresh clear fixture")?;
         fs::create_dir(&folder)?;
-        manager.empty_items(QuickAccess::All)?;
+        manager.clear(QuickAccess::All)?;
         manager.add_item(&file)?;
         manager.add_item(&folder)?;
         membership(
@@ -1682,7 +1812,8 @@ fn mutations_and_clear(
             QuickAccess::FrequentFolders,
             true,
         )?;
-        manager.empty_items(clear)?;
+        std::thread::sleep(Duration::from_secs(1));
+        manager.clear(clear)?;
         let cleared = wait_for(|| {
             let file_visible = manager.item_status(&file)?.recent_file().is_some();
             let folder_visible = manager.item_status(&folder)?.frequent_folder().is_some();
@@ -1719,7 +1850,7 @@ fn mutations_and_clear(
                 oracle,
             )?;
         }
-        manager.empty_items(clear)?;
+        manager.clear(clear)?;
         checks.check(
             &format!("clear.repeat.{clear:?}"),
             true,
@@ -1740,7 +1871,7 @@ fn suite(checks: &mut Checks, root: &Path) -> TestResult {
     constructors(checks)?;
     let manager = QuickAccessManager::builder().try_timeout(WAIT)?.build();
     visibility(checks, &manager)?;
-    manager.empty_items(QuickAccess::All)?;
+    manager.clear(QuickAccess::All)?;
     let mut probe = String::from("category\tstage\tbytes\tmodified_ns\tstreams\tentries\n");
     let files = [
         (
@@ -1829,8 +1960,8 @@ fn lock_probe() -> TestResult {
     let manager = QuickAccessManager::new();
     for result in [
         manager.add_item(root.join("targets").join("lock-probe.txt")),
-        manager.empty_items(category),
-        manager.empty_items(QuickAccess::All),
+        manager.clear(category),
+        manager.clear(QuickAccess::All),
     ] {
         if !matches!(result, Err(WincentError::QuickAccessLocked { .. })) {
             return Err(format!("cross-process lock not enforced: {result:?}").into());

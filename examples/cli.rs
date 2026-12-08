@@ -77,16 +77,12 @@ fn run(args: Vec<String>) -> WincentResult<()> {
     match args[0].as_str() {
         "list" => cmd_list(&manager, &args[1..]),
         "list-paths" => cmd_list_paths(&manager, &args[1..]),
-        "contains-path" => cmd_contains_path(&manager, &args[1..]),
-        "status" => cmd_status(&manager, &args[1..]),
-        "contains-keyword" => cmd_contains_keyword(&manager, &args[1..]),
-        "find" => cmd_find(&manager, &args[1..]),
         "add" => cmd_add(&manager, &args[1..]),
         "add-timed" => cmd_add_timed(&manager, &args[1..]),
         "remove" => cmd_remove(&manager, &args[1..]),
         "refresh" => cmd_refresh(&manager, &args[1..]),
         "lock" => cmd_lock(&manager, &args[1..]),
-        "empty" => cmd_empty(&manager, &args[1..]),
+        "clear" => cmd_clear(&manager, &args[1..]),
         "visible" => cmd_visible(&manager, &args[1..]),
         other => Err(WincentError::InvalidArgument(format!(
             "unknown command: {other}"
@@ -134,13 +130,8 @@ Interactive:
   quit
 
 QuickAccessManager:
-  list <recent|frequent|all> [--paths]
-  list-paths <recent|frequent|all>
-  contains-path <recent|frequent|all> <path>
-  status <path>
-    prints recent position, frequent position and pin state, or none.
-  contains-keyword <recent|frequent|all> <keyword>
-  find <recent|frequent|all> <keyword>
+  list <recent|frequent> [--paths]
+  list-paths <recent|frequent>
   add <path>
   add-timed <path>
     prints successful addition time as one JSON object.
@@ -150,7 +141,7 @@ QuickAccessManager:
     notifies the Shell, then refreshes open Explorer views.
   lock [recent|frequent|all] [--cleanup-new-links]
     Locked targets block Explorer from adding or removing matching Quick Access items.
-  empty <recent|frequent|all>
+  clear <recent|frequent|all>
   visible get <recent|frequent|start>
   visible set <recent|frequent|start> <true|false>
   The start target controls recent files in Windows Recommended items.
@@ -193,75 +184,48 @@ fn split_command_line(line: &str) -> WincentResult<Vec<String>> {
 }
 
 fn cmd_list(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
-    require_len(args, 1, "list <recent|frequent|all> [--paths]")?;
-    let qa_type = parse_category(&args[0], true)?;
+    require_len(args, 1, "list <recent|frequent> [--paths]")?;
+    let qa_type = parse_category(&args[0], false)?;
 
     if args.iter().skip(1).any(|arg| arg == "--paths") {
         return cmd_list_paths(manager, &args[..1]);
     }
 
-    let items = manager.item_paths(qa_type)?;
-    print_paths("items", &items);
+    let items = query_items(manager, qa_type)?;
+    println!("items: {}", items.len());
+    for item in items {
+        println!(
+            "{} pinned={} {}",
+            item.index(),
+            item.is_pinned(),
+            item.path().display()
+        );
+    }
     Ok(())
 }
 
 fn cmd_list_paths(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
-    require_len(args, 1, "list-paths <recent|frequent|all>")?;
-    let qa_type = parse_category(&args[0], true)?;
-    print_paths("paths", &manager.item_paths(qa_type)?);
+    require_len(args, 1, "list-paths <recent|frequent>")?;
+    let qa_type = parse_category(&args[0], false)?;
+    let paths: Vec<_> = query_items(manager, qa_type)?
+        .into_iter()
+        .map(|item| item.path().to_path_buf())
+        .collect();
+    print_paths("paths", &paths);
     Ok(())
 }
 
-fn cmd_contains_path(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
-    require_len(args, 2, "contains-path <recent|frequent|all> <path>")?;
-    let qa_type = parse_category(&args[0], true)?;
-    let exists = manager.contains_path(&args[1], qa_type)?;
-    println!("{exists}");
-    Ok(())
-}
-
-fn cmd_status(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
-    require_len(args, 1, "status <path>")?;
-    let path = &args[0];
-    let status = manager.item_status(path)?;
-    let recent_file = match status.recent_file() {
-        Some(position) => position.to_string(),
-        None => "null".to_string(),
-    };
-    let frequent_folder = match status.frequent_folder() {
-        Some(slot) => format!(
-            "{{\"position\":{},\"pinned\":{}}}",
-            slot.position(),
-            slot.is_pinned()
-        ),
-        None => "null".to_string(),
-    };
-    let lists = match status.lists() {
-        Some(QuickAccess::RecentFiles) => "recent",
-        Some(QuickAccess::FrequentFolders) => "frequent",
-        Some(QuickAccess::All) => "all",
-        _ => "none",
-    };
-    println!(
-        "{{\"path\":{path:?},\"recent_file\":{recent_file},\"frequent_folder\":{frequent_folder},\"lists\":\"{lists}\"}}"
-    );
-    Ok(())
-}
-
-fn cmd_contains_keyword(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
-    require_len(args, 2, "contains-keyword <recent|frequent|all> <keyword>")?;
-    let qa_type = parse_category(&args[0], true)?;
-    let exists = manager.contains_keyword(&args[1], qa_type)?;
-    println!("{exists}");
-    Ok(())
-}
-
-fn cmd_find(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
-    require_len(args, 2, "find <recent|frequent|all> <keyword>")?;
-    let qa_type = parse_category(&args[0], true)?;
-    let matches = manager.find_items_containing(&args[1], qa_type)?;
-    print_paths("matches", &matches);
-    Ok(())
+fn query_items(
+    manager: &QuickAccessManager,
+    category: QuickAccess,
+) -> WincentResult<Vec<QuickAccessItem>> {
+    match category {
+        QuickAccess::RecentFiles => manager.recent_files(),
+        QuickAccess::FrequentFolders => manager.frequent_folders(),
+        _ => Err(WincentError::UnsupportedOperation(
+            "Select recent or frequent".to_string(),
+        )),
+    }
 }
 
 fn cmd_add(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
@@ -348,16 +312,16 @@ fn cmd_lock(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> 
     Ok(())
 }
 
-fn cmd_empty(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
-    require_len(args, 1, "empty <recent|frequent|all>")?;
+fn cmd_clear(manager: &QuickAccessManager, args: &[String]) -> WincentResult<()> {
+    require_len(args, 1, "clear <recent|frequent|all>")?;
     if args.len() != 1 {
         return Err(WincentError::InvalidArgument(
-            "usage: empty <recent|frequent|all>".to_string(),
+            "usage: clear <recent|frequent|all>".to_string(),
         ));
     }
     let qa_type = parse_category(&args[0], true)?;
 
-    manager.empty_items(qa_type)?;
+    manager.clear(qa_type)?;
     println!("cleared {qa_type}");
     Ok(())
 }

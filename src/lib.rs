@@ -33,9 +33,10 @@
 //!     // Add a file to Recent Files
 //!     manager.add_item("C:\\path\\to\\file.txt")?;
 //!     
-//!     // Query Quick Access UI items as PathBuf values
-//!     let items = manager.item_paths(QuickAccess::All)?;
-//!     println!("Quick Access items: {:?}", items);
+//!     // Query each category's UI-visible items
+//!     for item in manager.recent_files()? {
+//!         println!("{}", item.path().display());
+//!     }
 //!     
 //!     Ok(())
 //! }
@@ -66,7 +67,7 @@
 //!
 
 mod backend;
-mod empty;
+mod clear;
 pub mod error;
 mod lock;
 pub mod manager;
@@ -89,24 +90,16 @@ mod quick_access_manager_diagnostics;
 #[cfg(all(test, windows))]
 #[path = "destlist/diagnostics/refresh_sync.rs"]
 mod refresh_sync_diagnostics;
-#[cfg(all(test, windows))]
-#[path = "destlist/diagnostics/status_query.rs"]
-mod status_query_diagnostics;
-
-pub mod visible;
+mod visible;
 
 pub mod destlist;
-
-pub mod status;
 
 /// Convenient re-exports for common Quick Access operations.
 pub mod prelude {
     pub use crate::error::{InvalidPathError, WincentError};
     pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
-    pub use crate::manager::{QuickAccessManager, QuickAccessManagerBuilder};
-    pub use crate::status::{FrequentFolderSlot, QuickAccessStatus};
-
-    pub use crate::visible::{VisibilityTarget, is_visible, set_visible};
+    pub use crate::manager::{QuickAccessItem, QuickAccessManager, QuickAccessManagerBuilder};
+    pub use crate::visible::VisibilityTarget;
 
     pub use crate::{QuickAccess, WincentResult};
 
@@ -122,6 +115,7 @@ pub mod prelude {
 pub use crate::error::{InvalidPathError, WincentError};
 
 pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};
+pub use crate::manager::{QuickAccessItem, QuickAccessManager, QuickAccessManagerBuilder};
 pub use crate::visible::VisibilityTarget;
 
 /// Quick Access categories supported by this crate.
