@@ -70,7 +70,7 @@ manually recover the VM in that case.
 | Area | Checks |
 | --- | --- |
 | Construction | `new`, `default`, `builder`, builder default/clone, `build`, `timeout`, `try_timeout`; zero rejected/panics as documented |
-| Visibility | `set_visible` / `is_visible` hide/show for all four targets, mixed `All`, `All` excludes Start; Start tracking explicitly enabled before fixtures |
+| Visibility | `set_visible` / `is_visible` hide/show for all three targets; Start tracking explicitly enabled before fixtures |
 | Query | `recent_files` and `frequent_folders` order and category-local index |
 | Independent oracle | Real `Shell.Application` COM enumeration in its own STA, compared in order with manager results |
 | Item metadata | Raw persisted entries, visible position, filtered/out-of-window entries and Frequent pin state, derived from the two item queries |

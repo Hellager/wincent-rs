@@ -27,8 +27,12 @@ impl ItemSource for DestListManager {
 
 /// An item in a UI-visible Recent Files or Frequent Folders query.
 ///
-/// The position and pin state are a snapshot. Removal uses the item's category
-/// and path, not its position; a failed removal consumes the snapshot.
+/// The position and pin state are a snapshot, and the position is not a stable
+/// identifier. Removal uses the item's category and path, not its position; a
+/// failed removal consumes the snapshot.
+///
+/// An item keeps a handle to its manager, so holding it can extend the
+/// manager's lock state lifetime.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct QuickAccessItem {
@@ -47,6 +51,8 @@ impl QuickAccessItem {
     }
 
     /// Returns the zero-based position within this item's category at query time.
+    ///
+    /// This is a snapshot position, not a stable identifier.
     #[must_use]
     pub const fn index(&self) -> usize {
         self.index

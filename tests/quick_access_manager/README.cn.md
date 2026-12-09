@@ -162,7 +162,7 @@ Win11 使用同一套测试，仅改为 `-Platform win11` 并指定对应 VM。
 | 原生增删 | 25 个 Recent 文件、两个 pinned 目录、原生访问生成的 unpinned 父目录；新增可见、删除消失 |
 | 锁 | Recent/Frequent/All；克隆共享、重复 lock/unlock 错误、独立 manager 与跨进程阻断、backing 文件写拒绝、锁内查询 |
 | 锁生命周期 | 不相交类别同时持锁、单 clone drop 后仍锁定、最后一个 clone drop 释放、unlock 返回并删除新增 `.lnk` |
-| 可见性 | 四种 target 的 hide/read/show/read；All 不含 Start；混合状态 All=false；fixture 前显式启用 Start 跟踪 |
+| 可见性 | 三个 target 的 hide/read/show/read；fixture 前显式启用 Start 跟踪 |
 | 刷新 | 打开的 Quick Access/Home 窗口；有内容和清空后 API 返回成功，不将其描述为像素级 UI 验证 |
 | 清空 | 每种类别都先种入文件与目录；检查目标消失及另一类别保留；重复清空；允许 Windows 重建默认 pin |
 | 非 DestList 单元测试 | 自动枚举并逐项运行 `src` 下所有非 `destlist` 测试；覆盖纯逻辑、超时、并发资源生命周期和错误分类 |

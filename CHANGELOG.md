@@ -1,8 +1,50 @@
 ## [Unreleased]
 
+### Breaking
+
+- Removed the public `standalone` module, its crate-root and prelude
+  re-exports, and the `examples/standalone.rs` example. Use
+  `QuickAccessManager` instead.
+- Removed the `status` module and its `QuickAccessStatus` and
+  `FrequentFolderSlot` types. Removed `QuickAccessManager::get_items`,
+  `get_item_paths`, `get_item_status`, `contains_path`,
+  `find_items_containing`, and `contains_keyword`. Query
+  `recent_files()` / `frequent_folders()` and inspect `QuickAccessItem`
+  values instead.
+- Renamed `QuickAccessManager::empty_items` to `clear`.
+- The `visible` module is now crate-private; use
+  `QuickAccessManager::is_visible` and `set_visible`. Removed
+  `VisibilityTarget::All`; use the precise `RecentFiles`,
+  `FrequentFolders`, or `StartRecommended` targets instead.
+- Removed the public `WindowsVersion` and `get_windows_version` exports.
+- Removed `WincentError::UnknownQuickAccessType`; no public API produces a
+  numeric Quick Access category.
+- Renamed `WincentError::PartialEmpty` to `PartialClear` and
+  `WincentError::PostEmptyRefresh` to `PostClearRefresh` to match
+  `QuickAccessManager::clear`.
+- `MultipleErrors` and `DestListPostCommit` are now `#[non_exhaustive]`.
+- The `destlist::parser` module and its free parsing/query functions are no
+  longer public. Use `DestListManager` for DestList access; `DestListEntry`
+  remains the public read model.
+
+### Added
+
+- `QuickAccessItem` with `path()`, `index()`, `is_pinned()`, and
+  `remove(self)`; `QuickAccessManager::recent_files()` and
+  `frequent_folders()` return category-specific item snapshots.
+- `DestListManager` provides direct DestList reads (`entries`, `ui_entries`)
+  and basic create, remove, and clear operations for Recent Files and Frequent
+  Folders.
+
 ### Changed
-- `QuickAccessManager::item_status` now applies the same Folder Options
-  hidden/protected-item filtering as `item_paths`.
+- Quick Access queries now read the DestList directly instead of going through
+  the Shell mutation backend; a missing backing file is treated as an empty
+  category.
+- `QuickAccessItem::remove(self)` routes by the item's category and the current
+  Frequent Folders pin state. The item position is a snapshot, not a stable
+  identifier.
+- `QuickAccessManager::clear` always refreshes matching Explorer views after a
+  successful clear.
 - Shell COM initialization now uses one production RAII guard and the official
   `S_OK`/`S_FALSE`/`RPC_E_CHANGED_MODE`/`SHARD_PATHW` constants.
 - Shell namespace identifiers are centralized, and Shell item enumeration is
@@ -22,9 +64,9 @@
 - Direct DestList add, update, remove, and membership APIs now share the
   canonicalizing comparison cache; empty and non-Unicode paths return
   `WincentError::InvalidPath` consistently.
-- Path comparison caches are reused across lock cleanup, status lookup, DestList
-  loops, and Shell item scans. UNC paths skip canonicalization to avoid blocking
-  on unavailable network shares.
+- Path comparison caches are reused across lock cleanup, manager membership
+  preflight, DestList loops, and Shell item scans. UNC paths skip
+  canonicalization to avoid blocking on unavailable network shares.
 - `WincentError::WindowsApi` now preserves the failing HRESULT and its Windows
   message, displays the HRESULT in hexadecimal, and is used through the new
   `OperationContext` wrapper for Shell/COM failures instead of losing the code
@@ -34,12 +76,19 @@
 - `QuickAccess` and `QuickAccessLockTarget` now implement `Display` and expose
   `as_str()`, so error messages use user-facing category names instead of
   `Debug` names.
-- Renamed `WincentError::PartialEmpty` to `PartialClear` and
-  `WincentError::PostEmptyRefresh` to `PostClearRefresh` to match
-  `QuickAccessManager::clear`.
 - `PartialClear` now reports an incomplete clear rather than claiming partial
   success when both categories failed, and exposes `clear_made_progress()`.
-- `MultipleErrors` and `DestListPostCommit` are now `#[non_exhaustive]`.
+- Direct `DestListManager::empty_entries` now rebuilds a root-only CFB and
+  deletes only Recent links matching removed DestList entry paths (not numeric
+  stream targets); orphan, parent, and re-added entry links remain. The broad
+  variant `empty_entries_with_broad_link_cleanup` deletes all recognizable
+  links of the selected type across Recent, including unrelated and
+  user-created links, based on the possibly inaccurate Shell Link header
+  directory attribute.
+- Uninitialized zero-length DestList streams with orphan streams can be edited
+  and cleared. Type-based cleanup skips individual unreadable links.
+- Cached target-path matches for precise Recent link cleanup, with filesystem
+  canonicalization deferred until a raw path comparison misses.
 
 ### Fixed
 - Invalid file-name and NUL-containing paths are reported as
@@ -55,16 +104,6 @@
 - A successful Quick Access clear followed by a failed Explorer refresh now
   returns `WincentError::PostClearRefresh`, so callers can tell that the
   destructive cleanup already completed.
-
-### Removed
-- `VisibilityTarget::All`; use the precise `RecentFiles`, `FrequentFolders`,
-  or `StartRecommended` targets instead.
-- `QuickAccessStatus::is_visible`; use `lists().is_some()` or inspect the
-  individual status slots instead.
-- `WincentError::UnknownQuickAccessType`; no public API produces a numeric
-  Quick Access category.
-- The public `standalone` module, its crate-root and prelude re-exports, and the
-  `examples/standalone.rs` example; use `QuickAccessManager` instead.
 
 ## [0.3.4-alpha.4] - 2026-11-24
 
@@ -96,36 +135,6 @@
 ### Documentation
 - Updated VM acceptance and benchmark guides to reflect guarded execution and
   current validation limits.
-
-## Unreleased
-
-### Breaking
-
-- Removed `QuickAccessManager::get_items`; use `item_paths`, which returns
-  UI-visible items as `Vec<PathBuf>`.
-- Renamed `QuickAccessManager::get_item_paths` to `item_paths` and
-  `get_item_status` to `item_status`.
-- `QuickAccessManager::find_items_containing` now returns `Vec<PathBuf>`.
-- Renamed `DestListManager::items` to `entries` and `ui_items` to `ui_entries`;
-  removed the `get_items` and `get_ui_items` aliases.
-- Renamed `DestListManager::find_items_containing` to
-  `find_entries_containing`.
-- Renamed `DestListManager::empty_items` to `empty_entries` and
-  `empty_items_with_broad_link_cleanup` to
-  `empty_entries_with_broad_link_cleanup`.
-- `get_recent_files` and `get_frequent_folders` now return `Vec<PathBuf>`.
-
-### Changed
-- Direct `DestListManager::empty_entries` now rebuilds a root-only CFB and deletes
-  only Recent links matching removed DestList entry paths (not numeric stream targets);
-  orphan, parent and re-added entry links remain. The broad variant
-  `empty_entries_with_broad_link_cleanup` deletes all recognizable links
-  of the selected type across Recent, including unrelated and user-created links,
-  based on the possibly inaccurate Shell Link header directory attribute.
-- Uninitialized zero-length DestList streams with orphan streams can be edited
-  and cleared. Type-based cleanup skips individual unreadable links.
-- Cached target-path matches for precise Recent link cleanup, with filesystem
-  canonicalization deferred until a raw path comparison misses.
 
 ## [0.3.3-alpha.2] - 2026-11-11
 

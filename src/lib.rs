@@ -9,7 +9,7 @@
 //! - Query Quick Access items (recent files and frequent folders)
 //! - Add/Remove items to/from Quick Access
 //! - Clear Quick Access categories
-//! - Check item existence
+//! - Remove queried items directly via `QuickAccessItem::remove`
 //!
 //! ### Advanced Management
 //! - On-disk DestList queries using rules recovered from Shell behavior
