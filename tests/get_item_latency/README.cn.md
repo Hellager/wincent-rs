@@ -14,7 +14,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `../../src/destlist/diagnostics/get_item_latency.rs` | crate 内部测试；默认 `#[ignore]`，并额外要求 `WINCENT_GET_ITEM_LATENCY=1`，避免在开发机误运行 |
-| `run_get_item_latency_vm.ps1` | host 编排：构建、上传、启动、轮询 marker、截图、回收证据、校验恢复状态 |
+| `run_get_item_latency_vm.ps1` | `tests/vm/run_vm_suite.ps1` 的兼容包装 |
+| `../vm/run_vm_suite.ps1` | 统一 host 入口 |
 | `vm_get_item_latency_start.ps1` | guest 启动器：清理旧状态，优先直接使用 interactive session，计划任务回退 |
 | `vm_get_item_latency_guest.ps1` | guest 编排（session 1）：baseline 备份、运行测试、恢复、marker、环境/最终状态 JSON、证据 zip |
 | `../../.env.example` | 项目根目录共享配置模板 |
@@ -105,23 +106,21 @@ Recent 是否可用；Frequent 必须可用。
 
 ```powershell
 # Win10：原生系统 API fixture
-pwsh -File tests/get_item_latency/run_get_item_latency_vm.ps1 `
-    -Platform win10 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark get `
+    -Profile win10-22h2 `
     -EvidenceDir temp/track_wincent/evidence/my-get-item-latency-run `
-    -Iters 20 -Warmup 2
+    -GetIterations 20 -GetWarmup 2
 
 # Win11：原生系统 API fixture
-pwsh -File tests/get_item_latency/run_get_item_latency_vm.ps1 `
-    -Platform win11 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark get `
+    -Profile win11-22h2 `
     -Vmx 'C:\VirtualMachine\Windows11\Windows 11 x64.vmx' `
-    -Iters 20 -Warmup 2
+    -GetIterations 20 -GetWarmup 2
 ```
 
-脚本内部构建命令：
-
-```text
-cargo test --release --lib --no-run
-```
+统一 runner 使用
+`cargo test --release --lib --no-run --message-format=json` 构建并选择准确的
+测试二进制。历史入口 `run_get_item_latency_vm.ps1` 仍保留为兼容包装。
 
 然后在 guest 中运行：
 

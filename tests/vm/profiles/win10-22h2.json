@@ -1,0 +1,10 @@
+{
+  "name": "win10-22h2",
+  "platform": "win10",
+  "min_build": 19045,
+  "max_build": 19045,
+  "expected_destlist": "v4",
+  "direct_write": "supported",
+  "recent_tracking": true,
+  "description": "Windows 10 version 22H2 (build 19045) with DestList v4."
+}

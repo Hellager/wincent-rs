@@ -1,0 +1,10 @@
+{
+  "name": "win10-1809",
+  "platform": "win10",
+  "min_build": 17763,
+  "max_build": 17763,
+  "expected_destlist": "v4",
+  "direct_write": "supported",
+  "recent_tracking": true,
+  "description": "Windows 10 version 1809 (build 17763) with DestList v4."
+}

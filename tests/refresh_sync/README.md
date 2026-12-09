@@ -46,7 +46,8 @@ screenshots. `result.json` records file/rule/Shell observations and timings.
 | File | Purpose |
 | --- | --- |
 | `../../src/destlist/diagnostics/refresh_sync.rs` | Internal VM test. Ignored and gated behind `WINCENT_REFRESH_SYNC=1`. |
-| `run_refresh_sync_vm.ps1` | Host orchestration, phase polling and screenshots. |
+| `run_refresh_sync_vm.ps1` | Compatibility wrapper around `tests/vm/run_vm_suite.ps1`. |
+| `../vm/run_vm_suite.ps1` | Primary unified host entry point. |
 | `vm_refresh_sync_start.ps1` | Guest session-1 launcher with an interactive path and task fallback. |
 | `vm_refresh_sync_guest.ps1` | Guest baseline/restore and test execution. |
 | `../../.env.example` | Shared repository-root VM/credential/output template. |
@@ -58,14 +59,15 @@ screenshots. `result.json` records file/rule/Shell observations and timings.
 Copy-Item .env.example .env
 # Edit the repository-root .env, then:
 
-pwsh -File tests/refresh_sync/run_refresh_sync_vm.ps1 `
-    -Platform win10 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite experiment `
+    -Profile win10-22h2 `
     -PhaseSleepMs 6000
 ```
 
-The test binary is built with
-`cargo test --release --lib --no-run` and run with
+The unified runner builds the library test with
+`cargo test --release --lib --no-run --message-format=json` and runs
 `refresh_sync_diagnostics::refresh_sync --ignored --exact --nocapture` in the guest.
+The historical `run_refresh_sync_vm.ps1` entry point remains as a compatibility wrapper.
 
 `WINCENT_REFRESH_SYNC_PHASE_SLEEP_MS` (default 3000) is the time each phase
 stays on screen; use a larger value on a slow VM so the host can capture the

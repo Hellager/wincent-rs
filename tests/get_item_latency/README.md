@@ -16,7 +16,8 @@ comparison; they are not results from the current native scenarios.
 | File | Purpose |
 | --- | --- |
 | `../../src/destlist/diagnostics/get_item_latency.rs` | Internal Rust test. Ignored by default and gated behind `WINCENT_GET_ITEM_LATENCY=1` so it cannot mutate a developer host by accident. |
-| `run_get_item_latency_vm.ps1` | Host orchestrator: builds the test, uploads it, starts the guest run, polls markers, captures screenshots, pulls evidence and validates the restore state. |
+| `run_get_item_latency_vm.ps1` | Compatibility wrapper around `tests/vm/run_vm_suite.ps1`. |
+| `../vm/run_vm_suite.ps1` | Primary unified host entry point. |
 | `vm_get_item_latency_start.ps1` | Guest launcher: cleans stale state, prefers the interactive session, and retains a scheduled-task fallback. |
 | `vm_get_item_latency_guest.ps1` | Guest orchestrator (session 1): baseline backup, test execution, restore, markers, environment/final-state JSON, evidence zip. |
 | `../../.env.example` | Shared repository-root configuration template. |
@@ -113,29 +114,28 @@ the source of truth for optional Recent coverage; Frequent coverage is required.
 
 ```powershell
 # Windows 10: native system-API fixture
-pwsh -File tests/get_item_latency/run_get_item_latency_vm.ps1 `
-    -Platform win10 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark get `
+    -Profile win10-22h2 `
     -EvidenceDir temp/track_wincent/evidence/my-get-item-latency-run `
-    -Iters 20 -Warmup 2
+    -GetIterations 20 -GetWarmup 2
 
 # Windows 11: native system-API fixture
-pwsh -File tests/get_item_latency/run_get_item_latency_vm.ps1 `
-    -Platform win11 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark get `
+    -Profile win11-22h2 `
     -Vmx 'C:\VirtualMachine\Windows11\Windows 11 x64.vmx' `
-    -Iters 20 -Warmup 2
+    -GetIterations 20 -GetWarmup 2
 ```
 
-The script builds the test with:
-
-```text
-cargo test --release --lib --no-run
-```
-
-then runs the resulting binary in the guest with:
+The unified runner builds the library test with
+`cargo test --release --lib --no-run --message-format=json`, selects the exact
+test executable, then runs the binary in the guest with:
 
 ```text
 get_item_latency_diagnostics::get_item_latency --ignored --exact --nocapture
 ```
+
+The historical `run_get_item_latency_vm.ps1` entry point remains as a
+compatibility wrapper.
 
 ## Historical preliminary results (retired synthetic-v4 experiment)
 

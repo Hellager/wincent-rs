@@ -1,6 +1,7 @@
 # Windows PowerShell 5.1. Invoked only by the guarded VM guest runner.
 param(
     [Parameter(Mandatory = $true)][string]$Root,
+    [ValidateSet('smoke', 'api', 'full')][string]$Suite = 'full',
     [switch]$IncludeDestListUnitTests,
     [switch]$EmptyItemsStress,
     [switch]$RemoveItemsStress,
@@ -54,6 +55,10 @@ try {
         'quick_access_manager_diagnostics::remove_items_stress'
     } elseif ($EmptyItemsStress) {
         'quick_access_manager_diagnostics::empty_items_stress'
+    } elseif ($Suite -eq 'smoke') {
+        'quick_access_manager_diagnostics::quick_access_manager_smoke'
+    } elseif ($Suite -eq 'api') {
+        'quick_access_manager_diagnostics::quick_access_manager_api'
     } else {
         'quick_access_manager_diagnostics::quick_access_manager'
     }

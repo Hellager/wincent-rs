@@ -1,0 +1,10 @@
+{
+  "name": "win11-24h2",
+  "platform": "win11",
+  "min_build": 26100,
+  "max_build": 26100,
+  "expected_destlist": "v6",
+  "direct_write": "pending",
+  "recent_tracking": true,
+  "description": "Windows 11 version 24H2 (build 26100) with DestList v6. Direct writes remain pending the v6 milestone."
+}

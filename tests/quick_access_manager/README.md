@@ -25,17 +25,20 @@ must permit VMware guest operations and restarting that user's Explorer.
 3. Run from the repository root:
 
    ```powershell
-   pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
-       -Platform win10
+   pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2
    ```
 
-   `-Platform win11` runs the same native fixtures on a Windows 11 guest.
+   The unified runner provides `-Suite smoke`, `-Suite api` and `-Suite full`.
+   `-Profile win11-22h2` or `-Profile win11-24h2` selects a Windows 11 guest.
    `-EvidenceDir <new-directory>` selects the local evidence directory.
    Encrypted VMs can provide `WINCENT_VM_PASSWORD` or `-VmPassword`.
    `-EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200`
    runs the guarded 210-file/510-folder clear and shortcut-strategy comparison
    on the Win10 guest. It checks precise cleanup separately from the
    broad `empty_entries_with_broad_link_cleanup` type-based cleanup.
+
+   The historical `run_quick_access_manager_vm.ps1` entry point remains as a
+   compatibility wrapper around `tests/vm/run_vm_suite.ps1`.
 
 Host execution is limited to compilation (`cargo test --no-run`), VMware
 orchestration, screenshots and evidence transfer. There is **no host test

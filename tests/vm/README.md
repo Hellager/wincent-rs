@@ -1,0 +1,119 @@
+# Unified VM harness
+
+`tests/vm/run_vm_suite.ps1` is the single host entry point for all Windows VM
+suites. The shared implementation lives in [VmHarness.psm1](VmHarness.psm1);
+suite-specific guest scripts remain next to their Rust diagnostics.
+
+The host only builds, transfers files, controls VMware, polls markers and
+collects evidence. Every Quick Access operation runs in the guest, and every
+suite is wrapped in a whole-VM snapshot that is reverted before the host exits.
+
+## Requirements
+
+- VMware Workstation 17 with `vmrun.exe` and a dedicated Windows 10/11 guest.
+- Host PowerShell 7, Rust/Cargo, and an interactive guest login with Explorer.
+- Repository-root `.env` copied from `.env.example` with VMX, vmrun and guest
+  credentials. `WINCENT_VM_PROFILE` is optional; otherwise the profile defaults
+  to `win10-22h2` or `win11-24h2` from `WINCENT_VM_PLATFORM`.
+- Guest scripts use Windows PowerShell 5.1.
+
+## Profiles
+
+| Profile | Platform | Build | Expected DestList |
+| --- | --- | ---: | --- |
+| `win10-1809` | win10 | 17763 | v4 |
+| `win10-22h2` | win10 | 19045 | v4 |
+| `win11-22h2` | win11 | 22621 | v6 |
+| `win11-24h2` | win11 | 26100 | v6 |
+
+Profiles are defined in `profiles/*.json`. The guest-reported platform and
+build are validated after the run; a mismatched profile fails the run instead
+of silently continuing. Win11 direct-write capability remains `pending` until
+the DestList v6 milestone is complete.
+
+## Suites
+
+| Suite | Purpose | Typical use |
+| --- | --- | --- |
+| `smoke` | Construction, visibility read/write, read-only item queries, DestList reads, input errors | Fast sanity check |
+| `api` | Add/remove/item removal, repeated removal errors, scoped clear | Manager API acceptance |
+| `full` | Full QuickAccessManager suite, 25 Recent fixtures, locks, clear, Shell oracle | Release acceptance |
+| `bench` | `add_item` and `get_item` latency benchmarks | Separate benchmark runs |
+| `experiment` | Refresh synchronization experiment | Separate experiment runs |
+
+Common commands from the repository root:
+
+```powershell
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite smoke -Profile win10-22h2
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite api -Profile win10-22h2
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2
+
+# Both benchmarks in one run, with per-benchmark evidence subdirectories.
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark all -Profile win10-22h2
+
+# One benchmark with explicit sample counts.
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark add -Profile win10-22h2 `
+    -Series 'recent,frequent' -AddIterations 20 -AddWarmup 2
+
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite experiment -Profile win10-22h2 `
+    -PhaseSleepMs 3000
+```
+
+DestList specialty modes remain available on `full`:
+
+```powershell
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -AddEntries -IncludeDestListUnitTests
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -RemoveItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
+```
+
+## Parameters
+
+| Parameter | Meaning |
+| --- | --- |
+| `-Suite` | `smoke`, `api`, `full`, `bench`, or `experiment` |
+| `-Profile` | Profile name under `tests/vm/profiles` |
+| `-Platform` | Optional `win10`/`win11` override |
+| `-EvidenceDir` | New evidence directory; defaults under `WINCENT_EVIDENCE_ROOT` |
+| `-EnvFile` | Alternate `.env` path |
+| `-Benchmark` | `all`, `add`, or `get` for `bench` |
+| `-AddIterations` / `-AddWarmup` | add_item benchmark sample counts |
+| `-GetIterations` / `-GetWarmup` | get_item benchmark sample counts |
+| `-PhaseSleepMs` | Refresh experiment dwell time |
+| `-TimeoutSeconds` | Suite completion timeout |
+| `-IncludeDestListUnitTests` | Run DestList unit tests on `full` |
+| `-AddEntries`, `-RemoveItemsStress`, `-EmptyItemsStress` | DestList specialty modes on `full` |
+
+VM credentials can also be supplied with `-Vmx`, `-Vmrun`, `-VmPassword`,
+`-GuestUser` and `-GuestPassword`.
+
+## Evidence
+
+Every run creates a new directory containing:
+
+- `run.json`: suite, profile and requested capabilities.
+- `profile-validation.json`: guest platform/build checked against the profile.
+- `matrix.json`: one-row profile summary for the run.
+- `host-result.json`: snapshot creation, rollback and final pass/fail.
+- `result.json`, `final-state.json`, `environment.json`: guest results.
+- `evidence.zip` or `extracted/`: raw guest evidence.
+- `source.diff`, `source-status.txt`, `source-commit.txt`, `toolchain.txt`.
+- `library-source/`, `harness-source/`, `suite-source/`: exact sources used.
+- screenshots captured at suite-specific phases.
+
+A failed run keeps its snapshot as a recovery aid. A successful run deletes its
+own snapshot after rollback.
+
+## Compatibility wrappers
+
+The historical suite entry points still work and delegate to this runner:
+
+- `tests/quick_access_manager/run_quick_access_manager_vm.ps1`
+- `tests/add_item_latency/run_add_item_latency_vm.ps1`
+- `tests/get_item_latency/run_get_item_latency_vm.ps1`
+- `tests/refresh_sync/run_refresh_sync_vm.ps1`
+
+New documentation and automation should use `tests/vm/run_vm_suite.ps1`.

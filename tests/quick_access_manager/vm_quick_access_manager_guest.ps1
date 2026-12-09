@@ -169,6 +169,7 @@ try {
     $env:WINCENT_QAM_GUEST = $env:COMPUTERNAME
     $runnerArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $TestRunner,
         '-Root', $Root)
+    if ($config.suite) { $runnerArgs += @('-Suite', [string]$config.suite) }
     if ($config.include_destlist_unit_tests) { $runnerArgs += '-IncludeDestListUnitTests' }
     if ($config.empty_items_stress) { $runnerArgs += '-EmptyItemsStress' }
     if ($config.remove_items_stress) { $runnerArgs += '-RemoveItemsStress' }

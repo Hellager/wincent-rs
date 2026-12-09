@@ -40,7 +40,8 @@ file/rule/Shell 观察和耗时。
 | 文件 | 作用 |
 | --- | --- |
 | `../../src/destlist/diagnostics/refresh_sync.rs` | crate 内部 VM 测试；`#[ignore]` + `WINCENT_REFRESH_SYNC=1` 双重门禁 |
-| `run_refresh_sync_vm.ps1` | host 编排、阶段轮询和截图 |
+| `run_refresh_sync_vm.ps1` | `tests/vm/run_vm_suite.ps1` 的兼容包装 |
+| `../vm/run_vm_suite.ps1` | 统一 host 入口 |
 | `vm_refresh_sync_start.ps1` | guest session 1 启动器，优先 interactive，计划任务回退 |
 | `vm_refresh_sync_guest.ps1` | guest baseline/恢复和测试执行 |
 | `../../.env.example` | 项目根目录共享的 VM/凭据/输出目录配置模板 |
@@ -52,13 +53,15 @@ file/rule/Shell 观察和耗时。
 Copy-Item .env.example .env
 # 编辑项目根目录 .env，然后：
 
-pwsh -File tests/refresh_sync/run_refresh_sync_vm.ps1 `
-    -Platform win10 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite experiment `
+    -Profile win10-22h2 `
     -PhaseSleepMs 6000
 ```
 
-测试二进制由 `cargo test --release --lib --no-run` 构建，在 guest 中通过
+统一 runner 使用
+`cargo test --release --lib --no-run --message-format=json` 构建，在 guest 中通过
 `refresh_sync_diagnostics::refresh_sync --ignored --exact --nocapture` 运行。
+历史入口 `run_refresh_sync_vm.ps1` 仍保留为兼容包装。
 
 `WINCENT_REFRESH_SYNC_PHASE_SLEEP_MS`（默认 3000）控制每个阶段在屏幕上停留的时间；
 VM 较慢时应增大该值，避免 host 截到错误阶段。

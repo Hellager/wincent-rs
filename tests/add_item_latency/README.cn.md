@@ -12,7 +12,8 @@ guest VM 内完成；host 只负责编排、文件传输、截图和证据回收
 | 文件 | 作用 |
 | --- | --- |
 | `../../src/destlist/diagnostics/add_item_latency.rs` | crate 内部测试；默认 `#[ignore]`，并额外要求 `WINCENT_ADD_LATENCY=1`，避免在开发机误运行 |
-| `run_add_item_latency_vm.ps1` | host 编排：构建、上传、启动、轮询 marker、截图、回收证据、校验恢复状态 |
+| `run_add_item_latency_vm.ps1` | `tests/vm/run_vm_suite.ps1` 的兼容包装 |
+| `../vm/run_vm_suite.ps1` | 统一 host 入口 |
 | `vm_add_item_latency_start.ps1` | guest 启动器：清理旧状态，优先直接使用 interactive session，计划任务回退 |
 | `vm_add_item_latency_guest.ps1` | guest 编排（session 1）：baseline 备份、运行测试、恢复、marker、环境/最终状态 JSON、证据 zip |
 | `../../.env.example` | 项目根目录共享配置模板 |
@@ -82,19 +83,15 @@ guest launcher 仍保留交互计划任务回退路径。
 
 ```powershell
 # Recent + Frequent，每系列 20 次计时 + 2 次预热
-pwsh -File tests/add_item_latency/run_add_item_latency_vm.ps1 `
-    -Platform win10 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark add `
+    -Profile win10-22h2 `
     -EvidenceDir temp/track_wincent/evidence/my-add-latency-run `
-    -Series 'recent,frequent' -Iters 20 -Warmup 2
+    -Series 'recent,frequent' -AddIterations 20 -AddWarmup 2
 ```
 
-脚本内部构建命令：
-
-```text
-cargo test --release --lib --no-run
-```
-
-然后在 guest 中运行：
+统一 runner 使用
+`cargo test --release --lib --no-run --message-format=json` 构建并选择准确的
+测试二进制，然后在 guest 中运行：
 
 ```text
 add_item_latency_diagnostics::add_item_shell_latency --ignored --exact --nocapture

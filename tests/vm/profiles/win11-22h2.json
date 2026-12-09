@@ -1,0 +1,10 @@
+{
+  "name": "win11-22h2",
+  "platform": "win11",
+  "min_build": 22621,
+  "max_build": 22621,
+  "expected_destlist": "v6",
+  "direct_write": "pending",
+  "recent_tracking": true,
+  "description": "Windows 11 version 22H2 (build 22621) with DestList v6. Direct writes remain pending the v6 milestone."
+}

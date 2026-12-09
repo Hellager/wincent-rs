@@ -14,7 +14,8 @@ capacity-planning benchmark.
 | File | Purpose |
 | --- | --- |
 | `../../src/destlist/diagnostics/add_item_latency.rs` | Internal Rust test. Ignored by default and gated behind `WINCENT_ADD_LATENCY=1` so it cannot mutate a developer host by accident. |
-| `run_add_item_latency_vm.ps1` | Host orchestrator: builds the test, uploads it, starts the guest run, polls markers, captures screenshots, pulls evidence and validates restore state. |
+| `run_add_item_latency_vm.ps1` | Compatibility wrapper around `tests/vm/run_vm_suite.ps1`. |
+| `../vm/run_vm_suite.ps1` | Primary unified host entry point. |
 | `vm_add_item_latency_start.ps1` | Guest launcher: cleans stale state, prefers the interactive session, and retains a scheduled-task fallback. |
 | `vm_add_item_latency_guest.ps1` | Guest orchestrator (session 1): baseline backup, test execution, restore, markers, environment/final-state JSON, evidence zip. |
 | `../../.env.example` | Shared repository-root configuration template. |
@@ -93,20 +94,19 @@ guest launcher retains the interactive scheduled-task path as a fallback.
 
 ```powershell
 # Recent + Frequent, 20 timed + 2 warm-up calls per series
-pwsh -File tests/add_item_latency/run_add_item_latency_vm.ps1 `
-    -Platform win10 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark add `
+    -Profile win10-22h2 `
     -EvidenceDir temp/track_wincent/evidence/my-add-latency-run `
-    -Series 'recent,frequent' -Iters 20 -Warmup 2
+    -Series 'recent,frequent' -AddIterations 20 -AddWarmup 2
 ```
 
-The script builds the test with:
+The unified runner builds the library test with
+`cargo test --release --lib --no-run --message-format=json`, selects the exact
+test executable, and runs `add_item_latency_diagnostics::add_item_shell_latency
+--ignored --exact --nocapture` in the guest.
 
-```text
-cargo test --release --lib --no-run
-```
-
-then runs the resulting binary in the guest with
-`add_item_latency_diagnostics::add_item_shell_latency --ignored --exact --nocapture`.
+The historical `run_add_item_latency_vm.ps1` entry point remains as a
+compatibility wrapper.
 
 ## Current preliminary results
 

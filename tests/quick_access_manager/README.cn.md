@@ -14,14 +14,17 @@ Explorer，请只用专用 VM，不要在真实工作桌面手动执行 ignored 
 `.env` 已由 `.gitignore` 忽略。也可以使用进程环境变量或显式参数覆盖配置。
 
 ```powershell
-pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
-    -Platform win10
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2
 ```
+
+统一 runner 提供 `-Suite smoke`、`-Suite api` 和 `-Suite full`。
+`-Profile win11-22h2` 或 `-Profile win11-24h2` 选择 Windows 11 guest。
+历史入口 `run_quick_access_manager_vm.ps1` 仍保留为兼容包装。
 
 `DestListManager` 三种 direct add 的专项（仅 Win10 v4）：
 
 ```powershell
-pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -AddEntries -IncludeDestListUnitTests
 ```
 
@@ -33,14 +36,14 @@ guest 文件恢复和整机快照回滚。
 `DestListManager::empty_entries` 压力与性能专项（仅在 `.env` 指定的 Win10 VM 内运行）：
 
 ```powershell
-pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 ```
 
 `DestListManager::remove_entry` 逐项物理删除专项：
 
 ```powershell
-pwsh -File tests/quick_access_manager/run_quick_access_manager_vm.ps1 `
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -RemoveItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 ```
 

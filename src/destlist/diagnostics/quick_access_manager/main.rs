@@ -1890,6 +1890,79 @@ fn mutations_and_clear(
     Ok(())
 }
 
+fn smoke_suite(checks: &mut Checks, root: &Path) -> TestResult {
+    constructors(checks)?;
+    let manager = QuickAccessManager::builder().try_timeout(WAIT)?.build();
+    visibility(checks, &manager)?;
+
+    let targets = root.join("targets");
+    fs::create_dir(&targets)?;
+    invalid_inputs(checks, &manager, &targets)?;
+
+    let recent = manager.recent_files()?;
+    checks.check(
+        "smoke.recent_indexes",
+        recent
+            .iter()
+            .enumerate()
+            .all(|(index, item)| item.index() == index),
+        recent.len(),
+    )?;
+    checks.check(
+        "smoke.recent_not_pinned",
+        recent.iter().all(|item| !item.is_pinned()),
+        "Recent Files items never report pinned",
+    )?;
+    let frequent = manager.frequent_folders()?;
+    checks.check(
+        "smoke.frequent_indexes",
+        frequent
+            .iter()
+            .enumerate()
+            .all(|(index, item)| item.index() == index),
+        frequent.len(),
+    )?;
+
+    let destlist = DestListManager::new();
+    for category in [QuickAccess::RecentFiles, QuickAccess::FrequentFolders] {
+        let entries = destlist.ui_entries(category)?;
+        checks.check(
+            &format!("smoke.destlist_read.{category:?}"),
+            entries.iter().all(DestListEntry::checksum_valid),
+            entries.len(),
+        )?;
+    }
+    Ok(())
+}
+
+fn api_suite(checks: &mut Checks, root: &Path) -> TestResult {
+    constructors(checks)?;
+    let manager = QuickAccessManager::builder().try_timeout(WAIT)?.build();
+    visibility(checks, &manager)?;
+
+    let targets = root.join("targets");
+    fs::create_dir(&targets)?;
+    invalid_inputs(checks, &manager, &targets)?;
+    mutations_and_clear(checks, &manager, root)?;
+    Ok(())
+}
+
+fn run_guarded_suite<F>(body: F) -> TestResult
+where
+    F: FnOnce(&mut Checks, &Path) -> TestResult,
+{
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut checks, &root)));
+    let completed = matches!(&result, Ok(Ok(())));
+    checks.check("suite.completed", completed, &result)?;
+    if checks.failures != 0 {
+        return Err(format!("{} / {} checks failed", checks.failures, checks.count).into());
+    }
+    Ok(())
+}
+
 fn suite(checks: &mut Checks, root: &Path) -> TestResult {
     constructors(checks)?;
     let manager = QuickAccessManager::builder().try_timeout(WAIT)?.build();
@@ -1956,18 +2029,21 @@ fn suite(checks: &mut Checks, root: &Path) -> TestResult {
 }
 
 #[test]
+#[ignore = "VM-only non-destructive smoke suite; use the dedicated PowerShell VM runner"]
+fn quick_access_manager_smoke() -> TestResult {
+    run_guarded_suite(smoke_suite)
+}
+
+#[test]
+#[ignore = "VM-only API subset suite; use the dedicated PowerShell VM runner"]
+fn quick_access_manager_api() -> TestResult {
+    run_guarded_suite(api_suite)
+}
+
+#[test]
 #[ignore = "destructive VM-only suite; use the dedicated PowerShell VM runner"]
 fn quick_access_manager() -> TestResult {
-    let root = guarded_root()?;
-    let mut checks = Checks::new(&root)?;
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| suite(&mut checks, &root)));
-    let completed = matches!(&result, Ok(Ok(())));
-    checks.check("suite.completed", completed, &result)?;
-    if checks.failures != 0 {
-        return Err(format!("{} / {} checks failed", checks.failures, checks.count).into());
-    }
-    Ok(())
+    run_guarded_suite(suite)
 }
 
 #[test]
