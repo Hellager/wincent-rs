@@ -95,7 +95,7 @@ where
         (None, None) => return Ok(()),
     };
 
-    Err(crate::WincentError::PartialEmpty {
+    Err(crate::WincentError::PartialClear {
         recent_files_cleared,
         frequent_folders_cleared,
         source: Box::new(source),

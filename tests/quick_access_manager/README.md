@@ -143,7 +143,7 @@ injecting another Windows version's persisted data or patching private APIs.
 An unsupported format or changed Shell behavior must fail visibly.
 
 Out of scope: exhaustive low-level DestList API coverage, corruption/CRC recovery
-matrices, induced `PartialEmpty` failures, forced mid-COM crashes, every
+matrices, induced `PartialClear` failures, forced mid-COM crashes, every
 third-party concurrent writer, policy-managed visibility, network paths, private
 ABI stability, and pixel-level UI rendering. No subsecond timeout assertion is
 used: timing is nondeterministic and a timeout cannot establish that a native

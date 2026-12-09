@@ -46,7 +46,7 @@ enum RefreshPolicy {
 fn refresh_policy_for_result(result: &WincentResult<()>) -> Option<RefreshPolicy> {
     match result {
         Ok(()) => Some(RefreshPolicy::PropagateFailure),
-        Err(WincentError::PartialEmpty { .. }) => Some(RefreshPolicy::BestEffort),
+        Err(WincentError::PartialClear { .. }) => Some(RefreshPolicy::BestEffort),
         Err(_) => None,
     }
 }
@@ -61,7 +61,7 @@ pub(crate) fn clear_with_backend(
     match refresh_policy_for_result(&result) {
         Some(RefreshPolicy::PropagateFailure) => {
             if let Err(source) = backend.refresh(timeout) {
-                return Err(WincentError::PostEmptyRefresh {
+                return Err(WincentError::PostClearRefresh {
                     source: Box::new(source),
                 });
             }
@@ -194,9 +194,9 @@ mod tests {
     }
 
     #[test]
-    fn refresh_policy_best_effort_on_partial_empty() {
+    fn refresh_policy_best_effort_on_partial_clear() {
         assert_eq!(
-            refresh_policy_for_result(&Err(WincentError::PartialEmpty {
+            refresh_policy_for_result(&Err(WincentError::PartialClear {
                 recent_files_cleared: true,
                 frequent_folders_cleared: false,
                 source: Box::new(WincentError::SystemError("failed".to_string())),
@@ -206,21 +206,21 @@ mod tests {
     }
 
     #[test]
-    fn refresh_policy_skips_non_partial_empty_error() {
+    fn refresh_policy_skips_non_partial_clear_error() {
         assert_eq!(
             refresh_policy_for_result(&Err(WincentError::SystemError("failed".to_string()))),
             None
         );
     }
 
-    fn assert_partial_empty(
+    fn assert_partial_clear(
         error: WincentError,
         expected_recent_files_cleared: bool,
         expected_frequent_folders_cleared: bool,
         expected_source: &str,
     ) {
         match error {
-            WincentError::PartialEmpty {
+            WincentError::PartialClear {
                 recent_files_cleared,
                 frequent_folders_cleared,
                 source,
@@ -232,7 +232,7 @@ mod tests {
                     WincentError::SystemError(ref message) if message == expected_source
                 ));
             }
-            other => panic!("Expected PartialEmpty, got: {other:?}"),
+            other => panic!("Expected PartialClear, got: {other:?}"),
         }
     }
 
@@ -244,7 +244,7 @@ mod tests {
         let error =
             clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
 
-        assert_partial_empty(error, false, true, "recent failed");
+        assert_partial_clear(error, false, true, "recent failed");
         assert_eq!(
             backend.calls(),
             vec![
@@ -266,7 +266,7 @@ mod tests {
             clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
 
         match &error {
-            WincentError::PartialEmpty {
+            WincentError::PartialClear {
                 recent_files_cleared: false,
                 frequent_folders_cleared: false,
                 source,
@@ -283,7 +283,7 @@ mod tests {
                 }
                 other => panic!("Expected MultipleErrors, got: {other:?}"),
             },
-            other => panic!("Expected PartialEmpty with both categories failed, got: {other:?}"),
+            other => panic!("Expected PartialClear with both categories failed, got: {other:?}"),
         }
         let rendered = error.to_string();
         assert!(rendered.contains("recent failed"));
@@ -307,7 +307,7 @@ mod tests {
         let error =
             clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
 
-        assert_partial_empty(error, true, false, "frequent failed");
+        assert_partial_clear(error, true, false, "frequent failed");
         assert_eq!(
             backend.calls(),
             vec![
@@ -328,7 +328,7 @@ mod tests {
         let error =
             clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
 
-        assert_partial_empty(error, false, true, "recent failed");
+        assert_partial_clear(error, false, true, "recent failed");
         assert_eq!(
             backend.calls(),
             vec![
@@ -371,7 +371,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            WincentError::PostEmptyRefresh { source }
+            WincentError::PostClearRefresh { source }
                 if matches!(*source, WincentError::SystemError(ref message) if message == "refresh failed")
         ));
         assert_eq!(

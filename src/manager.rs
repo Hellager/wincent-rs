@@ -581,13 +581,13 @@ impl QuickAccessManager {
     ///
     /// Returns Shell, registry, or I/O errors from the requested cleanup
     /// operations. If one category is cleared and a later cleanup step
-    /// fails, returns [`WincentError::PartialEmpty`] so callers can distinguish
+    /// fails, returns [`WincentError::PartialClear`] so callers can distinguish
     /// partial progress from a complete failure. Returns
     /// [`WincentError::QuickAccessLocked`] before clearing either category
     /// when a cooperating lock denies the request.
     ///
     /// When cleanup succeeds but the follow-up Explorer refresh fails, returns
-    /// [`WincentError::PostEmptyRefresh`]; the destructive cleanup has already
+    /// [`WincentError::PostClearRefresh`]; the destructive cleanup has already
     /// completed in that case. [`WincentError::Timeout`] and
     /// [`WincentError::WorkerSaturated`] can also leave individual steps
     /// indeterminate.

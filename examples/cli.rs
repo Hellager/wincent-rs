@@ -400,15 +400,15 @@ fn print_error(error: &WincentError) {
             eprintln!("not_in_quick_access.path: {path}");
             eprintln!("not_in_quick_access.qa_type: {qa_type}");
         }
-        WincentError::PartialEmpty {
+        WincentError::PartialClear {
             recent_files_cleared,
             frequent_folders_cleared,
             source,
             ..
         } => {
-            eprintln!("partial_empty.recent_files_cleared: {recent_files_cleared}");
-            eprintln!("partial_empty.frequent_folders_cleared: {frequent_folders_cleared}");
-            eprintln!("partial_empty.source: {source}");
+            eprintln!("partial_clear.recent_files_cleared: {recent_files_cleared}");
+            eprintln!("partial_clear.frequent_folders_cleared: {frequent_folders_cleared}");
+            eprintln!("partial_clear.source: {source}");
         }
         _ => {}
     }

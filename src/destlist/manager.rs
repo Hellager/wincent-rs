@@ -355,7 +355,7 @@ impl DestListManager {
                 {
                     Ok(frequent) => removed.extend(frequent),
                     Err(source) => {
-                        return Err(WincentError::PartialEmpty {
+                        return Err(WincentError::PartialClear {
                             recent_files_cleared: true,
                             frequent_folders_cleared: false,
                             source: Box::new(source),

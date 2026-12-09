@@ -16,7 +16,7 @@
 //! - Lifecycle errors: [`WincentError::Timeout`],
 //!   [`WincentError::WorkerSaturated`], and the Quick Access lock errors.
 //! - Aggregate errors: [`WincentError::MultipleErrors`],
-//!   [`WincentError::PartialEmpty`], and [`WincentError::PostEmptyRefresh`].
+//!   [`WincentError::PartialClear`], and [`WincentError::PostClearRefresh`].
 //! - `DestList` errors: [`WincentError::DestListParse`],
 //!   [`WincentError::DestListConcurrentModification`],
 //!   [`WincentError::DestListPostCommit`], and
@@ -233,7 +233,7 @@ pub enum WincentError {
         "Quick Access clear incomplete (recent_files_cleared: {recent_files_cleared}, frequent_folders_cleared: {frequent_folders_cleared}): {source}"
     )]
     #[non_exhaustive]
-    PartialEmpty {
+    PartialClear {
         /// Whether Recent Files were cleared before a later cleanup step failed.
         recent_files_cleared: bool,
         /// Whether Frequent Folders cleanup made user-visible progress before failure.
@@ -253,7 +253,7 @@ pub enum WincentError {
     /// because this error was returned.
     #[error("Quick Access clear succeeded but refresh failed: {source}")]
     #[non_exhaustive]
-    PostEmptyRefresh {
+    PostClearRefresh {
         /// Refresh failure.
         #[source]
         source: Box<WincentError>,
@@ -362,7 +362,7 @@ impl WincentError {
     #[must_use]
     pub const fn clear_made_progress(&self) -> bool {
         match self {
-            Self::PartialEmpty {
+            Self::PartialClear {
                 recent_files_cleared,
                 frequent_folders_cleared,
                 ..
@@ -419,23 +419,23 @@ mod tests {
     }
 
     #[test]
-    fn partial_empty_reports_flags_and_source() {
-        let partial_empty = WincentError::PartialEmpty {
+    fn partial_clear_reports_flags_and_source() {
+        let partial_clear = WincentError::PartialClear {
             recent_files_cleared: true,
             frequent_folders_cleared: false,
             source: Box::new(WincentError::SystemError(
                 "failed to clear pinned folders".into(),
             )),
         };
-        let rendered = partial_empty.to_string();
+        let rendered = partial_clear.to_string();
         assert!(rendered.contains("clear incomplete"));
         assert!(rendered.contains("recent_files_cleared: true"));
         assert!(rendered.contains("frequent_folders_cleared: false"));
         assert!(rendered.contains("failed to clear pinned folders"));
-        assert!(partial_empty.clear_made_progress());
-        assert!(std::error::Error::source(&partial_empty).is_some());
+        assert!(partial_clear.clear_made_progress());
+        assert!(std::error::Error::source(&partial_clear).is_some());
 
-        let total_failure = WincentError::PartialEmpty {
+        let total_failure = WincentError::PartialClear {
             recent_files_cleared: false,
             frequent_folders_cleared: false,
             source: Box::new(WincentError::SystemError("all failed".into())),
@@ -487,8 +487,8 @@ mod tests {
     }
 
     #[test]
-    fn post_empty_refresh_preserves_source() {
-        let error = WincentError::PostEmptyRefresh {
+    fn post_clear_refresh_preserves_source() {
+        let error = WincentError::PostClearRefresh {
             source: Box::new(WincentError::SystemError("refresh failed".into())),
         };
         assert!(std::error::Error::source(&error).is_some());

@@ -230,6 +230,6 @@ guest 在综合验收前自动枚举库测试，排除 `destlist::` 后逐项精
 使用原生方式准备 fixture，不注入其他 Windows 版本的持久化数据，也不修改私有 API。
 遇到不支持的格式或 Shell 行为变化时，应明确失败。
 
-本套件不穷举底层 DestList API、损坏/CRC 恢复矩阵、故意制造的 `PartialEmpty`、
+本套件不穷举底层 DestList API、损坏/CRC 恢复矩阵、故意制造的 `PartialClear`、
 COM 中途崩溃、所有第三方并发写入、组策略覆盖、网络路径、私有 ABI 稳定性或逐像素 UI。
 不使用亚秒级超时断言：原生操作耗时不确定，超时也不能证明原生修改已取消。

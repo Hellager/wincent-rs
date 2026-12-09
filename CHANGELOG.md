@@ -34,7 +34,10 @@
 - `QuickAccess` and `QuickAccessLockTarget` now implement `Display` and expose
   `as_str()`, so error messages use user-facing category names instead of
   `Debug` names.
-- `PartialEmpty` now reports an incomplete clear rather than claiming partial
+- Renamed `WincentError::PartialEmpty` to `PartialClear` and
+  `WincentError::PostEmptyRefresh` to `PostClearRefresh` to match
+  `QuickAccessManager::clear`.
+- `PartialClear` now reports an incomplete clear rather than claiming partial
   success when both categories failed, and exposes `clear_made_progress()`.
 - `MultipleErrors` and `DestListPostCommit` are now `#[non_exhaustive]`.
 
@@ -50,7 +53,7 @@
 - Shell item path read failures are no longer collapsed into
   `NotInQuickAccess` without an underlying error.
 - A successful Quick Access clear followed by a failed Explorer refresh now
-  returns `WincentError::PostEmptyRefresh`, so callers can tell that the
+  returns `WincentError::PostClearRefresh`, so callers can tell that the
   destructive cleanup already completed.
 
 ### Removed
