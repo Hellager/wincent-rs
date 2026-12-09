@@ -1057,6 +1057,88 @@ mod tests {
     }
 
     #[test]
+    fn recent_items_are_never_pinned() -> WincentResult<()> {
+        let backend = Arc::new(FakeBackend::with_items(vec![r"C:\report.docx".to_string()]));
+        *backend.query_pinned.lock().unwrap() = true;
+        let manager = QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend);
+
+        let item = manager.recent_files()?.remove(0);
+
+        assert_eq!(item.index(), 0);
+        assert!(!item.is_pinned());
+        Ok(())
+    }
+
+    #[test]
+    fn item_remove_recent_dispatches_native_remove() -> WincentResult<()> {
+        let backend = Arc::new(FakeBackend::with_items(vec![r"C:\report.docx".to_string()]));
+        let manager =
+            QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend.clone());
+        let item = manager.recent_files()?.remove(0);
+
+        item.remove()?;
+
+        assert_eq!(
+            backend.calls(),
+            vec!["remove_recent_file:C:\\report.docx".to_string()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn item_remove_after_disappearance_returns_not_in_quick_access() -> WincentResult<()> {
+        let backend = Arc::new(FakeBackend::with_items(vec![r"C:\report.docx".to_string()]));
+        let manager =
+            QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend.clone());
+        let item = manager.recent_files()?.remove(0);
+        backend.items.lock().unwrap().clear();
+
+        let error = item.remove().unwrap_err();
+
+        assert!(matches!(error, WincentError::NotInQuickAccess { .. }));
+        assert!(backend.calls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn item_remove_propagates_quick_access_locked() -> WincentResult<()> {
+        let backend = Arc::new(FakeBackend::with_items(vec![r"C:\report.docx".to_string()]));
+        let manager =
+            QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend.clone());
+        let item = manager.recent_files()?.remove(0);
+        backend.fail_remove_recent_file_with(WincentError::QuickAccessLocked {
+            target: QuickAccessLockTarget::RecentFiles,
+        });
+
+        let error = item.remove().unwrap_err();
+
+        assert!(matches!(error, WincentError::QuickAccessLocked { .. }));
+        assert_eq!(
+            backend.calls(),
+            vec!["remove_recent_file:C:\\report.docx".to_string()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn item_remove_unpinned_frequent_folder_uses_current_pin_state() -> WincentResult<()> {
+        let backend = Arc::new(FakeBackend::with_items(vec![r"C:\Projects".to_string()]));
+        backend.set_frequent_pin_status(FrequentFolderPinStatus::Unpinned);
+        let manager =
+            QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend.clone());
+        let item = manager.frequent_folders()?.remove(0);
+        assert!(!item.is_pinned());
+
+        item.remove()?;
+
+        assert_eq!(
+            backend.calls(),
+            vec!["remove_unpinned_frequent_folder:C:\\Projects:10".to_string()]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn empty_frequent_folders_refreshes_after_clear() -> WincentResult<()> {
         let backend = Arc::new(FakeBackend::with_items(vec!["C:\\Projects".to_string()]));
         let manager =

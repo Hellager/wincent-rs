@@ -155,12 +155,12 @@ Win11 使用同一套测试，仅改为 `-Platform win11` 并指定对应 VM。
 | 功能 | 检查内容 |
 | --- | --- |
 | 构造与超时 | `new/default/builder/build/timeout/try_timeout`、builder/manager clone、零超时错误和 panic 契约 |
-| 查询 | `recent_files` 与 `frequent_folders` 的排序、分类内位置，以及基于 item 的路径匹配与 pin 状态 |
+| 查询 | `recent_files` 与 `frequent_folders` 的排序、分类内位置、Recent 恒未固定，以及基于 item 的路径匹配与 pin 状态 |
 | 独立 Shell 对照 | 独立 STA 中真实 COM 枚举，与 manager 返回结果逐项同序比较，不把 manager 查询冒充 Shell oracle |
 | Item 元数据 | 原始 entry 全量检查：可见序号、窗口外不可见、pin 状态；可见性通过 manager API 验证 |
 | 路径与错误 | 文件和目录、空格和中文、大小写、正斜线、canonical、目录末尾斜线和点；空路径、缺失路径、重复项、不在列表 |
-| 原生增删 | 25 个 Recent 文件、两个 pinned 目录、原生访问生成的 unpinned 父目录；新增可见、删除消失 |
-| 锁 | Recent/Frequent/All；克隆共享、重复 lock/unlock 错误、独立 manager 与跨进程阻断、backing 文件写拒绝、锁内查询 |
+| 原生增删 | 25 个 Recent 文件、两个 pinned 目录、原生访问生成的 unpinned 父目录；新增可见、删除消失、重复删除返回 `NotInQuickAccess` |
+| 锁 | Recent/Frequent/All；克隆共享、重复 lock/unlock 错误、独立 manager、item 与跨进程阻断、backing 文件写拒绝、锁内查询 |
 | 锁生命周期 | 不相交类别同时持锁、单 clone drop 后仍锁定、最后一个 clone drop 释放、unlock 返回并删除新增 `.lnk` |
 | 可见性 | 三个 target 的 hide/read/show/read；fixture 前显式启用 Start 跟踪 |
 | 刷新 | 打开的 Quick Access/Home 窗口；有内容和清空后 API 返回成功，不将其描述为像素级 UI 验证 |

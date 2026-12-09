@@ -1444,6 +1444,11 @@ fn queries(checks: &mut Checks, manager: &QuickAccessManager, root: &Path) -> Te
                 .all(|(index, item)| item.index() == index),
         "each category starts at index zero",
     )?;
+    checks.check(
+        "query.recent_items_not_pinned",
+        manager.recent_files()?.iter().all(|item| !item.is_pinned()),
+        "Recent Files items never report pinned",
+    )?;
     for category in [QuickAccess::RecentFiles, QuickAccess::FrequentFolders] {
         let items = manager.item_paths(category)?;
         for keyword in ["QaM", "", "no-such-wincent-keyword-999999"] {
@@ -1624,6 +1629,18 @@ fn lock_checks(
             matches!(remove, Err(WincentError::QuickAccessLocked { .. })),
             remove,
         )?;
+        if category != QuickAccess::All {
+            let item = category_items(manager, category)?
+                .into_iter()
+                .find(|item| normalized(item.path()) == normalized(target))
+                .ok_or("locked target missing from category query")?;
+            let item_remove = item.remove();
+            checks.check(
+                &format!("lock.item_remove.{category:?}"),
+                matches!(item_remove, Err(WincentError::QuickAccessLocked { .. })),
+                item_remove,
+            )?;
+        }
         for clear in CATEGORIES
             .into_iter()
             .filter(|clear| *clear == category || *clear == QuickAccess::All)
@@ -1783,6 +1800,12 @@ fn mutations_and_clear(
             &format!("mutation.status_removed.{category:?}"),
             status.lists().is_none(),
             status,
+        )?;
+        let repeated = manager.remove_item(path);
+        checks.check(
+            &format!("mutation.remove_again.{category:?}"),
+            matches!(repeated, Err(WincentError::NotInQuickAccess { .. })),
+            repeated,
         )?;
     }
     // Each clear category starts with populated file AND folder fixtures.

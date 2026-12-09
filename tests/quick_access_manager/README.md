@@ -71,13 +71,13 @@ manually recover the VM in that case.
 | --- | --- |
 | Construction | `new`, `default`, `builder`, builder default/clone, `build`, `timeout`, `try_timeout`; zero rejected/panics as documented |
 | Visibility | `set_visible` / `is_visible` hide/show for all three targets; Start tracking explicitly enabled before fixtures |
-| Query | `recent_files` and `frequent_folders` order and category-local index |
+| Query | `recent_files` and `frequent_folders` order, category-local index, and Recent never-pinned state |
 | Independent oracle | Real `Shell.Application` COM enumeration in its own STA, compared in order with manager results |
 | Item metadata | Raw persisted entries, visible position, filtered/out-of-window entries and Frequent pin state, derived from the two item queries |
 | Paths | Native files/folders with spaces and Unicode, uppercase/slashes/canonical paths, directory trailing slash/dot, exact membership versus substrings |
 | Errors | Empty/missing paths, existing-but-absent file/folder, duplicate file/folder and category details |
-| Native mutation | 25 Recent files, two pinned folders, native unpinned parent, add/remove convergence, item removal, pinned and unpinned removal |
-| Locks | Recent/Frequent/All, clone-shared lock ownership, repeated lock/unlock errors, independent manager and child-process mutation denial, backing-file write denial, queries while locked |
+| Native mutation | 25 Recent files, two pinned folders, native unpinned parent, add/remove convergence, item removal, repeated removal errors, pinned and unpinned removal |
+| Locks | Recent/Frequent/All, clone-shared lock ownership, repeated lock/unlock errors, independent manager, item, and child-process mutation denial, backing-file write denial, queries while locked |
 | Lock lifetime | Disjoint categories, clone lifetime, plain unlock preserving `.lnk`, cleanup success/failure reports, and lock release after failed deletion |
 | Refresh | Open Quick Access/Home window, populated and cleared state; checks API result, not pixels |
 | Clear | Recent/Frequent/All seeded with both file and folder, scoped preservation, repeated clear; does not incorrectly require Windows default pins to disappear |
