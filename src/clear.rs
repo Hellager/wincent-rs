@@ -83,20 +83,20 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    struct FakeEmptyBackend {
+    struct FakeClearBackend {
         calls: Mutex<Vec<String>>,
         clear_recent_files_error: Option<String>,
         clear_frequent_folders_jumplist_error: Option<String>,
-        refresh_explorer_error: Option<String>,
+        refresh_shell_views_error: Option<String>,
     }
 
-    impl FakeEmptyBackend {
-        fn new(_items: Vec<String>) -> Self {
+    impl FakeClearBackend {
+        fn new() -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
                 clear_recent_files_error: None,
                 clear_frequent_folders_jumplist_error: None,
-                refresh_explorer_error: None,
+                refresh_shell_views_error: None,
             }
         }
 
@@ -113,8 +113,8 @@ mod tests {
             self
         }
 
-        fn with_refresh_explorer_error(mut self, message: impl Into<String>) -> Self {
-            self.refresh_explorer_error = Some(message.into());
+        fn with_refresh_shell_views_error(mut self, message: impl Into<String>) -> Self {
+            self.refresh_shell_views_error = Some(message.into());
             self
         }
 
@@ -127,7 +127,7 @@ mod tests {
         }
     }
 
-    impl crate::backend::QuickAccessBackend for FakeEmptyBackend {
+    impl crate::backend::QuickAccessBackend for FakeClearBackend {
         fn add_recent_file(&self, _path: &str, _timeout: Duration) -> WincentResult<()> {
             Ok(())
         }
@@ -178,7 +178,7 @@ mod tests {
 
         fn refresh_shell_views(&self, _timeout: Duration) -> WincentResult<()> {
             self.record("refresh_shell_views");
-            if let Some(error) = &self.refresh_explorer_error {
+            if let Some(error) = &self.refresh_shell_views_error {
                 return Err(WincentError::SystemError(error.clone()));
             }
             Ok(())
@@ -237,9 +237,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_all_continues_to_frequent_folders_when_recent_files_fails() {
-        let backend =
-            FakeEmptyBackend::new(Vec::new()).with_clear_recent_files_error("recent failed");
+    fn clear_all_continues_to_frequent_folders_when_recent_files_fails() {
+        let backend = FakeClearBackend::new().with_clear_recent_files_error("recent failed");
 
         let error =
             clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
@@ -257,8 +256,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_all_preserves_both_errors_when_both_categories_fail() {
-        let backend = FakeEmptyBackend::new(Vec::new())
+    fn clear_all_preserves_both_errors_when_both_categories_fail() {
+        let backend = FakeClearBackend::new()
             .with_clear_recent_files_error("recent failed")
             .with_clear_frequent_folders_jumplist_error("frequent failed");
 
@@ -300,9 +299,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_all_reports_frequent_error_when_recent_files_succeeds() {
-        let backend = FakeEmptyBackend::new(Vec::new())
-            .with_clear_frequent_folders_jumplist_error("frequent failed");
+    fn clear_all_reports_frequent_error_when_recent_files_succeeds() {
+        let backend =
+            FakeClearBackend::new().with_clear_frequent_folders_jumplist_error("frequent failed");
 
         let error =
             clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
@@ -320,10 +319,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_all_partial_from_recent_failure_refreshes_best_effort_without_overwriting_error() {
-        let backend = FakeEmptyBackend::new(Vec::new())
+    fn clear_all_partial_from_recent_failure_refreshes_best_effort_without_overwriting_error() {
+        let backend = FakeClearBackend::new()
             .with_clear_recent_files_error("recent failed")
-            .with_refresh_explorer_error("refresh failed");
+            .with_refresh_shell_views_error("refresh failed");
 
         let error =
             clear_with_backend(QuickAccess::All, Duration::from_secs(3), &backend).unwrap_err();
@@ -341,8 +340,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_frequent_folders_clears_then_refreshes() -> WincentResult<()> {
-        let backend = FakeEmptyBackend::new(vec!["C:\\FolderA".to_string()]);
+    fn clear_frequent_folders_clears_then_refreshes() -> WincentResult<()> {
+        let backend = FakeClearBackend::new();
 
         clear_with_backend(
             QuickAccess::FrequentFolders,
@@ -362,9 +361,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_recent_files_reports_refresh_failure_after_clear() {
-        let backend =
-            FakeEmptyBackend::new(Vec::new()).with_refresh_explorer_error("refresh failed");
+    fn clear_recent_files_reports_refresh_failure_after_clear() {
+        let backend = FakeClearBackend::new().with_refresh_shell_views_error("refresh failed");
 
         let error = clear_with_backend(QuickAccess::RecentFiles, Duration::from_secs(3), &backend)
             .unwrap_err();

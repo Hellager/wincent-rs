@@ -801,7 +801,7 @@ mod tests {
         items: Mutex<Vec<String>>,
         query_pinned: Mutex<bool>,
         calls: Mutex<Vec<String>>,
-        get_items_error: Mutex<Option<WincentError>>,
+        ui_entries_error: Mutex<Option<WincentError>>,
         refresh_timeouts: Mutex<Vec<Duration>>,
         path_type_error: Mutex<Option<WincentError>>,
         add_frequent_folder_error: Mutex<Option<WincentError>>,
@@ -816,7 +816,7 @@ mod tests {
                 items: Mutex::new(items),
                 query_pinned: Mutex::new(false),
                 calls: Mutex::new(Vec::new()),
-                get_items_error: Mutex::new(None),
+                ui_entries_error: Mutex::new(None),
                 refresh_timeouts: Mutex::new(Vec::new()),
                 path_type_error: Mutex::new(None),
                 add_frequent_folder_error: Mutex::new(None),
@@ -838,8 +838,8 @@ mod tests {
             *self.path_type_error.lock().unwrap() = Some(error);
         }
 
-        fn fail_get_items_with(&self, error: WincentError) {
-            *self.get_items_error.lock().unwrap() = Some(error);
+        fn fail_ui_entries_with(&self, error: WincentError) {
+            *self.ui_entries_error.lock().unwrap() = Some(error);
         }
 
         fn fail_add_frequent_folder_with(&self, error: WincentError) {
@@ -857,7 +857,7 @@ mod tests {
 
     impl ItemSource for FakeBackend {
         fn ui_entries(&self, category: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
-            if let Some(error) = self.get_items_error.lock().unwrap().take() {
+            if let Some(error) = self.ui_entries_error.lock().unwrap().take() {
                 return Err(error);
             }
             let entries = self.items.lock().unwrap();
@@ -1139,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_frequent_folders_refreshes_after_clear() -> WincentResult<()> {
+    fn clear_frequent_folders_refreshes_after_clear() -> WincentResult<()> {
         let backend = Arc::new(FakeBackend::with_items(vec!["C:\\Projects".to_string()]));
         let manager =
             QuickAccessManager::with_backend_for_tests(Duration::from_secs(9), backend.clone());
@@ -1291,9 +1291,9 @@ mod tests {
     }
 
     #[test]
-    fn add_item_propagates_backend_query_errors() {
+    fn add_item_propagates_item_source_errors() {
         let backend = Arc::new(FakeBackend::default());
-        backend.fail_get_items_with(WincentError::Io(std::io::Error::from(
+        backend.fail_ui_entries_with(WincentError::Io(std::io::Error::from(
             std::io::ErrorKind::PermissionDenied,
         )));
         let manager =
