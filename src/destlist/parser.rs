@@ -6,14 +6,13 @@ use std::path::{Path, PathBuf};
 use crate::WincentResult;
 use crate::error::WincentError;
 use crate::platform::path::{PathComparisonCache, normalize_path_for_ui_dedupe};
-use crate::platform::windows::get_windows_recent_folder;
+use crate::platform::windows::{AUTOMATIC_DESTINATIONS_DIR, get_windows_recent_folder};
+pub(crate) use crate::platform::windows::{
+    FREQUENT_FOLDERS_AUTOMATIC_DESTINATION as FREQUENT_FOLDERS_APPID,
+    RECENT_FILES_AUTOMATIC_DESTINATION as RECENT_FILES_APPID,
+};
 
 use super::cfb::{CompoundFile, decode_utf16_lossy, read_i32, read_u16, read_u32, read_u64};
-
-/// Explorer Recent Files automatic destination AppID hash.
-pub const RECENT_FILES_APPID: &str = "5f7b5f1e01b83767.automaticDestinations-ms";
-/// Explorer Frequent Folders automatic destination AppID hash.
-pub const FREQUENT_FOLDERS_APPID: &str = "f01b4d95cf55d32a.automaticDestinations-ms";
 /// CFB stream observed alongside the DestList stream in Windows 11 v6 files.
 pub const DEST_LIST_PROPERTY_STORE_STREAM: &str = "DestListPropertyStore";
 /// Observed result window for Explorer's default Recent Files namespace query.
@@ -1316,7 +1315,7 @@ fn visible_entry_path_key(path: &str) -> String {
 /// resolved.
 pub(crate) fn recent_files_dest_path() -> WincentResult<PathBuf> {
     Ok(PathBuf::from(get_windows_recent_folder()?)
-        .join("AutomaticDestinations")
+        .join(AUTOMATIC_DESTINATIONS_DIR)
         .join(RECENT_FILES_APPID))
 }
 
@@ -1328,7 +1327,7 @@ pub(crate) fn recent_files_dest_path() -> WincentResult<PathBuf> {
 /// resolved.
 pub(crate) fn frequent_folders_dest_path() -> WincentResult<PathBuf> {
     Ok(PathBuf::from(get_windows_recent_folder()?)
-        .join("AutomaticDestinations")
+        .join(AUTOMATIC_DESTINATIONS_DIR)
         .join(FREQUENT_FOLDERS_APPID))
 }
 

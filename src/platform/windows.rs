@@ -20,6 +20,15 @@ use windows::Win32::UI::Shell::{FOLDERID_Recent, KNOWN_FOLDER_FLAG, SHGetKnownFo
 use winreg::RegKey;
 use winreg::enums::HKEY_LOCAL_MACHINE;
 
+/// Explorer's automatic-destinations folder under the current user's Recent folder.
+pub(crate) const AUTOMATIC_DESTINATIONS_DIR: &str = "AutomaticDestinations";
+/// Explorer Recent Files automatic destination file name.
+pub(crate) const RECENT_FILES_AUTOMATIC_DESTINATION: &str =
+    "5f7b5f1e01b83767.automaticDestinations-ms";
+/// Explorer Frequent Folders automatic destination file name.
+pub(crate) const FREQUENT_FOLDERS_AUTOMATIC_DESTINATION: &str =
+    "f01b4d95cf55d32a.automaticDestinations-ms";
+
 pub(crate) fn os_str_to_wide_null(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
 }

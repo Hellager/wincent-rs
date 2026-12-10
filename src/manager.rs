@@ -733,7 +733,8 @@ mod tests {
         let automatic_destinations = recent_folder.join("AutomaticDestinations");
         std::fs::create_dir_all(&automatic_destinations).unwrap();
         std::fs::write(
-            automatic_destinations.join(crate::lock::RECENT_FILES_AUTOMATIC_DESTINATION),
+            automatic_destinations
+                .join(crate::platform::windows::RECENT_FILES_AUTOMATIC_DESTINATION),
             [],
         )
         .unwrap();

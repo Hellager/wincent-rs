@@ -5,10 +5,36 @@
 //! Explorer operations may still report success, time out, or create Recent
 //! shortcuts while the lock is held.
 //! Windows may still create Recent-folder `.lnk` shortcuts during the lock.
+//!
+//! # Behavior notes
+//!
+//! - Gate files (`.wincent-*.lock`) are created in the current user's Recent
+//!   folder with `OPEN_ALWAYS` and persist after the handles are released.
+//!   They are not `.lnk` files and are ignored by Recent-shortcut cleanup.
+//! - Gates are acquired in Recent Files then Frequent Folders order; backing
+//!   files are locked in the same order. The order is kept consistent to avoid
+//!   cross-process lock inversion.
+//! - `MutationPermit` opens shared gates: cooperating mutations may run
+//!   concurrently, but they are rejected while an exclusive
+//!   `QuickAccessLock` gate is held. `QuickAccessLock` opens exclusive gates.
+//! - Gate files are advisory for cooperating wincent instances. Backing-file
+//!   sharing is enforced by the operating system for new handles.
+//!
+//! # Cleanup semantics
+//!
+//! [`QuickAccessLock::unlock_and_cleanup`] captures the initial `.lnk` set after
+//! the gates and backing-file handles are acquired, removes paths absent from
+//! that snapshot, and reports per-path failures. Cleanup is best-effort and
+//! not transactional. A missing link counts as cleaned. Links created after
+//! the final snapshot are not removed. The lock handles are released even when
+//! snapshotting fails.
 
 use crate::error::WincentError;
-use crate::platform::path::PathComparisonCache;
-use crate::platform::windows::{get_windows_recent_folder, os_str_to_wide_null};
+use crate::platform::path::{normalize_path_lightweight, normalized_paths_equal};
+use crate::platform::windows::{
+    AUTOMATIC_DESTINATIONS_DIR, FREQUENT_FOLDERS_AUTOMATIC_DESTINATION,
+    RECENT_FILES_AUTOMATIC_DESTINATION, get_windows_recent_folder, os_str_to_wide_null,
+};
 use crate::recent_links::recent_lnk_paths;
 use crate::{QuickAccess, WincentResult};
 use std::fs;
@@ -16,15 +42,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, FILE_SHARE_READ, OPEN_ALWAYS,
-    OPEN_EXISTING,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, FILE_SHARE_NONE, FILE_SHARE_READ,
+    OPEN_ALWAYS, OPEN_EXISTING,
 };
 use windows::core::PCWSTR;
 
-pub(crate) const RECENT_FILES_AUTOMATIC_DESTINATION: &str =
-    "5f7b5f1e01b83767.automaticDestinations-ms";
-pub(crate) const FREQUENT_FOLDERS_AUTOMATIC_DESTINATION: &str =
-    "f01b4d95cf55d32a.automaticDestinations-ms";
 const RECENT_GATE: &str = ".wincent-recent-files.lock";
 const FREQUENT_GATE: &str = ".wincent-frequent-folders.lock";
 
@@ -59,6 +81,66 @@ impl QuickAccessLockTarget {
             Self::All => "All",
         }
     }
+
+    const fn categories(self) -> &'static [LockCategory] {
+        match self {
+            Self::RecentFiles => &[LockCategory::RecentFiles],
+            Self::FrequentFolders => &[LockCategory::FrequentFolders],
+            Self::All => &[LockCategory::RecentFiles, LockCategory::FrequentFolders],
+        }
+    }
+
+    const fn single_category(self) -> Option<LockCategory> {
+        match self {
+            Self::RecentFiles => Some(LockCategory::RecentFiles),
+            Self::FrequentFolders => Some(LockCategory::FrequentFolders),
+            Self::All => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockCategory {
+    RecentFiles,
+    FrequentFolders,
+}
+
+impl LockCategory {
+    const fn target(self) -> QuickAccessLockTarget {
+        match self {
+            Self::RecentFiles => QuickAccessLockTarget::RecentFiles,
+            Self::FrequentFolders => QuickAccessLockTarget::FrequentFolders,
+        }
+    }
+
+    const fn gate_file(self) -> &'static str {
+        match self {
+            Self::RecentFiles => RECENT_GATE,
+            Self::FrequentFolders => FREQUENT_GATE,
+        }
+    }
+
+    const fn automatic_destination(self) -> &'static str {
+        match self {
+            Self::RecentFiles => RECENT_FILES_AUTOMATIC_DESTINATION,
+            Self::FrequentFolders => FREQUENT_FOLDERS_AUTOMATIC_DESTINATION,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateAccess {
+    Shared,
+    Exclusive,
+}
+
+impl GateAccess {
+    const fn share_mode(self) -> FILE_SHARE_MODE {
+        match self {
+            Self::Shared => FILE_SHARE_READ,
+            Self::Exclusive => FILE_SHARE_NONE,
+        }
+    }
 }
 
 impl std::fmt::Display for QuickAccessLockTarget {
@@ -78,6 +160,10 @@ impl From<QuickAccess> for QuickAccessLockTarget {
 }
 
 /// Results from cleaning up shortcuts while releasing a Quick Access lock.
+///
+/// Cleanup paths are reported in sorted order. Missing paths are counted as
+/// cleaned; only actual removal failures are listed in
+/// [`UnlockReport::cleanup_failures`].
 #[must_use = "inspect cleanup failures before discarding an unlock report"]
 #[derive(Debug)]
 #[non_exhaustive]
@@ -136,92 +222,129 @@ impl ShortcutCleanupFailure {
 /// Explorer/Shell clients may still report success or time out even when a
 /// backing-file write is denied.
 ///
-/// The manager owns this value. Dropping it releases the backing-file locks.
+/// The manager owns this value. Dropping it releases the backing-file locks
+/// before the admission gates.
+#[must_use = "dropping the lock releases the Quick Access backing files"]
 pub(crate) struct QuickAccessLock {
     recent_folder: PathBuf,
     initial_lnk_paths: Vec<PathBuf>,
     /// Held only for their Drop behavior; keeping these handles open is the lock.
     _locks: Vec<LockedFile>,
+    // Field order is intentional: `_locks` must drop before `_gates`.
     _gates: Vec<MutationPermit>,
 }
 
+/// Shared admission gates for both Quick Access categories.
+///
+/// Named fields keep callers from depending on the order of a vector.
+#[must_use = "dropping the permits releases the Quick Access mutation gates"]
+pub(crate) struct MutationPermits {
+    recent: MutationPermit,
+    frequent: MutationPermit,
+}
+
+impl MutationPermits {
+    /// Returns `(recent_files, frequent_folders)` permits.
+    pub(crate) fn into_parts(self) -> (MutationPermit, MutationPermit) {
+        (self.recent, self.frequent)
+    }
+
+    /// Returns permits in `recent_files`, `frequent_folders` order.
+    pub(crate) fn into_vec(self) -> Vec<MutationPermit> {
+        let (recent, frequent) = self.into_parts();
+        vec![recent, frequent]
+    }
+}
+
 /// An admission handle retained by a Shell worker after caller timeout.
+///
+/// Shared permits admit concurrent cooperating mutations; they gate against
+/// exclusive [`QuickAccessLock`] operations rather than against each other.
+#[must_use = "dropping the permit releases the Quick Access mutation gate"]
 pub(crate) struct MutationPermit {
     handle: HANDLE,
 }
 
 impl MutationPermit {
-    pub(crate) fn acquire(target: QuickAccessLockTarget) -> WincentResult<Vec<Self>> {
+    pub(crate) fn acquire_all() -> WincentResult<MutationPermits> {
         let recent_folder = PathBuf::from(get_windows_recent_folder()?);
-        Self::acquire_in_folder(target, &recent_folder, false)
+        let recent = Self::open_gate(
+            LockCategory::RecentFiles,
+            &recent_folder,
+            GateAccess::Shared,
+        )?;
+        let frequent = Self::open_gate(
+            LockCategory::FrequentFolders,
+            &recent_folder,
+            GateAccess::Shared,
+        )?;
+        Ok(MutationPermits { recent, frequent })
     }
 
     pub(crate) fn acquire_one(target: QuickAccessLockTarget) -> WincentResult<Self> {
-        if target == QuickAccessLockTarget::All {
-            return Err(WincentError::InvalidArgument(
-                "QuickAccessLockTarget::All requires MutationPermit::acquire".into(),
-            ));
-        }
-
-        Self::acquire(target)?.pop().ok_or_else(|| {
-            WincentError::InvalidArgument("Quick Access lock target has no category".into())
-        })
+        let category = target.single_category().ok_or_else(|| {
+            WincentError::InvalidArgument(
+                "QuickAccessLockTarget::All requires MutationPermit::acquire_all".into(),
+            )
+        })?;
+        let recent_folder = PathBuf::from(get_windows_recent_folder()?);
+        Self::open_gate(category, &recent_folder, GateAccess::Shared)
     }
 
-    pub(crate) fn acquire_in_folder(
+    fn acquire_in_folder(
         target: QuickAccessLockTarget,
         recent_folder: &Path,
-        exclusive: bool,
+        access: GateAccess,
     ) -> WincentResult<Vec<Self>> {
-        let mut gates = Vec::new();
-        for (category, file) in [
-            (QuickAccessLockTarget::RecentFiles, RECENT_GATE),
-            (QuickAccessLockTarget::FrequentFolders, FREQUENT_GATE),
-        ] {
-            if target != category && target != QuickAccessLockTarget::All {
-                continue;
-            }
-            let path = recent_folder.join(file);
-            let mut wide_path = os_str_to_wide_null(path.as_os_str());
-            // SAFETY: The path is null-terminated and lives through CreateFileW.
-            // A successful handle is owned and closed by MutationPermit.
-            let handle = unsafe {
-                CreateFileW(
-                    PCWSTR::from_raw(wide_path.as_mut_ptr()),
-                    GENERIC_READ.0,
-                    if exclusive {
-                        FILE_SHARE_NONE
-                    } else {
-                        FILE_SHARE_READ
+        target
+            .categories()
+            .iter()
+            .map(|&category| Self::open_gate(category, recent_folder, access))
+            .collect()
+    }
+
+    fn open_gate(
+        category: LockCategory,
+        recent_folder: &Path,
+        access: GateAccess,
+    ) -> WincentResult<Self> {
+        let path = recent_folder.join(category.gate_file());
+        let wide_path = os_str_to_wide_null(path.as_os_str());
+        // SAFETY: The path is null-terminated and lives through CreateFileW.
+        // A successful handle is owned and closed by MutationPermit.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(wide_path.as_ptr()),
+                GENERIC_READ.0,
+                access.share_mode(),
+                None,
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .map_err(|error| {
+            if error.code() == windows::Win32::Foundation::ERROR_SHARING_VIOLATION.into() {
+                match access {
+                    GateAccess::Shared => WincentError::QuickAccessLocked {
+                        target: category.target(),
                     },
-                    None,
-                    OPEN_ALWAYS,
-                    FILE_ATTRIBUTE_NORMAL,
-                    None,
+                    GateAccess::Exclusive => WincentError::SystemError(format!(
+                        "Quick Access category {} is already locked or has an active mutation",
+                        category.target()
+                    )),
+                }
+            } else {
+                WincentError::operation_context(
+                    format!(
+                        "Failed to open Quick Access admission file '{}'",
+                        path.display()
+                    ),
+                    error,
                 )
             }
-            .map_err(|error| {
-                if error.code() == windows::Win32::Foundation::ERROR_SHARING_VIOLATION.into() {
-                    if exclusive {
-                        WincentError::SystemError(format!(
-                            "Quick Access category {category} is already locked or has an active mutation"
-                        ))
-                    } else {
-                        WincentError::QuickAccessLocked { target: category }
-                    }
-                } else {
-                    WincentError::operation_context(
-                        format!(
-                            "Failed to open Quick Access admission file '{}'",
-                            path.display()
-                        ),
-                        error,
-                    )
-                }
-            })?;
-            gates.push(Self { handle });
-        }
-        Ok(gates)
+        })?;
+        Ok(Self { handle })
     }
 }
 
@@ -248,24 +371,14 @@ impl QuickAccessLock {
         target: QuickAccessLockTarget,
         recent_folder: PathBuf,
     ) -> WincentResult<Self> {
-        let gates = MutationPermit::acquire_in_folder(target, &recent_folder, true)?;
-        let automatic_destinations = recent_folder.join("AutomaticDestinations");
-        let recent_files_path = automatic_destinations.join(RECENT_FILES_AUTOMATIC_DESTINATION);
-        let frequent_folders_path =
-            automatic_destinations.join(FREQUENT_FOLDERS_AUTOMATIC_DESTINATION);
-
-        let mut locks = Vec::new();
-        if matches!(
-            target,
-            QuickAccessLockTarget::RecentFiles | QuickAccessLockTarget::All
-        ) {
-            locks.push(LockedFile::open(&recent_files_path)?);
-        }
-        if matches!(
-            target,
-            QuickAccessLockTarget::FrequentFolders | QuickAccessLockTarget::All
-        ) {
-            locks.push(LockedFile::open(&frequent_folders_path)?);
+        let gates =
+            MutationPermit::acquire_in_folder(target, &recent_folder, GateAccess::Exclusive)?;
+        let automatic_destinations = recent_folder.join(AUTOMATIC_DESTINATIONS_DIR);
+        let categories = target.categories();
+        let mut locks = Vec::with_capacity(categories.len());
+        for &category in categories {
+            let path = automatic_destinations.join(category.automatic_destination());
+            locks.push(LockedFile::open(&path)?);
         }
         let initial_lnk_paths = recent_lnk_paths(&recent_folder)?;
 
@@ -278,6 +391,12 @@ impl QuickAccessLock {
     }
 
     /// Cleans up new Recent shortcuts and releases all held handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the current Recent shortcut set cannot be
+    /// enumerated. The lock handles are released even when this method returns
+    /// an error.
     pub(crate) fn unlock_and_cleanup(self) -> WincentResult<UnlockReport> {
         let current_lnk_paths = recent_lnk_paths(&self.recent_folder)?;
         let new_lnk_paths = diff_new_paths(&self.initial_lnk_paths, &current_lnk_paths);
@@ -324,12 +443,12 @@ unsafe impl Send for LockedFile {}
 
 impl LockedFile {
     fn open(path: &Path) -> WincentResult<Self> {
-        let mut wide_path = os_str_to_wide_null(path.as_os_str());
+        let wide_path = os_str_to_wide_null(path.as_os_str());
         // SAFETY: `wide_path` is null-terminated and lives until CreateFileW
         // returns. The returned HANDLE is owned by LockedFile and closed in Drop.
         let handle = unsafe {
             CreateFileW(
-                PCWSTR::from_raw(wide_path.as_mut_ptr()),
+                PCWSTR::from_raw(wide_path.as_ptr()),
                 GENERIC_READ.0,
                 FILE_SHARE_READ,
                 None,
@@ -356,20 +475,23 @@ impl Drop for LockedFile {
     }
 }
 
+fn normalized_path(path: &Path) -> String {
+    normalize_path_lightweight(path.to_string_lossy().as_ref())
+}
+
 fn diff_new_paths(initial: &[PathBuf], current: &[PathBuf]) -> Vec<PathBuf> {
-    let initial_paths: Vec<String> = initial
-        .iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
-    let mut path_comparisons = PathComparisonCache::default();
+    // Both path sets are direct children of the same Recent folder. Lexical
+    // Windows comparison is sufficient here; canonicalization would add I/O
+    // without changing the result.
+    let initial_paths: Vec<String> = initial.iter().map(|path| normalized_path(path)).collect();
 
     current
         .iter()
         .filter(|path| {
-            let path = path.to_string_lossy();
+            let path = normalized_path(path);
             !initial_paths
                 .iter()
-                .any(|initial_path| path_comparisons.paths_equal(initial_path, &path))
+                .any(|initial_path| normalized_paths_equal(initial_path, &path))
         })
         .cloned()
         .collect()
@@ -435,8 +557,44 @@ mod tests {
         assert!(matches!(
             result,
             Err(WincentError::InvalidArgument(message))
-                if message == "QuickAccessLockTarget::All requires MutationPermit::acquire"
+                if message == "QuickAccessLockTarget::All requires MutationPermit::acquire_all"
         ));
+    }
+
+    #[test]
+    fn lock_categories_cover_target_variants() {
+        assert_eq!(
+            QuickAccessLockTarget::RecentFiles.categories(),
+            &[LockCategory::RecentFiles]
+        );
+        assert_eq!(
+            QuickAccessLockTarget::FrequentFolders.categories(),
+            &[LockCategory::FrequentFolders]
+        );
+        assert_eq!(
+            QuickAccessLockTarget::All.categories(),
+            &[LockCategory::RecentFiles, LockCategory::FrequentFolders]
+        );
+    }
+
+    #[test]
+    fn lock_category_files_match_explorer_destinations() {
+        assert_eq!(LockCategory::RecentFiles.gate_file(), RECENT_GATE);
+        assert_eq!(
+            LockCategory::RecentFiles.automatic_destination(),
+            RECENT_FILES_AUTOMATIC_DESTINATION
+        );
+        assert_eq!(LockCategory::FrequentFolders.gate_file(), FREQUENT_GATE);
+        assert_eq!(
+            LockCategory::FrequentFolders.automatic_destination(),
+            FREQUENT_FOLDERS_AUTOMATIC_DESTINATION
+        );
+    }
+
+    #[test]
+    fn gate_access_maps_to_windows_share_modes() {
+        assert_eq!(GateAccess::Shared.share_mode(), FILE_SHARE_READ);
+        assert_eq!(GateAccess::Exclusive.share_mode(), FILE_SHARE_NONE);
     }
 
     #[test]
@@ -459,6 +617,20 @@ mod tests {
         let initial = vec![PathBuf::from("C:\\Users\\Me\\Recent\\Example.LNK")];
         let current = vec![
             PathBuf::from("c:/users/me/recent/example.lnk"),
+            PathBuf::from("C:\\Users\\Me\\Recent\\New.lnk"),
+        ];
+
+        assert_eq!(
+            diff_new_paths(&initial, &current),
+            vec![PathBuf::from("C:\\Users\\Me\\Recent\\New.lnk")]
+        );
+    }
+
+    #[test]
+    fn diff_new_paths_matches_non_ascii_case_variants() {
+        let initial = vec![PathBuf::from("C:\\Users\\Me\\Recent\\CAFÉ.LNK")];
+        let current = vec![
+            PathBuf::from("c:/users/me/recent/café.lnk"),
             PathBuf::from("C:\\Users\\Me\\Recent\\New.lnk"),
         ];
 

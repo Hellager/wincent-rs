@@ -107,7 +107,7 @@ pub(crate) struct SystemQuickAccessBackend;
 
 impl QuickAccessBackend for SystemQuickAccessBackend {
     fn add_recent_file(&self, path: &str, timeout: Duration) -> WincentResult<()> {
-        let permits = MutationPermit::acquire(QuickAccessLockTarget::All)?;
+        let permits = MutationPermit::acquire_all()?.into_vec();
         add_recent_file_native(path, timeout, permits)
     }
 
@@ -153,17 +153,7 @@ impl QuickAccessBackend for SystemQuickAccessBackend {
             QuickAccess::RecentFiles => self.clear_recent_files(timeout),
             QuickAccess::FrequentFolders => self.clear_frequent_folders_jumplist(),
             QuickAccess::All => {
-                let mut permits = MutationPermit::acquire(QuickAccessLockTarget::All)?.into_iter();
-                let recent_permit = permits.next().ok_or_else(|| {
-                    crate::WincentError::InvalidArgument(
-                        "Quick Access All gate is missing the Recent Files permit".into(),
-                    )
-                })?;
-                let frequent_permit = permits.next().ok_or_else(|| {
-                    crate::WincentError::InvalidArgument(
-                        "Quick Access All gate is missing the Frequent Folders permit".into(),
-                    )
-                })?;
+                let (recent_permit, frequent_permit) = MutationPermit::acquire_all()?.into_parts();
 
                 clear_all_items(
                     || clear::clear_recent_files(timeout, recent_permit),
