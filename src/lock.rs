@@ -37,13 +37,15 @@ use crate::platform::windows::{
 };
 use crate::recent_links::recent_lnk_paths;
 use crate::{QuickAccess, WincentResult};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
+use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, FILE_SHARE_NONE, FILE_SHARE_READ,
-    OPEN_ALWAYS, OPEN_EXISTING,
+    OPEN_ALWAYS,
 };
 use windows::core::PCWSTR;
 
@@ -262,7 +264,7 @@ impl MutationPermits {
 /// exclusive [`QuickAccessLock`] operations rather than against each other.
 #[must_use = "dropping the permit releases the Quick Access mutation gate"]
 pub(crate) struct MutationPermit {
-    handle: HANDLE,
+    _handle: OwnedHandle,
 }
 
 impl MutationPermit {
@@ -310,8 +312,8 @@ impl MutationPermit {
     ) -> WincentResult<Self> {
         let path = recent_folder.join(category.gate_file());
         let wide_path = os_str_to_wide_null(path.as_os_str());
-        // SAFETY: The path is null-terminated and lives through CreateFileW.
-        // A successful handle is owned and closed by MutationPermit.
+        // SAFETY: `wide_path` is null-terminated and lives through CreateFileW.
+        // A successful handle is transferred to OwnedHandle for RAII cleanup.
         let handle = unsafe {
             CreateFileW(
                 PCWSTR::from_raw(wide_path.as_ptr()),
@@ -324,7 +326,7 @@ impl MutationPermit {
             )
         }
         .map_err(|error| {
-            if error.code() == windows::Win32::Foundation::ERROR_SHARING_VIOLATION.into() {
+            if is_sharing_violation(&error) {
                 match access {
                     GateAccess::Shared => WincentError::QuickAccessLocked {
                         target: category.target(),
@@ -344,21 +346,14 @@ impl MutationPermit {
                 )
             }
         })?;
-        Ok(Self { handle })
+        // SAFETY: CreateFileW returned an owned handle and no other owner exists.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        Ok(Self { _handle: handle })
     }
 }
 
-// SAFETY: MutationPermit uniquely owns an OS file handle and closes it once in Drop.
-// Windows file handles can be closed on a different thread.
-unsafe impl Send for MutationPermit {}
-
-impl Drop for MutationPermit {
-    fn drop(&mut self) {
-        // SAFETY: This owned handle is closed exactly once.
-        unsafe {
-            let _ = CloseHandle(self.handle);
-        }
-    }
+fn is_sharing_violation(error: &windows::core::Error) -> bool {
+    error.code() == ERROR_SHARING_VIOLATION.into()
 }
 
 impl QuickAccessLock {
@@ -431,47 +426,25 @@ where
     }
 }
 
+/// Keeps an automatic destination file open with a read-only share mode.
 struct LockedFile {
-    handle: HANDLE,
+    _file: File,
 }
-
-// SAFETY: The handle is an owned process-wide file handle returned by CreateFileW.
-// LockedFile has exclusive ownership of the handle, exposes no borrowed or
-// thread-affine state, and closes the handle exactly once in Drop. Windows file
-// handles may be closed from a thread other than the one that opened them.
-unsafe impl Send for LockedFile {}
 
 impl LockedFile {
     fn open(path: &Path) -> WincentResult<Self> {
-        let wide_path = os_str_to_wide_null(path.as_os_str());
-        // SAFETY: `wide_path` is null-terminated and lives until CreateFileW
-        // returns. The returned HANDLE is owned by LockedFile and closed in Drop.
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR::from_raw(wide_path.as_ptr()),
-                GENERIC_READ.0,
-                FILE_SHARE_READ,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
-        }
-        .map_err(|error| {
-            WincentError::operation_context(format!("Failed to lock '{}'", path.display()), error)
-        })?;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)
+            .map_err(|error| {
+                WincentError::operation_context(
+                    format!("Failed to lock '{}'", path.display()),
+                    error,
+                )
+            })?;
 
-        Ok(Self { handle })
-    }
-}
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        // SAFETY: `handle` was returned by CreateFileW and is closed exactly
-        // once when LockedFile is dropped.
-        unsafe {
-            let _ = CloseHandle(self.handle);
-        }
+        Ok(Self { _file: file })
     }
 }
 
@@ -502,20 +475,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quick_access_lock_is_send_but_not_sync() {
+    fn quick_access_lock_is_send_and_sync() {
         fn assert_send<T: Send>() {}
-        trait AmbiguousIfSync<Marker> {}
-        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
-        struct SyncMarker;
-        impl<T: ?Sized + Sync> AmbiguousIfSync<SyncMarker> for T {}
-        fn assert_not_sync<T, Marker>()
-        where
-            T: ?Sized + AmbiguousIfSync<Marker>,
-        {
-        }
+        fn assert_sync<T: Sync>() {}
 
         assert_send::<QuickAccessLock>();
-        assert_not_sync::<QuickAccessLock, _>();
+        assert_sync::<QuickAccessLock>();
     }
 
     #[test]
@@ -595,6 +560,46 @@ mod tests {
     fn gate_access_maps_to_windows_share_modes() {
         assert_eq!(GateAccess::Shared.share_mode(), FILE_SHARE_READ);
         assert_eq!(GateAccess::Exclusive.share_mode(), FILE_SHARE_NONE);
+    }
+
+    #[test]
+    fn gate_share_modes_allow_shared_opens_and_reject_exclusive_conflicts() -> WincentResult<()> {
+        let recent_folder = tempfile::tempdir()?;
+        let first = MutationPermit::open_gate(
+            LockCategory::RecentFiles,
+            recent_folder.path(),
+            GateAccess::Shared,
+        )?;
+        let second = MutationPermit::open_gate(
+            LockCategory::RecentFiles,
+            recent_folder.path(),
+            GateAccess::Shared,
+        )?;
+        drop(second);
+        drop(first);
+
+        let exclusive = MutationPermit::open_gate(
+            LockCategory::RecentFiles,
+            recent_folder.path(),
+            GateAccess::Exclusive,
+        )?;
+        let error = MutationPermit::open_gate(
+            LockCategory::RecentFiles,
+            recent_folder.path(),
+            GateAccess::Shared,
+        )
+        .err()
+        .expect("shared gate must fail while the exclusive gate is held");
+        assert!(matches!(error, WincentError::QuickAccessLocked { .. }));
+        drop(exclusive);
+
+        let after = MutationPermit::open_gate(
+            LockCategory::RecentFiles,
+            recent_folder.path(),
+            GateAccess::Shared,
+        )?;
+        drop(after);
+        Ok(())
     }
 
     #[test]
