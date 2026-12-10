@@ -37,14 +37,14 @@ pub(crate) trait QuickAccessBackend: Send + Sync {
     fn remove_pinned_frequent_folder(&self, path: &str, timeout: Duration) -> WincentResult<()>;
     fn remove_unpinned_frequent_folder(&self, path: &str, timeout: Duration) -> WincentResult<()>;
     fn clear_recent_files(&self, timeout: Duration) -> WincentResult<()>;
-    fn clear_frequent_folders_jumplist(&self) -> WincentResult<()>;
+    fn clear_frequent_folders_jumplist(&self, timeout: Duration) -> WincentResult<()>;
     fn clear_items(&self, qa_type: QuickAccess, timeout: Duration) -> WincentResult<()> {
         match qa_type {
             QuickAccess::RecentFiles => self.clear_recent_files(timeout),
-            QuickAccess::FrequentFolders => self.clear_frequent_folders_jumplist(),
+            QuickAccess::FrequentFolders => self.clear_frequent_folders_jumplist(timeout),
             QuickAccess::All => clear_all_items(
                 || self.clear_recent_files(timeout),
-                || self.clear_frequent_folders_jumplist(),
+                || self.clear_frequent_folders_jumplist(timeout),
             ),
         }
     }
@@ -65,14 +65,18 @@ where
     FRecent: FnOnce() -> WincentResult<()>,
     FFrequent: FnOnce() -> WincentResult<()>,
 {
-    let mut recent_files_cleared = false;
+    let recent_files_cleared;
     let frequent_folders_cleared;
     let recent_error = match clear_recent_files() {
         Ok(()) => {
             recent_files_cleared = true;
             None
         }
-        Err(error) => Some(error),
+        Err(error) => {
+            recent_files_cleared =
+                matches!(error, crate::WincentError::PostClearLinkCleanup { .. });
+            Some(error)
+        }
     };
 
     let frequent_error = match clear_frequent_folders() {
@@ -81,7 +85,8 @@ where
             None
         }
         Err(error) => {
-            frequent_folders_cleared = false;
+            frequent_folders_cleared =
+                matches!(error, crate::WincentError::PostClearLinkCleanup { .. });
             Some(error)
         }
     };
@@ -143,24 +148,21 @@ impl QuickAccessBackend for SystemQuickAccessBackend {
         clear::clear_recent_files(timeout, permit)
     }
 
-    fn clear_frequent_folders_jumplist(&self) -> WincentResult<()> {
-        let _permit = MutationPermit::acquire_one(QuickAccessLockTarget::FrequentFolders)?;
-        clear::clear_frequent_folders_filesystem()
+    fn clear_frequent_folders_jumplist(&self, timeout: Duration) -> WincentResult<()> {
+        let permit = MutationPermit::acquire_one(QuickAccessLockTarget::FrequentFolders)?;
+        clear::clear_frequent_folders(timeout, permit)
     }
 
     fn clear_items(&self, qa_type: QuickAccess, timeout: Duration) -> WincentResult<()> {
         match qa_type {
             QuickAccess::RecentFiles => self.clear_recent_files(timeout),
-            QuickAccess::FrequentFolders => self.clear_frequent_folders_jumplist(),
+            QuickAccess::FrequentFolders => self.clear_frequent_folders_jumplist(timeout),
             QuickAccess::All => {
                 let (recent_permit, frequent_permit) = MutationPermit::acquire_all()?.into_parts();
 
                 clear_all_items(
                     || clear::clear_recent_files(timeout, recent_permit),
-                    || {
-                        let _permit = frequent_permit;
-                        clear::clear_frequent_folders_filesystem()
-                    },
+                    || clear::clear_frequent_folders(timeout, frequent_permit),
                 )
             }
         }
@@ -172,5 +174,43 @@ impl QuickAccessBackend for SystemQuickAccessBackend {
 
     fn refresh_shell_views(&self, timeout: Duration) -> WincentResult<()> {
         crate::shell::explorer::refresh_shell_views_with_timeout(timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WincentError;
+
+    fn link_failure() -> WincentError {
+        WincentError::PostClearLinkCleanup {
+            source: Box::new(WincentError::SystemError("link failure".to_string())),
+        }
+    }
+
+    #[test]
+    fn all_clear_records_recent_shell_success_before_link_failure() {
+        let error = clear_all_items(|| Err(link_failure()), || Ok(())).unwrap_err();
+        assert!(matches!(
+            error,
+            WincentError::PartialClear {
+                recent_files_cleared: true,
+                frequent_folders_cleared: true,
+                source,
+            } if matches!(*source, WincentError::PostClearLinkCleanup { .. })
+        ));
+    }
+
+    #[test]
+    fn all_clear_records_frequent_shell_success_before_link_failure() {
+        let error = clear_all_items(|| Ok(()), || Err(link_failure())).unwrap_err();
+        assert!(matches!(
+            error,
+            WincentError::PartialClear {
+                recent_files_cleared: true,
+                frequent_folders_cleared: true,
+                source,
+            } if matches!(*source, WincentError::PostClearLinkCleanup { .. })
+        ));
     }
 }

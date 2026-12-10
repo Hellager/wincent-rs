@@ -16,7 +16,8 @@
 //! - Lifecycle errors: [`WincentError::Timeout`],
 //!   [`WincentError::WorkerSaturated`], and the Quick Access lock errors.
 //! - Aggregate errors: [`WincentError::MultipleErrors`],
-//!   [`WincentError::PartialClear`], and [`WincentError::PostClearRefresh`].
+//!   [`WincentError::PartialClear`], [`WincentError::PostClearLinkCleanup`],
+//!   and [`WincentError::PostClearRefresh`].
 //! - `DestList` errors: [`WincentError::DestListParse`],
 //!   [`WincentError::DestListConcurrentModification`],
 //!   [`WincentError::DestListPostCommit`], and
@@ -225,22 +226,17 @@ pub enum WincentError {
 
     /// A multi-category clear did not complete.
     ///
-    /// Both flags can be `false` when every requested category failed. For
-    /// Frequent Folders, `frequent_folders_cleared == true` is intentionally
-    /// coarse-grained: the user-visited jump list was cleared, but pinned-folder
-    /// cleanup may still have failed and be reported by `source`.
+    /// Both flags can be `false` when neither Shell clear succeeded. A flag is
+    /// also `true` when its Shell clear succeeded but matching shortcut cleanup
+    /// failed; inspect `source` before assuming the category is fully clean.
     #[error(
         "Quick Access clear incomplete (recent_files_cleared: {recent_files_cleared}, frequent_folders_cleared: {frequent_folders_cleared}): {source}"
     )]
     #[non_exhaustive]
     PartialClear {
-        /// Whether Recent Files were cleared before a later cleanup step failed.
+        /// Whether the Recent Files Shell clear succeeded.
         recent_files_cleared: bool,
-        /// Whether Frequent Folders cleanup made user-visible progress before failure.
-        ///
-        /// For Frequent Folders this is intentionally coarse-grained: `true`
-        /// means the user-visited jump list was cleared. Pinned folder cleanup
-        /// may still have failed and be reported by `source`.
+        /// Whether the Frequent Folders Shell clear succeeded (pins are retained).
         frequent_folders_cleared: bool,
         /// The underlying error that prevented the full clear from completing.
         #[source]
@@ -255,6 +251,18 @@ pub enum WincentError {
     #[non_exhaustive]
     PostClearRefresh {
         /// Refresh failure.
+        #[source]
+        source: Box<WincentError>,
+    },
+
+    /// The Frequent Folders Shell clear completed, but matching shortcut cleanup failed.
+    ///
+    /// The category was already changed; inspect remaining shortcuts before
+    /// retrying. Link deletions before the failure are not rolled back.
+    #[error("Quick Access Shell clear succeeded but link cleanup failed: {source}")]
+    #[non_exhaustive]
+    PostClearLinkCleanup {
+        /// Shortcut cleanup failure.
         #[source]
         source: Box<WincentError>,
     },
@@ -367,6 +375,7 @@ impl WincentError {
                 frequent_folders_cleared,
                 ..
             } => *recent_files_cleared || *frequent_folders_cleared,
+            Self::PostClearLinkCleanup { .. } => true,
             _ => false,
         }
     }
@@ -441,6 +450,12 @@ mod tests {
             source: Box::new(WincentError::SystemError("all failed".into())),
         };
         assert!(!total_failure.clear_made_progress());
+        assert!(
+            WincentError::PostClearLinkCleanup {
+                source: Box::new(WincentError::SystemError("link failure".into())),
+            }
+            .clear_made_progress()
+        );
     }
 
     #[test]

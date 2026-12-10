@@ -574,13 +574,14 @@ impl QuickAccessManager {
 
     /// Clears Quick Access items.
     ///
-    /// - `QuickAccess::RecentFiles` removes Recent Files history and its shortcuts.
-    /// - `QuickAccess::FrequentFolders` removes recorded Frequent Folders and
-    ///   their shortcuts.
+    /// - `QuickAccess::RecentFiles` clears Recent Files and Recent `.lnk`
+    ///   shortcuts through `SHAddToRecentDocs(NULL)`.
+    /// - `QuickAccess::FrequentFolders` clears unpinned Frequent Folders and
+    ///   their matching Recent `.lnk` shortcuts while preserving pinned folders.
     /// - `QuickAccess::All` clears both categories.
     ///
-    /// User-created Frequent Folders entries, including user-pinned folders,
-    /// are not preserved. Windows may recreate system-default pinned folders.
+    /// Frequent Folders clearing may reset the usage data of retained pins.
+    /// The Recent Files Shell API may also remove other Recent shortcuts.
     /// A successful clear refreshes matching Quick Access or Home windows.
     ///
     /// # Errors
@@ -589,6 +590,8 @@ impl QuickAccessManager {
     /// operations. If one category is cleared and a later cleanup step
     /// fails, returns [`WincentError::PartialClear`] so callers can distinguish
     /// partial progress from a complete failure. Returns
+    /// [`WincentError::PostClearLinkCleanup`] if the Frequent Folders Shell
+    /// clear succeeds but matching shortcut cleanup fails. Returns
     /// [`WincentError::QuickAccessLocked`] before clearing either category
     /// when a cooperating lock denies the request.
     ///
@@ -598,9 +601,8 @@ impl QuickAccessManager {
     /// [`WincentError::WorkerSaturated`] can also leave individual steps
     /// indeterminate.
     ///
-    /// The configured timeout bounds native Recent Files work and Explorer
-    /// refreshes. Frequent Folders filesystem cleanup is synchronous and is
-    /// not cancelled when that timeout elapses.
+    /// The configured timeout bounds the Shell worker and Explorer refresh.
+    /// A timed-out worker may still finish clearing or deleting links later.
     ///
     /// # Examples
     ///
@@ -962,7 +964,7 @@ mod tests {
             Ok(())
         }
 
-        fn clear_frequent_folders_jumplist(&self) -> WincentResult<()> {
+        fn clear_frequent_folders_jumplist(&self, _timeout: Duration) -> WincentResult<()> {
             self.record("clear_frequent_folders_jumplist");
             Ok(())
         }

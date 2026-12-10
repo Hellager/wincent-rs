@@ -82,6 +82,9 @@ extern crate self as wincent;
 #[path = "destlist/diagnostics/add_item_latency.rs"]
 mod add_item_latency_diagnostics;
 #[cfg(all(test, windows))]
+#[path = "destlist/diagnostics/clear_stress.rs"]
+mod clear_stress_diagnostics;
+#[cfg(all(test, windows))]
 #[path = "destlist/diagnostics/get_item_latency.rs"]
 mod get_item_latency_diagnostics;
 #[cfg(all(test, windows))]

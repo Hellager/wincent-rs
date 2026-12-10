@@ -2,25 +2,24 @@
 //!
 //! Provides unified interface for clearing Windows Quick Access items including:
 //! - Recent files
-//! - Frequent folders (matching Recent shortcuts and Explorer backing data)
+//! - Frequent folders (preserving pinned destinations)
 //! - Complete Quick Access history
 //!
 //! # Key Functionality
 //! - Clear recent files using Windows Shell API
 //! - Remove frequent folders and their matching Recent shortcuts
-//! - Full Quick Access reset capabilities
-//! - Atomic operations with proper cleanup sequencing
+//! - Combined Quick Access history cleanup with partial-progress reporting
 
 use crate::{QuickAccess, WincentResult, backend::QuickAccessBackend, error::WincentError};
 use std::time::Duration;
 
 /// Clears items from Windows Quick Access.
 ///
-/// Recent Files are cleared through the Shell API. Frequent Folders are parsed
-/// from the current DestList; matching Recent shortcuts are deleted before the
-/// DestList file so Explorer can rebuild from a clean state. Explorer may then
-/// recreate system-default folder pins. A successful clear always refreshes
-/// matching Quick Access or Home Explorer windows.
+/// Recent Files and their shortcuts are cleared through the Shell API.
+/// Explorer's non-pinned Frequent Folders are cleared through the public
+/// Jump List API; pins are retained, though their usage data may be reset.
+/// Unpinned folder paths are captured before that call, then matching Recent
+/// shortcuts are removed. A successful clear refreshes Explorer.
 ///
 /// # Returns
 ///
@@ -46,7 +45,9 @@ enum RefreshPolicy {
 fn refresh_policy_for_result(result: &WincentResult<()>) -> Option<RefreshPolicy> {
     match result {
         Ok(()) => Some(RefreshPolicy::PropagateFailure),
-        Err(WincentError::PartialClear { .. }) => Some(RefreshPolicy::BestEffort),
+        Err(WincentError::PartialClear { .. } | WincentError::PostClearLinkCleanup { .. }) => {
+            Some(RefreshPolicy::BestEffort)
+        }
         Err(_) => None,
     }
 }
@@ -164,7 +165,7 @@ mod tests {
             Ok(())
         }
 
-        fn clear_frequent_folders_jumplist(&self) -> WincentResult<()> {
+        fn clear_frequent_folders_jumplist(&self, _timeout: Duration) -> WincentResult<()> {
             self.record("clear_frequent_folders_jumplist");
             if let Some(error) = &self.clear_frequent_folders_jumplist_error {
                 return Err(WincentError::SystemError(error.clone()));
@@ -200,6 +201,16 @@ mod tests {
                 recent_files_cleared: true,
                 frequent_folders_cleared: false,
                 source: Box::new(WincentError::SystemError("failed".to_string())),
+            })),
+            Some(RefreshPolicy::BestEffort)
+        );
+    }
+
+    #[test]
+    fn refresh_policy_best_effort_after_shell_clear_but_link_failure() {
+        assert_eq!(
+            refresh_policy_for_result(&Err(WincentError::PostClearLinkCleanup {
+                source: Box::new(WincentError::SystemError("link failed".to_string())),
             })),
             Some(RefreshPolicy::BestEffort)
         );
