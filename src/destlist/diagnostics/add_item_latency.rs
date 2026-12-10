@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wincent::destlist::DestListEntry;
+use wincent::destlist::{DestListEntry, DestListManager};
 use wincent::prelude::*;
 
 /// Maximum time a single Shell add may take before the manager returns a

@@ -102,16 +102,9 @@ pub mod prelude {
     pub use crate::visible::VisibilityTarget;
 
     pub use crate::{QuickAccess, WincentResult};
-
-    pub use crate::destlist::{
-        AutomaticDestinations, CfbInfo, CfbStream, DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS,
-        DEFAULT_RECENT_FILES_RESULT_LIMIT, DEST_LIST_PROPERTY_STORE_STREAM, DestList,
-        DestListCommitResult, DestListEditSession, DestListEntry, DestListItemUpdate, DestListKind,
-        DestListManager, DestListPosition, DestListRuleSet, Diagnostic, DiagnosticSeverity,
-        FREQUENT_FOLDERS_MIN_ACCESS_COUNT, PathSource,
-    };
 }
 
+pub use crate::destlist::{DestListEntry, DestListManager};
 pub use crate::error::{InvalidPathError, WincentError};
 
 pub use crate::lock::{QuickAccessLockTarget, ShortcutCleanupFailure, UnlockReport};

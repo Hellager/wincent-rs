@@ -25,6 +25,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use wincent::destlist::DestListManager;
 use wincent::prelude::*;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};

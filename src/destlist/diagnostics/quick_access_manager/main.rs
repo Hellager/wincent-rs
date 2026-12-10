@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::destlist::{DestListKind, create_recent_links};
+use crate::destlist::{
+    DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListItemUpdate, DestListKind,
+    DestListManager, create_recent_links,
+};
 use crate::recent_links::find_windows_recent_links_for_target;
 use wincent::prelude::*;
 
