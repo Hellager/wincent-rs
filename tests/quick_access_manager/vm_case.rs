@@ -5,6 +5,9 @@
 
 #![cfg(windows)]
 
+#[path = "../clear/clear_stress.rs"]
+mod clear_stress;
+mod metadata;
 mod shell;
 
 use std::collections::HashSet;
@@ -209,6 +212,16 @@ fn guarded_root() -> TestResult<PathBuf> {
         return Err("VM run directory or backup-ready marker is invalid".into());
     }
     Ok(root)
+}
+
+#[test]
+#[ignore = "destructive large Quick Access fixture; guest VM harness only"]
+fn clear_stress_vm() -> TestResult {
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    clear_stress::run(&root, &mut checks)?;
+    checks.check("suite.completed", true, "large clear comparison complete")?;
+    Ok(())
 }
 
 #[test]
@@ -1003,10 +1016,18 @@ fn empty_items_stress() -> TestResult {
         capture_empty_probe(&root, category, file, "shell", &mut probe)?;
         std::thread::sleep(Duration::from_secs(3));
         capture_empty_probe(&root, category, file, "shell-idle", &mut probe)?;
+        fs::write(root.join("empty-rebuild-probe.tsv"), &probe)?;
+        let current_bytes = fs::read(file)?;
+        let current = DestListManager::parse_file(file)?;
         checks.require(
             &format!("empty.{category:?}.stable_after_shell"),
-            fs::read(file)? == empty_bytes,
-            file,
+            current_bytes == empty_bytes,
+            (
+                current_bytes.len(),
+                current.cfb_info().streams().len(),
+                current.cfb_info().directory_entries().len(),
+                file,
+            ),
         )?;
         let remaining = link_counts()?;
         let expected_links = if category == QuickAccess::RecentFiles {
@@ -1217,6 +1238,7 @@ fn snapshot(root: &Path, name: &str, manager: &QuickAccessManager) -> TestResult
         ("frequent", DestListManager::frequent_folders_dest_path()?),
     ] {
         if path.exists() {
+            metadata::verify(&path)?;
             fs::copy(&path, directory.join(format!("{label}.cfb")))?;
         }
     }
@@ -1838,18 +1860,27 @@ fn mutations_and_clear(
             QuickAccess::FrequentFolders,
             true,
         )?;
+        checks.require(
+            &format!("clear.seed_folder_pinned.{clear:?}"),
+            manager
+                .item_status(&folder)?
+                .frequent_folder()
+                .is_some_and(FrequentFolderSlot::is_pinned),
+            &folder,
+        )?;
         std::thread::sleep(Duration::from_secs(1));
         manager.clear(clear)?;
+        let mut last_status = (false, false);
         let cleared = wait_for(|| {
             let file_visible = manager.item_status(&file)?.recent_file().is_some();
             let folder_visible = manager.item_status(&folder)?.frequent_folder().is_some();
-            Ok(file_visible == (clear == QuickAccess::FrequentFolders)
-                && folder_visible == (clear == QuickAccess::RecentFiles))
+            last_status = (file_visible, folder_visible);
+            Ok(file_visible == (clear == QuickAccess::FrequentFolders) && folder_visible)
         });
         checks.require(
             &format!("clear.scoped_status.{clear:?}"),
             cleared.is_ok(),
-            cleared,
+            (cleared, last_status),
         )?;
         for (path, category, expected) in [
             (
@@ -1857,11 +1888,7 @@ fn mutations_and_clear(
                 QuickAccess::RecentFiles,
                 clear == QuickAccess::FrequentFolders,
             ),
-            (
-                &folder,
-                QuickAccess::FrequentFolders,
-                clear == QuickAccess::RecentFiles,
-            ),
+            (&folder, QuickAccess::FrequentFolders, true),
         ] {
             let oracle = wait_for(|| {
                 let items = shell::query(category)?;
@@ -1928,6 +1955,19 @@ fn smoke_suite(checks: &mut Checks, root: &Path) -> TestResult {
 
     let destlist = DestListManager::new();
     for category in [QuickAccess::RecentFiles, QuickAccess::FrequentFolders] {
+        let backing = match category {
+            QuickAccess::RecentFiles => DestListManager::recent_files_dest_path()?,
+            QuickAccess::FrequentFolders => DestListManager::frequent_folders_dest_path()?,
+            QuickAccess::All => unreachable!(),
+        };
+        if backing.exists() {
+            let integrity = metadata::verify(&backing);
+            checks.require(
+                &format!("smoke.destlist_integrity.{category:?}"),
+                integrity.is_ok(),
+                integrity,
+            )?;
+        }
         let entries = destlist.ui_entries(category)?;
         checks.check(
             &format!("smoke.destlist_read.{category:?}"),

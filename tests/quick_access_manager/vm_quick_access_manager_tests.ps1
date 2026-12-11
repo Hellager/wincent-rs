@@ -4,6 +4,7 @@ param(
     [ValidateSet('smoke', 'api', 'full')][string]$Suite = 'full',
     [switch]$IncludeDestListUnitTests,
     [switch]$EmptyItemsStress,
+    [switch]$ClearStress,
     [switch]$RemoveItemsStress,
     [switch]$AddEntries
 )
@@ -55,6 +56,8 @@ try {
         'quick_access_manager_diagnostics::remove_items_stress'
     } elseif ($EmptyItemsStress) {
         'quick_access_manager_diagnostics::empty_items_stress'
+    } elseif ($ClearStress) {
+        'quick_access_manager_diagnostics::clear_stress_vm'
     } elseif ($Suite -eq 'smoke') {
         'quick_access_manager_diagnostics::quick_access_manager_smoke'
     } elseif ($Suite -eq 'api') {

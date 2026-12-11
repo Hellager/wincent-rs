@@ -6,6 +6,13 @@
 host 只负责构建、传文件、控制 VMware、轮询 marker 和收集证据。所有 Quick Access
 操作都在 guest 内执行，并且每轮都会先创建整机快照，退出前回滚。
 
+测试职责按行为区分：`src/` 的默认单元测试使用内存 fixture、mock backend
+或专用临时目录；VM 套件源码集中在 `tests/`。系统 DestList 元数据完整性检查
+合并到 VM 套件的快照采集，链接清理基准放在 `tests/clear/link_strategies.rs`。
+由于部分 VM 用例检查私有 DestList 细节，`src/lib.rs` 在 `#[cfg(test)]`
+下将它们编入 library test binary；文件位置不表示它们是独立 Cargo integration
+test target。不要在开发机执行 `cargo test -- --ignored`，请使用下面的统一 runner。
+
 ## 前置条件
 
 - VMware Workstation 17、`vmrun.exe` 和专用 Windows 10/11 guest。
@@ -65,6 +72,8 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -RemoveItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -ClearStress -TimeoutSeconds 7200
 ```
 
 ## 参数
@@ -83,6 +92,7 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 | `-TimeoutSeconds` | 套件完成超时 |
 | `-IncludeDestListUnitTests` | `full` 时运行 DestList 单元测试 |
 | `-AddEntries`、`-RemoveItemsStress`、`-EmptyItemsStress` | `full` 的 DestList 专项模式 |
+| `-ClearStress` | `full` 的原生/直接大规模分类清空对比；与其他专项模式互斥 |
 
 VM 凭据也可以通过 `-Vmx`、`-Vmrun`、`-VmPassword`、`-GuestUser` 和
 `-GuestPassword` 传入。

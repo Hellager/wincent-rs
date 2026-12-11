@@ -7,7 +7,7 @@
 # Flow:
 #   1. verify session and locate both Quick Access backing files;
 #   2. back up Recent/Frequent CFB files plus the complete Recent .lnk set;
-#   3. run the library diagnostic test (src/destlist/diagnostics/refresh_sync.rs), which
+#   3. run the library VM test (tests/refresh_sync/vm_case.rs), which
 #      replaces the Recent CFB and compares current refresh with
 #      SHChangeNotify + refresh while the host captures phase screenshots;
 #   4. stop Explorer, restore both CFB files and the Recent .lnk set, restart

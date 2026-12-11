@@ -19,7 +19,7 @@ itself updates the open view.
 
 ## Stable reproduction
 
-`src/destlist/diagnostics/refresh_sync.rs` builds two Recent Files states:
+`tests/refresh_sync/vm_case.rs` builds two Recent Files states:
 
 | State | Raw entries | Visible items |
 | --- | ---: | --- |
@@ -45,7 +45,7 @@ screenshots. `result.json` records file/rule/Shell observations and timings.
 
 | File | Purpose |
 | --- | --- |
-| `../../src/destlist/diagnostics/refresh_sync.rs` | Internal VM test. Ignored and gated behind `WINCENT_REFRESH_SYNC=1`. |
+| `vm_case.rs` | Internal VM test loaded into the library test binary. Ignored and gated behind `WINCENT_REFRESH_SYNC=1`. |
 | `run_refresh_sync_vm.ps1` | Compatibility wrapper around `tests/vm/run_vm_suite.ps1`. |
 | `../vm/run_vm_suite.ps1` | Primary unified host entry point. |
 | `vm_refresh_sync_start.ps1` | Guest session-1 launcher with an interactive path and task fallback. |

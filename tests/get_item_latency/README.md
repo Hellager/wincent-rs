@@ -15,7 +15,7 @@ comparison; they are not results from the current native scenarios.
 
 | File | Purpose |
 | --- | --- |
-| `../../src/destlist/diagnostics/get_item_latency.rs` | Internal Rust test. Ignored by default and gated behind `WINCENT_GET_ITEM_LATENCY=1` so it cannot mutate a developer host by accident. |
+| `vm_case.rs` | Internal Rust test loaded into the library test binary. It is ignored by default and gated behind `WINCENT_GET_ITEM_LATENCY=1`. |
 | `run_get_item_latency_vm.ps1` | Compatibility wrapper around `tests/vm/run_vm_suite.ps1`. |
 | `../vm/run_vm_suite.ps1` | Primary unified host entry point. |
 | `vm_get_item_latency_start.ps1` | Guest launcher: cleans stale state, prefers the interactive session, and retains a scheduled-task fallback. |

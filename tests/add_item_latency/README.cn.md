@@ -11,7 +11,7 @@ guest VM 内完成；host 只负责编排、文件传输、截图和证据回收
 
 | 文件 | 作用 |
 | --- | --- |
-| `../../src/destlist/diagnostics/add_item_latency.rs` | crate 内部测试；默认 `#[ignore]`，并额外要求 `WINCENT_ADD_LATENCY=1`，避免在开发机误运行 |
+| `vm_case.rs` | 加载到 library test binary 的内部 Rust 测试；默认 `#[ignore]`，并额外要求 `WINCENT_ADD_LATENCY=1` |
 | `run_add_item_latency_vm.ps1` | `tests/vm/run_vm_suite.ps1` 的兼容包装 |
 | `../vm/run_vm_suite.ps1` | 统一 host 入口 |
 | `vm_add_item_latency_start.ps1` | guest 启动器：清理旧状态，优先直接使用 interactive session，计划任务回退 |

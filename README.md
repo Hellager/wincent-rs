@@ -106,12 +106,12 @@ fn main() -> WincentResult<()> {
 git clone https://github.com/Hellager/wincent-rs.git
 cd wincent-rs
 
-# Build and run unit tests (no Explorer session required)
+# Build and run isolated unit tests (no Explorer session required)
 cargo build
 cargo test
 
-# Run integration tests that require an interactive desktop session
-cargo test -- --ignored
+# Run real Windows/Explorer tests only through the guarded VM runner.
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite smoke
 ```
 
 ## Disclaimer

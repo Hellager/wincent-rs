@@ -172,12 +172,15 @@ try {
     if ($config.suite) { $runnerArgs += @('-Suite', [string]$config.suite) }
     if ($config.include_destlist_unit_tests) { $runnerArgs += '-IncludeDestListUnitTests' }
     if ($config.empty_items_stress) { $runnerArgs += '-EmptyItemsStress' }
+    if ($config.clear_stress) { $runnerArgs += '-ClearStress' }
     if ($config.remove_items_stress) { $runnerArgs += '-RemoveItemsStress' }
     if ($config.add_entries) { $runnerArgs += '-AddEntries' }
     $process = Start-Process -FilePath 'powershell.exe' `
         -ArgumentList $runnerArgs `
         -PassThru -WindowStyle Hidden
-    $testTimeoutMs = if ($config.remove_items_stress) { 3600000 } else { 900000 }
+    $testTimeoutMs = if ($config.remove_items_stress -or $config.clear_stress) {
+        3600000
+    } else { 900000 }
     if (-not $process.WaitForExit($testTimeoutMs)) {
         throw "Test executable exceeded $($testTimeoutMs / 1000) seconds"
     }

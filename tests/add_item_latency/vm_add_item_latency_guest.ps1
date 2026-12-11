@@ -7,7 +7,7 @@
 # Flow:
 #   1. verify session and locate both Quick Access backing files;
 #   2. back up Recent/Frequent CFB files plus the complete Recent .lnk set;
-#   3. run the library diagnostic test (src/destlist/diagnostics/add_item_latency.rs) with
+#   3. run the library VM test (tests/add_item_latency/vm_case.rs) with
 #      unique targets per iteration;
 #   4. stop Explorer, restore both CFB files and the Recent .lnk set, restart
 #      Explorer, and verify SHA-256/link-manifest equality;

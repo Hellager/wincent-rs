@@ -17,6 +17,7 @@ param(
     [ValidateSet('', 'win10', 'win11')][string]$Platform = '',
     [switch]$IncludeDestListUnitTests,
     [switch]$EmptyItemsStress,
+    [switch]$ClearStress,
     [switch]$RemoveItemsStress,
     [switch]$AddEntries,
     [ValidateSet('all', 'add', 'get')][string]$Benchmark = 'all',
@@ -38,14 +39,18 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Import-Module (Join-Path $PSScriptRoot 'VmHarness.psm1') -Force -DisableNameChecking
 
 if ($Suite -ne 'full' -and ($IncludeDestListUnitTests -or $EmptyItemsStress -or
-    $RemoveItemsStress -or $AddEntries)) {
+    $ClearStress -or $RemoveItemsStress -or $AddEntries)) {
     throw 'DestList specialty switches require -Suite full'
+}
+if (@($EmptyItemsStress, $ClearStress, $RemoveItemsStress, $AddEntries |
+    Where-Object { $_ }).Count -gt 1) {
+    throw 'Select only one DestList specialty mode'
 }
 if ($Suite -ne 'bench' -and $Benchmark -ne 'all') {
     throw '-Benchmark requires -Suite bench'
 }
 if ($Suite -eq 'bench' -and ($IncludeDestListUnitTests -or $EmptyItemsStress -or
-    $RemoveItemsStress -or $AddEntries)) {
+    $ClearStress -or $RemoveItemsStress -or $AddEntries)) {
     throw 'DestList specialty switches cannot be combined with -Suite bench'
 }
 if ($Suite -eq 'experiment' -and $Benchmark -ne 'all') {
@@ -61,6 +66,10 @@ if ($Platform) { $overrides['WINCENT_VM_PLATFORM'] = $Platform }
 
 $Vm = Initialize-WincentVmHarness -RepoRoot $RepoRoot -Suite $Suite -EnvFile $EnvFile `
     -ProfileName $Profile -Overrides $overrides
+if (($ClearStress -or $EmptyItemsStress -or $RemoveItemsStress -or $AddEntries) -and
+    $Vm.Profile.direct_write -ne 'supported') {
+    throw "DestList specialty modes require a profile with supported direct writes"
+}
 New-WincentEvidenceDirectory -Suite $Suite -EvidenceDir $EvidenceDir | Out-Null
 if ($Vm.ProfileFromDefault) {
     Write-WincentLog "profile not specified; defaulting to $($Vm.ProfileName)"
@@ -80,7 +89,11 @@ function Pull-CommonArtifacts {
         'benchmark.log', 'checks.tsv', 'test.log', 'unit-tests.log',
         'unit-tests-list.txt', 'unit-tests-count.txt', 'FAILURE.txt',
         'RESTORE_FAILURE.txt', 'ARTIFACT_FAILURE.txt', 'timings.tsv',
-        'empty-timings.tsv', 'empty-rebuild-probe.tsv', 'empty-suite-probe.tsv'
+        'empty-timings.tsv', 'empty-rebuild-probe.tsv', 'empty-suite-probe.tsv',
+        'clear-stress-timings.tsv',
+        'probe-FrequentFolders-immediate.cfb', 'probe-FrequentFolders-idle.cfb',
+        'probe-FrequentFolders-shell.cfb', 'probe-FrequentFolders-shell-idle.cfb',
+        'probe-FrequentFolders-shell.txt'
     )
     Pull-WincentGuestFiles -GuestRoot $GuestRoot -Names $names -Destination $Destination | Out-Null
 }
@@ -95,6 +108,7 @@ function Invoke-QamSuite {
         [ValidateSet('smoke', 'api', 'full')][string]$SuiteName,
         [switch]$IncludeDestList,
         [switch]$StressEmpty,
+        [switch]$StressClear,
         [switch]$StressRemove,
         [switch]$DirectAdd,
         [int]$Timeout
@@ -126,6 +140,7 @@ function Invoke-QamSuite {
         unit_exe_sha256 = $exe.Hash
         include_destlist_unit_tests = [bool]$IncludeDestList
         empty_items_stress = [bool]$StressEmpty
+        clear_stress = [bool]$StressClear
         remove_items_stress = [bool]$StressRemove
         add_entries = [bool]$DirectAdd
         source_commit = $commit
@@ -143,10 +158,26 @@ function Invoke-QamSuite {
 
     $deadline = (Get-Date).AddSeconds($Timeout)
     $captured = $false
+    $uiCaptured = @{}
     while (-not (Test-WincentGuestPath "$guestRoot\finished.txt")) {
         foreach ($failurePath in $failures) {
             if (Test-WincentGuestPath $failurePath) {
                 throw "guest reported failure: $failurePath"
+            }
+        }
+        if ($DirectAdd) {
+            foreach ($stage in @('recent', 'frequent', 'pinned')) {
+                if ($uiCaptured.ContainsKey($stage) -or
+                    -not (Test-WincentGuestPath "$guestRoot\ui-$stage.ready")) {
+                    continue
+                }
+                $screenshot = Join-Path $Vm.EvidenceDir "ui-$stage.png"
+                Capture-WincentGuestScreen $screenshot
+                if (-not (Test-Path -LiteralPath $screenshot -PathType Leaf)) {
+                    throw "UI screenshot was not captured for $stage"
+                }
+                Copy-WincentToGuest $commitPath "$guestRoot\ui-$stage.captured"
+                $uiCaptured[$stage] = $true
             }
         }
         if (-not $captured -and (Test-WincentGuestPath "$guestRoot\backup-ready.txt")) {
@@ -424,7 +455,7 @@ try {
     Start-WincentVmIfNeeded
     Wait-WincentGuestControl
     Copy-WincentSourceEvidence -Suite @(
-        'quick_access_manager', 'add_item_latency', 'get_item_latency', 'refresh_sync'
+        'quick_access_manager', 'add_item_latency', 'get_item_latency', 'refresh_sync', 'clear'
     )
     New-WincentVmSnapshot
 
@@ -437,7 +468,8 @@ try {
         }
         'full' {
             Invoke-QamSuite -SuiteName 'full' -IncludeDestList:$IncludeDestListUnitTests `
-                -StressEmpty:$EmptyItemsStress -StressRemove:$RemoveItemsStress `
+                -StressEmpty:$EmptyItemsStress -StressClear:$ClearStress `
+                -StressRemove:$RemoveItemsStress `
                 -DirectAdd:$AddEntries -Timeout $(if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } else { 1500 })
         }
         'bench' {

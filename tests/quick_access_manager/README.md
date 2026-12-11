@@ -36,6 +36,9 @@ must permit VMware guest operations and restarting that user's Explorer.
    runs the guarded 210-file/510-folder clear and shortcut-strategy comparison
    on the Win10 guest. It checks precise cleanup separately from the
    broad `empty_entries_with_broad_link_cleanup` type-based cleanup.
+   `-ClearStress -TimeoutSeconds 7200` compares native and direct scoped
+   clear with 205 recent files, 23 pins, and 105 unpinned folders per phase.
+   Both use the same VM snapshot, backup, and restoration path.
 
    The historical `run_quick_access_manager_vm.ps1` entry point remains as a
    compatibility wrapper around `tests/vm/run_vm_suite.ps1`.
@@ -124,7 +127,8 @@ Default output: `temp/track_wincent/evidence/qam-<platform>-<run-id>/`.
 - `suite-source/`, `source.diff`, `source-status.txt`: exact suite sources and
   local source changes, without `.env` credentials.
 - `library-source/`: library sources and Cargo manifests, including new modules
-  not yet tracked by Git. Both uploaded executables have verified SHA-256 hashes.
+  not yet tracked by Git. VM Rust cases and their helpers are under `suite-source/`.
+  Both uploaded executables have verified SHA-256 hashes.
 - `guest-running.png`: best-effort screenshot; not a UI correctness assertion.
 
 Accept a build only when `result.json` is completed with zero failures and a

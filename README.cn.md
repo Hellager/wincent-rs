@@ -109,8 +109,8 @@ cd wincent-rs
 cargo build
 cargo test
 
-# 运行需要交互式桌面会话的集成测试
-cargo test -- --ignored
+# 真实 Windows / Explorer 测试只通过受保护的 VM runner 执行
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite smoke
 ```
 
 ## 免责声明

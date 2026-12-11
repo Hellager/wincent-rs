@@ -78,20 +78,19 @@ mod shell;
 #[cfg(test)]
 extern crate self as wincent;
 
+// VM-only diagnostics remain in the library test binary because they inspect
+// private implementation details; their sources live beside the VM harness.
 #[cfg(all(test, windows))]
-#[path = "destlist/diagnostics/add_item_latency.rs"]
+#[path = "../tests/add_item_latency/vm_case.rs"]
 mod add_item_latency_diagnostics;
 #[cfg(all(test, windows))]
-#[path = "destlist/diagnostics/clear_stress.rs"]
-mod clear_stress_diagnostics;
-#[cfg(all(test, windows))]
-#[path = "destlist/diagnostics/get_item_latency.rs"]
+#[path = "../tests/get_item_latency/vm_case.rs"]
 mod get_item_latency_diagnostics;
 #[cfg(all(test, windows))]
-#[path = "destlist/diagnostics/quick_access_manager/main.rs"]
+#[path = "../tests/quick_access_manager/vm_case.rs"]
 mod quick_access_manager_diagnostics;
 #[cfg(all(test, windows))]
-#[path = "destlist/diagnostics/refresh_sync.rs"]
+#[path = "../tests/refresh_sync/vm_case.rs"]
 mod refresh_sync_diagnostics;
 mod visible;
 

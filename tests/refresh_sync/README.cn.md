@@ -16,7 +16,7 @@
 
 ## 稳定复现方法
 
-`src/destlist/diagnostics/refresh_sync.rs` 构造两个 Recent Files 状态：
+`tests/refresh_sync/vm_case.rs` 构造两个 Recent Files 状态：
 
 | 状态 | Raw 条目数 | 可见项 |
 | --- | ---: | --- |
@@ -39,7 +39,7 @@ file/rule/Shell 观察和耗时。
 
 | 文件 | 作用 |
 | --- | --- |
-| `../../src/destlist/diagnostics/refresh_sync.rs` | crate 内部 VM 测试；`#[ignore]` + `WINCENT_REFRESH_SYNC=1` 双重门禁 |
+| `vm_case.rs` | 加载到 library test binary 的内部 VM 测试；`#[ignore]` + `WINCENT_REFRESH_SYNC=1` 双重门禁 |
 | `run_refresh_sync_vm.ps1` | `tests/vm/run_vm_suite.ps1` 的兼容包装 |
 | `../vm/run_vm_suite.ps1` | 统一 host 入口 |
 | `vm_refresh_sync_start.ps1` | guest session 1 启动器，优先 interactive，计划任务回退 |

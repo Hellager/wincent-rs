@@ -8,6 +8,14 @@ The host only builds, transfers files, controls VMware, polls markers and
 collects evidence. Every Quick Access operation runs in the guest, and every
 suite is wrapped in a whole-VM snapshot that is reverted before the host exits.
 
+Ordinary unit tests stay in `src/` and use in-memory fixtures, a mock backend,
+or dedicated temporary directories. VM suite sources live in `tests/`. System
+DestList metadata integrity checks run during VM snapshots; the link cleanup
+benchmark lives in `tests/clear/link_strategies.rs`. Some VM tests inspect private
+DestList details and are included in the library test
+binary under `#[cfg(test)]`, not built as standalone Cargo integration targets.
+Never run `cargo test -- --ignored` on a developer workstation. Use this runner.
+
 ## Requirements
 
 - VMware Workstation 17 with `vmrun.exe` and a dedicated Windows 10/11 guest.
@@ -68,6 +76,8 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -RemoveItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -ClearStress -TimeoutSeconds 7200
 ```
 
 ## Parameters
@@ -86,6 +96,7 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 | `-TimeoutSeconds` | Suite completion timeout |
 | `-IncludeDestListUnitTests` | Run DestList unit tests on `full` |
 | `-AddEntries`, `-RemoveItemsStress`, `-EmptyItemsStress` | DestList specialty modes on `full` |
+| `-ClearStress` | Large native/direct scoped clear comparison on `full`; exclusive with other specialty modes |
 
 VM credentials can also be supplied with `-Vmx`, `-Vmrun`, `-VmPassword`,
 `-GuestUser` and `-GuestPassword`.

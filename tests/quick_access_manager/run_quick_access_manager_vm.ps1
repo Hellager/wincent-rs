@@ -19,6 +19,7 @@ param(
     [string]$EnvFile = '',
     [switch]$IncludeDestListUnitTests,
     [switch]$EmptyItemsStress,
+    [switch]$ClearStress,
     [switch]$RemoveItemsStress,
     [switch]$AddEntries,
     [ValidateRange(1200, 7200)][int]$TimeoutSeconds = 1500,
@@ -45,6 +46,7 @@ if ($EvidenceDir) { $arguments.EvidenceDir = $EvidenceDir }
 if ($EnvFile) { $arguments.EnvFile = $EnvFile }
 if ($IncludeDestListUnitTests) { $arguments.IncludeDestListUnitTests = $true }
 if ($EmptyItemsStress) { $arguments.EmptyItemsStress = $true }
+if ($ClearStress) { $arguments.ClearStress = $true }
 if ($RemoveItemsStress) { $arguments.RemoveItemsStress = $true }
 if ($AddEntries) { $arguments.AddEntries = $true }
 if ($TimeoutSeconds -gt 0) { $arguments.TimeoutSeconds = $TimeoutSeconds }

@@ -13,7 +13,7 @@ capacity-planning benchmark.
 
 | File | Purpose |
 | --- | --- |
-| `../../src/destlist/diagnostics/add_item_latency.rs` | Internal Rust test. Ignored by default and gated behind `WINCENT_ADD_LATENCY=1` so it cannot mutate a developer host by accident. |
+| `vm_case.rs` | Internal Rust test loaded into the library test binary. It is ignored by default and gated behind `WINCENT_ADD_LATENCY=1`. |
 | `run_add_item_latency_vm.ps1` | Compatibility wrapper around `tests/vm/run_vm_suite.ps1`. |
 | `../vm/run_vm_suite.ps1` | Primary unified host entry point. |
 | `vm_add_item_latency_start.ps1` | Guest launcher: cleans stale state, prefers the interactive session, and retains a scheduled-task fallback. |

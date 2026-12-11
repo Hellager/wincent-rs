@@ -40,6 +40,17 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 ```
 
+原生/直接分类清空的 205 文件、23 固定目录、105 普通目录对比：
+
+```powershell
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -ClearStress -TimeoutSeconds 7200
+```
+
+每阶段重新生成 fixture，检查 Recent 与 Frequent 跨类别保留和固定项；
+`clear-stress-timings.tsv` 记录结果。该模式与其他专项模式互斥，
+由统一 runner 负责备份、恢复及整机快照回滚。
+
 `DestListManager::remove_entry` 逐项物理删除专项：
 
 ```powershell
