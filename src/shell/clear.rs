@@ -5,7 +5,7 @@ use crate::{
     WincentResult,
     destlist::{DestListEntry, frequent_folders_dest_path, parse_file_if_exists},
     error::WincentError,
-    lock::MutationPermit,
+    lock::{MutationPermit, MutationPermits},
     platform::path::{
         normalize_path_for_comparison_with, normalize_path_lightweight, normalized_paths_equal,
     },
@@ -33,11 +33,14 @@ pub(crate) fn clear_recent_files(timeout: Duration, permit: MutationPermit) -> W
 }
 
 /// Clears Explorer's unpinned Frequent destinations, retaining pinned entries.
+///
+/// The operation also removes matching Recent shortcuts, so the caller must
+/// supply admission for the Recent Files category as well as Frequent Folders.
 pub(crate) fn clear_frequent_folders(
     timeout: Duration,
-    permit: MutationPermit,
+    permits: MutationPermits,
 ) -> WincentResult<()> {
-    super::thread::run_on_sta_thread_with_permit(
+    super::thread::run_on_sta_thread_with_permits(
         || {
             let paths = snapshot_frequent_unpinned_paths()?;
             // SAFETY: COM is initialized on this STA worker; the object stays on
@@ -52,7 +55,7 @@ pub(crate) fn clear_frequent_folders(
             cleanup_links(&paths)
         },
         timeout,
-        permit,
+        permits,
     )
 }
 

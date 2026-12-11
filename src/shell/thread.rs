@@ -9,7 +9,7 @@
 //! and remain held until the worker exits, not merely until the caller returns.
 
 use super::com::{ComGuard, ComInitStatus};
-use crate::lock::MutationPermit;
+use crate::lock::{MutationPermit, MutationPermits};
 use crate::{WincentResult, error::WincentError};
 use std::panic::AssertUnwindSafe;
 use std::sync::{
@@ -168,12 +168,12 @@ where
     run_on_sta_thread_with_resources(f, timeout, permit)
 }
 
-/// Keeps multiple admission handles on the worker even after the caller times
-/// out. All handles are released only when the worker exits.
+/// Keeps both admission handles on the worker even after the caller times out.
+/// Both handles are released only when the worker exits.
 pub(crate) fn run_on_sta_thread_with_permits<F, T>(
     f: F,
     timeout: Duration,
-    permits: Vec<MutationPermit>,
+    permits: MutationPermits,
 ) -> WincentResult<T>
 where
     F: FnOnce() -> WincentResult<T> + Send + 'static,

@@ -63,6 +63,28 @@ pub(crate) fn path_to_shell_string(path: &Path) -> WincentResult<String> {
         .ok_or_else(|| WincentError::invalid_path(path, "Path is not representable as UTF-8"))
 }
 
+/// Converts a path to an absolute UTF-8 string suitable for Shell APIs.
+///
+/// Relative paths are resolved against the current directory without accessing
+/// the filesystem. Empty or non-UTF-8 paths are rejected.
+pub(crate) fn path_to_absolute_shell_string(path: &Path) -> WincentResult<String> {
+    let path = path_to_shell_string(path)?;
+    if path.contains('\0') {
+        return Err(WincentError::invalid_path(
+            Path::new(&path),
+            "Path contains a NUL character",
+        ));
+    }
+
+    let absolute = std::path::absolute(Path::new(&path)).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidFilename | io::ErrorKind::InvalidInput => {
+            WincentError::invalid_path(Path::new(&path), "Path is malformed")
+        }
+        _ => WincentError::Io(error),
+    })?;
+    path_to_shell_string(&absolute)
+}
+
 fn normalize_path_lexically(path: &str) -> String {
     let with_backslashes = path.replace('/', "\\");
     Path::new(&with_backslashes)
@@ -295,9 +317,30 @@ mod tests {
     }
 
     #[test]
+    fn converts_relative_paths_to_absolute_shell_strings() -> WincentResult<()> {
+        let absolute = path_to_absolute_shell_string(Path::new("fixture.txt"))?;
+        let absolute = Path::new(&absolute);
+
+        assert!(absolute.is_absolute());
+        assert_eq!(
+            absolute.file_name(),
+            Some(std::ffi::OsStr::new("fixture.txt"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_empty_and_non_unicode_shell_paths() {
         assert!(matches!(
             path_to_shell_string(Path::new("")),
+            Err(WincentError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            path_to_absolute_shell_string(Path::new("")),
+            Err(WincentError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            path_to_absolute_shell_string(Path::new("bad\0name")),
             Err(WincentError::InvalidPath(_))
         ));
 

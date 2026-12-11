@@ -5,10 +5,10 @@ use crate::{
     QuickAccess, VisibilityTarget, WincentResult,
     backend::{QuickAccessBackend, SystemQuickAccessBackend},
     clear,
-    destlist::{DestListEntry, DestListManager, FrequentFolderPinStatus},
+    destlist::{DestListEntry, DestListManager},
     error::WincentError,
     lock::{QuickAccessLock, QuickAccessLockTarget, UnlockReport},
-    platform::path::{PathComparisonCache, path_to_shell_string},
+    platform::path::{PathComparisonCache, path_to_absolute_shell_string},
 };
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -347,7 +347,8 @@ impl QuickAccessManager {
     /// Adds an existing file or directory to Quick Access.
     ///
     /// Files are added to Recent Files and directories are pinned to Frequent
-    /// Folders.
+    /// Folders. Relative paths are resolved against the current directory
+    /// before validation and Shell dispatch.
     ///
     /// `Ok(())` means the operation completed, not that Explorer has immediately
     /// applied the change. Use [`QuickAccessManager::refresh`] to update the view,
@@ -379,7 +380,7 @@ impl QuickAccessManager {
     /// # }
     /// ```
     pub fn add_item<P: AsRef<Path>>(&self, path: P) -> WincentResult<()> {
-        let path = path_to_shell_string(path.as_ref())?;
+        let path = path_to_absolute_shell_string(path.as_ref())?;
         let qa_type = self.resolve_path_category(&path)?;
         self.ensure_not_present(&path, qa_type)?;
 
@@ -391,6 +392,9 @@ impl QuickAccessManager {
     }
 
     /// Removes an existing file or directory from Quick Access.
+    ///
+    /// Relative paths are resolved against the current directory before
+    /// validation and Shell dispatch.
     ///
     /// `Ok(())` means the operation completed, not that Explorer has immediately
     /// applied the change. Use [`QuickAccessManager::refresh`] to update the view,
@@ -422,34 +426,20 @@ impl QuickAccessManager {
     /// # }
     /// ```
     pub fn remove_item<P: AsRef<Path>>(&self, path: P) -> WincentResult<()> {
-        let path = path_to_shell_string(path.as_ref())?;
+        let path = path_to_absolute_shell_string(path.as_ref())?;
         let qa_type = self.resolve_path_category(&path)?;
         self.remove_in_category(Path::new(&path), qa_type)
     }
 
     fn remove_in_category(&self, path: &Path, qa_type: QuickAccess) -> WincentResult<()> {
-        let path = path_to_shell_string(path)?;
+        let path = path_to_absolute_shell_string(path)?;
         match qa_type {
             QuickAccess::RecentFiles => {
                 self.ensure_present(&path, qa_type)?;
                 self.backend.remove_recent_file(&path, self.timeout)
             }
             QuickAccess::FrequentFolders => {
-                let pin_status = self.backend.frequent_folder_pin_status(&path)?;
-                match pin_status {
-                    FrequentFolderPinStatus::Pinned => {
-                        self.backend
-                            .remove_pinned_frequent_folder(&path, self.timeout)?;
-                    }
-                    FrequentFolderPinStatus::Unpinned => {
-                        self.backend
-                            .remove_unpinned_frequent_folder(&path, self.timeout)?;
-                    }
-                    FrequentFolderPinStatus::NotFound => {
-                        return Err(WincentError::not_in_quick_access(&path, qa_type));
-                    }
-                }
-                Ok(())
+                self.backend.remove_frequent_folder(&path, self.timeout)
             }
             QuickAccess::All => unreachable!(),
         }
@@ -578,6 +568,8 @@ impl QuickAccessManager {
     ///   shortcuts through `SHAddToRecentDocs(NULL)`.
     /// - `QuickAccess::FrequentFolders` clears unpinned Frequent Folders and
     ///   their matching Recent `.lnk` shortcuts while preserving pinned folders.
+    ///   Because it also removes Recent shortcuts, a `RecentFiles` lock blocks
+    ///   this request just like a `FrequentFolders` lock.
     /// - `QuickAccess::All` clears both categories.
     ///
     /// Frequent Folders clearing may reset the usage data of retained pins.
@@ -589,7 +581,10 @@ impl QuickAccessManager {
     /// Returns Shell, registry, or I/O errors from the requested cleanup
     /// operations. If one category is cleared and a later cleanup step
     /// fails, returns [`WincentError::PartialClear`] so callers can distinguish
-    /// partial progress from a complete failure. Returns
+    /// partial progress from a complete failure. When neither category is
+    /// cleared, also returns [`WincentError::PartialClear`] with both flags
+    /// `false`; `source` is then the single underlying error or
+    /// [`WincentError::MultipleErrors`]. Returns
     /// [`WincentError::PostClearLinkCleanup`] if the Frequent Folders Shell
     /// clear succeeds but matching shortcut cleanup fails. Returns
     /// [`WincentError::QuickAccessLocked`] before clearing either category
@@ -712,6 +707,7 @@ impl QuickAccessManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::destlist::FrequentFolderPinStatus;
     use std::sync::Mutex;
 
     #[test]
@@ -924,38 +920,22 @@ mod tests {
             Ok(())
         }
 
-        fn frequent_folder_pin_status(
-            &self,
-            _path: &str,
-        ) -> WincentResult<crate::destlist::FrequentFolderPinStatus> {
-            Ok(self
+        fn remove_frequent_folder(&self, path: &str, timeout: Duration) -> WincentResult<()> {
+            let status = self
                 .frequent_pin_status
                 .lock()
                 .unwrap()
-                .unwrap_or(crate::destlist::FrequentFolderPinStatus::Pinned))
-        }
-
-        fn remove_pinned_frequent_folder(
-            &self,
-            path: &str,
-            timeout: Duration,
-        ) -> WincentResult<()> {
+                .unwrap_or(FrequentFolderPinStatus::Pinned);
             self.record(format!(
-                "remove_pinned_frequent_folder:{path}:{}",
+                "remove_frequent_folder:{path}:{}:{status:?}",
                 timeout.as_secs()
             ));
-            Ok(())
-        }
-
-        fn remove_unpinned_frequent_folder(
-            &self,
-            path: &str,
-            timeout: Duration,
-        ) -> WincentResult<()> {
-            self.record(format!(
-                "remove_unpinned_frequent_folder:{path}:{}",
-                timeout.as_secs()
-            ));
+            if status == FrequentFolderPinStatus::NotFound {
+                return Err(WincentError::not_in_quick_access(
+                    path,
+                    QuickAccess::FrequentFolders,
+                ));
+            }
             Ok(())
         }
 
@@ -1039,7 +1019,7 @@ mod tests {
         item.remove()?;
         assert_eq!(
             backend.calls(),
-            vec!["remove_pinned_frequent_folder:C:\\Projects:10".to_string()]
+            vec!["remove_frequent_folder:C:\\Projects:10:Pinned".to_string()]
         );
         Ok(())
     }
@@ -1136,7 +1116,7 @@ mod tests {
 
         assert_eq!(
             backend.calls(),
-            vec!["remove_unpinned_frequent_folder:C:\\Projects:10".to_string()]
+            vec!["remove_frequent_folder:C:\\Projects:10:Unpinned".to_string()]
         );
         Ok(())
     }
@@ -1352,7 +1332,7 @@ mod tests {
 
         assert_eq!(
             backend.calls(),
-            vec!["remove_unpinned_frequent_folder:C:\\Projects:10".to_string()]
+            vec!["remove_frequent_folder:C:\\Projects:10:Unpinned".to_string()]
         );
         Ok(())
     }
@@ -1364,6 +1344,21 @@ mod tests {
         let error = manager.add_item(&missing).unwrap_err();
 
         assert!(matches!(error, WincentError::InvalidPath(_)));
+    }
+
+    #[test]
+    fn add_item_resolves_relative_paths_before_validation() {
+        let manager = QuickAccessManager::new();
+        let error = manager
+            .add_item("wincent-relative-missing-add.txt")
+            .unwrap_err();
+
+        match error {
+            WincentError::InvalidPath(details) => {
+                assert!(details.path().is_some_and(Path::is_absolute));
+            }
+            other => panic!("Expected InvalidPath, got: {other:?}"),
+        }
     }
 
     #[test]

@@ -61,7 +61,9 @@ const FREQUENT_GATE: &str = ".wincent-frequent-folders.lock";
 pub enum QuickAccessLockTarget {
     /// Lock the Recent Files automatic destination file.
     ///
-    /// Recent Files mutations through wincent are rejected while this lock is held.
+    /// Recent Files mutations through wincent are rejected while this lock is
+    /// held. Frequent Folders clears are also rejected because they remove
+    /// matching Recent shortcuts.
     RecentFiles,
     /// Lock the Frequent Folders automatic destination file.
     ///
@@ -246,15 +248,14 @@ pub(crate) struct MutationPermits {
 }
 
 impl MutationPermits {
+    /// Pairs permits in `recent_files`, `frequent_folders` order.
+    pub(crate) fn new(recent: MutationPermit, frequent: MutationPermit) -> Self {
+        Self { recent, frequent }
+    }
+
     /// Returns `(recent_files, frequent_folders)` permits.
     pub(crate) fn into_parts(self) -> (MutationPermit, MutationPermit) {
         (self.recent, self.frequent)
-    }
-
-    /// Returns permits in `recent_files`, `frequent_folders` order.
-    pub(crate) fn into_vec(self) -> Vec<MutationPermit> {
-        let (recent, frequent) = self.into_parts();
-        vec![recent, frequent]
     }
 }
 

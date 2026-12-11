@@ -147,8 +147,8 @@ impl DestListManager {
     /// Returns whether a raw entry matches `path`.
     ///
     /// Matching normalizes separators and `.` components, compares case using
-    /// Windows ordinal rules, and canonicalizes paths when possible, consistent with
-    /// [`crate::manager::QuickAccessManager::contains_path`].
+    /// Windows ordinal rules, and canonicalizes paths when possible, consistent
+    /// with [`crate::manager::QuickAccessManager`] path membership checks.
     ///
     /// # Errors
     ///

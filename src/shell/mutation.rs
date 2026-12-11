@@ -21,7 +21,7 @@ use crate::{
     QuickAccess, WincentResult,
     destlist::FrequentFolderPinStatus,
     error::WincentError,
-    lock::MutationPermit,
+    lock::{MutationPermit, MutationPermits},
     shell::query::{
         FREQUENT_FOLDERS_NAMESPACE, QUICK_ACCESS_NAMESPACE, find_item_by_path, shell_folder,
     },
@@ -387,7 +387,7 @@ fn add_recent_file_native_current_sta(path: &str) -> WincentResult<()> {
 pub(crate) fn add_recent_file_native(
     path: &str,
     timeout: Duration,
-    permits: Vec<MutationPermit>,
+    permits: MutationPermits,
 ) -> WincentResult<()> {
     let path = path.to_owned();
     crate::shell::thread::run_on_sta_thread_with_permits(
@@ -555,26 +555,29 @@ pub(crate) fn add_to_frequent_folders_with_timeout(
     pin_frequent_folder(path, timeout, permit)
 }
 
-/// Hides a visible unpinned Frequent Folders entry with the native
-/// `removefromhome` Shell verb.
-pub(crate) fn remove_unpinned_frequent_folder_with_timeout(
+/// Removes a Frequent Folders entry with the verb matching its current pin state.
+///
+/// The caller supplies the admission permit, so an exclusive Quick Access lock
+/// is rejected before the persisted pin state is read. Pinned entries use
+/// `unpinfromhome`; visible unpinned entries use `removefromhome`. Missing
+/// entries return [`WincentError::NotInQuickAccess`].
+pub(crate) fn remove_frequent_folder_with_timeout(
     path: &str,
     timeout: std::time::Duration,
     permit: MutationPermit,
 ) -> WincentResult<()> {
     crate::shell::thread::validate_timeout(timeout)?;
-    remove_frequent_folder_with_verb(path, REMOVE_FROM_HOME_VERB, timeout, permit)
-}
-
-/// Removes a visible pinned Frequent Folders entry with the native
-/// `unpinfromhome` Shell verb.
-pub(crate) fn remove_pinned_frequent_folder_with_timeout(
-    path: &str,
-    timeout: std::time::Duration,
-    permit: MutationPermit,
-) -> WincentResult<()> {
-    crate::shell::thread::validate_timeout(timeout)?;
-    remove_frequent_folder_with_verb(path, UNPIN_FROM_HOME_VERB, timeout, permit)
+    let verb = match crate::destlist::frequent_folder_pin_status(path)? {
+        FrequentFolderPinStatus::Pinned => UNPIN_FROM_HOME_VERB,
+        FrequentFolderPinStatus::Unpinned => REMOVE_FROM_HOME_VERB,
+        FrequentFolderPinStatus::NotFound => {
+            return Err(WincentError::not_in_quick_access(
+                path,
+                QuickAccess::FrequentFolders,
+            ));
+        }
+    };
+    remove_frequent_folder_with_verb(path, verb, timeout, permit)
 }
 
 #[cfg(test)]

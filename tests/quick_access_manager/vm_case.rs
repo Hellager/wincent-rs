@@ -1677,6 +1677,16 @@ fn lock_checks(
                 result,
             )?;
         }
+        if category == QuickAccess::RecentFiles {
+            // Frequent clearing also removes Recent shortcuts, so a Recent
+            // lock must block it before any category is cleared.
+            let result = other.clear(QuickAccess::FrequentFolders);
+            checks.check(
+                "lock.clear_cross.RecentFiles_blocks_FrequentFolders",
+                matches!(result, Err(WincentError::QuickAccessLocked { .. })),
+                result,
+            )?;
+        }
         if category != QuickAccess::RecentFiles {
             let add = other.add_item(&probe_folder);
             checks.check(

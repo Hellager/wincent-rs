@@ -45,6 +45,10 @@
   identifier.
 - `QuickAccessManager::clear` always refreshes matching Explorer views after a
   successful clear.
+- `QuickAccessManager::add_item` and `remove_item` resolve relative paths
+  against the current directory before validation and Shell dispatch.
+- Clearing Frequent Folders now also requires Recent Files admission because it
+  removes matching Recent shortcuts; a `RecentFiles` lock blocks the request.
 - Shell COM initialization now uses one production RAII guard and the official
   `S_OK`/`S_FALSE`/`RPC_E_CHANGED_MODE`/`SHARD_PATHW` constants.
 - Shell namespace identifiers are centralized, and Shell item enumeration is
