@@ -38,10 +38,12 @@ use std::time::Duration;
 /// Owns system mutation admission for every backend mutation operation.
 ///
 /// Facade layers perform path-type validation through [`Self::path_type`] and
-/// membership preflights before calling mutation methods. Implementations may
-/// rely on that preflight and should not repeat filesystem metadata validation.
-/// Facades must not acquire [`MutationPermit`] handles before calling these
-/// mutation methods.
+/// best-effort UI membership preflights before calling mutation methods.
+/// Frequent Folders removal additionally checks persisted pin state here
+/// because that state selects the required Shell verb. Implementations may
+/// rely on the facade preflight and should not repeat filesystem metadata
+/// validation. Facades must not acquire [`MutationPermit`] handles before
+/// calling these mutation methods.
 pub(crate) trait QuickAccessBackend: Send + Sync {
     fn path_type(&self, path: &str) -> WincentResult<PathType> {
         crate::platform::path::detect_path_type(path)
@@ -55,6 +57,8 @@ pub(crate) trait QuickAccessBackend: Send + Sync {
     fn add_frequent_folder(&self, path: &str, timeout: Duration) -> WincentResult<()>;
     fn remove_recent_file(&self, path: &str, timeout: Duration) -> WincentResult<()>;
     /// Removes a Frequent Folders entry using its current persisted pin state.
+    ///
+    /// Returns `NotInQuickAccess` when no matching persisted entry exists.
     fn remove_frequent_folder(&self, path: &str, timeout: Duration) -> WincentResult<()>;
     fn clear_recent_files(&self, timeout: Duration) -> WincentResult<()>;
     /// Clears unpinned Frequent Folders and matching Recent shortcuts.

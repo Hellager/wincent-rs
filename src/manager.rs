@@ -1,6 +1,27 @@
 //! Synchronous facade for Windows Quick Access operations.
+//!
+//! ## Snapshots and preflight
+//!
+//! Queries return UI-visible `DestList` snapshots. Add duplicate detection and
+//! Recent Files removal use the same UI-visible snapshot, so hidden entries
+//! and Recent entries outside the result window are not matched. Frequent
+//! Folders removal checks persisted pin state inside the backend.
+//!
+//! ## Paths and timeouts
+//!
+//! Add and remove operations resolve relative paths to absolute paths before
+//! validation and Shell dispatch. The configured timeout covers Shell/COM work
+//! and Explorer refresh; path metadata, `DestList`, and registry reads are not
+//! timeout-bounded.
+//!
+//! ## Locking
+//!
+//! Manager clones share one lock state. Lock acquisition performs I/O without
+//! holding the state mutex, so concurrent operations report
+//! [`WincentError::ManagerAlreadyLocked`] or
+//! [`WincentError::ManagerNotLocked`]. Holding a [`QuickAccessItem`] keeps a
+//! manager handle and can extend the lock state lifetime.
 
-use crate::visible;
 use crate::{
     QuickAccess, VisibilityTarget, WincentResult,
     backend::{QuickAccessBackend, SystemQuickAccessBackend},
@@ -8,13 +29,18 @@ use crate::{
     destlist::{DestListEntry, DestListManager},
     error::WincentError,
     lock::{QuickAccessLock, QuickAccessLockTarget, UnlockReport},
-    platform::path::{PathComparisonCache, path_to_absolute_shell_string},
+    platform::path::{PathComparisonCache, PathType, path_to_absolute_shell_string},
+    visible,
 };
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+/// Read-only source of UI-visible `DestList` entries.
+///
+/// This is separate from [`QuickAccessBackend`] so queries and mutations can be
+/// substituted independently in tests.
 pub(crate) trait ItemSource: Send + Sync {
     fn ui_entries(&self, category: QuickAccess) -> WincentResult<Vec<DestListEntry>>;
 }
@@ -66,13 +92,17 @@ impl QuickAccessItem {
 
     /// Removes this item through the Shell, checking current Frequent pin state.
     ///
+    /// Removal uses the category captured at query time and does not require
+    /// the target path to still exist.
+    ///
     /// # Errors
     ///
     /// Returns `NotInQuickAccess` when the item has disappeared, `QuickAccessLocked`
     /// for a cooperating lock, or a Shell error. A timeout leaves the mutation
     /// outcome unknown; query again before retrying.
     pub fn remove(self) -> WincentResult<()> {
-        self.manager.remove_in_category(&self.path, self.category)
+        let path = path_to_absolute_shell_string(&self.path)?;
+        self.manager.remove_in_category(&path, self.category)
     }
 }
 
@@ -172,6 +202,7 @@ impl QuickAccessManagerBuilder {
     }
 
     /// Builds a configured [`QuickAccessManager`].
+    #[must_use]
     pub fn build(self) -> QuickAccessManager {
         QuickAccessManager {
             timeout: self.timeout,
@@ -301,7 +332,7 @@ impl QuickAccessManager {
     /// Returns UI-visible recent files in their displayed order.
     ///
     /// A missing backing file produces an empty list. Results are snapshots
-    /// of the persisted DestList, which can lag behind an open Explorer window.
+    /// of the persisted `DestList`, which can lag behind an open Explorer window.
     ///
     /// # Errors
     ///
@@ -356,13 +387,18 @@ impl QuickAccessManager {
     ///
     /// A timeout does not confirm failure; check the result before retrying.
     ///
+    /// Duplicate detection is best-effort against the same UI-visible snapshot
+    /// returned by [`Self::recent_files`] and [`Self::frequent_folders`]. Hidden
+    /// entries and Recent entries outside the result window may be updated
+    /// through the Shell instead of returning [`WincentError::AlreadyExists`].
+    ///
     /// # Errors
     ///
     /// Returns [`WincentError::InvalidPath`] when `path` is empty, not
     /// representable as UTF-8, missing, or is neither a file nor directory;
-    /// [`WincentError::AlreadyExists`] when the item is already present;
-    /// [`WincentError::QuickAccessLocked`] when a cooperating lock denies the
-    /// mutation; or the underlying operation error.
+    /// [`WincentError::AlreadyExists`] when the UI snapshot already contains
+    /// the item; [`WincentError::QuickAccessLocked`] when a cooperating lock
+    /// denies the mutation; or the underlying operation error.
     ///
     /// [`WincentError::Timeout`] and [`WincentError::WorkerSaturated`] can
     /// leave the mutation outcome indeterminate. Inspect the resulting state
@@ -402,13 +438,19 @@ impl QuickAccessManager {
     ///
     /// A timeout does not confirm failure; check the result before retrying.
     ///
+    /// A missing target path returns [`WincentError::InvalidPath`] even when a
+    /// stale persisted entry exists; use a queried [`QuickAccessItem`] to
+    /// remove stale entries.
+    ///
     /// # Errors
     ///
     /// Returns [`WincentError::InvalidPath`] when `path` is empty, not
     /// representable as UTF-8, missing, or is neither a file nor directory;
-    /// [`WincentError::NotInQuickAccess`] if Frequent Folders metadata does not contain
-    /// the item; [`WincentError::QuickAccessLocked`] when a cooperating lock
-    /// denies the mutation; or an underlying Shell/COM error.
+    /// [`WincentError::NotInQuickAccess`] when the item is absent from the
+    /// selected category. Recent Files uses the UI-visible snapshot; Frequent
+    /// Folders uses persisted pin metadata. Returns
+    /// [`WincentError::QuickAccessLocked`] when a cooperating lock denies the
+    /// mutation, or an underlying Shell/COM error.
     ///
     /// [`WincentError::Timeout`] and [`WincentError::WorkerSaturated`] can
     /// leave the mutation outcome indeterminate. Inspect the resulting state
@@ -428,19 +470,17 @@ impl QuickAccessManager {
     pub fn remove_item<P: AsRef<Path>>(&self, path: P) -> WincentResult<()> {
         let path = path_to_absolute_shell_string(path.as_ref())?;
         let qa_type = self.resolve_path_category(&path)?;
-        self.remove_in_category(Path::new(&path), qa_type)
+        self.remove_in_category(&path, qa_type)
     }
 
-    fn remove_in_category(&self, path: &Path, qa_type: QuickAccess) -> WincentResult<()> {
-        let path = path_to_absolute_shell_string(path)?;
+    fn remove_in_category(&self, path: &str, qa_type: QuickAccess) -> WincentResult<()> {
+        debug_assert!(Path::new(path).is_absolute());
         match qa_type {
             QuickAccess::RecentFiles => {
-                self.ensure_present(&path, qa_type)?;
-                self.backend.remove_recent_file(&path, self.timeout)
+                self.ensure_present(path, qa_type)?;
+                self.backend.remove_recent_file(path, self.timeout)
             }
-            QuickAccess::FrequentFolders => {
-                self.backend.remove_frequent_folder(&path, self.timeout)
-            }
+            QuickAccess::FrequentFolders => self.backend.remove_frequent_folder(path, self.timeout),
             QuickAccess::All => unreachable!(),
         }
     }
@@ -457,8 +497,10 @@ impl QuickAccessManager {
     ///
     /// # Errors
     ///
-    /// Returns [`WincentError::ManagerAlreadyLocked`] if this manager already
-    /// holds a lock, or an error if a backing file cannot be locked.
+    /// Returns [`WincentError::ManagerAlreadyLocked`] if this manager or a
+    /// clone already holds a lock or is acquiring one. An overlapping lock from
+    /// an independent manager fails with the underlying system file error.
+    /// Also returns an error if a backing file cannot be locked.
     ///
     /// # Examples
     ///
@@ -677,15 +719,15 @@ impl QuickAccessManager {
     fn resolve_path_category(&self, path: &str) -> WincentResult<QuickAccess> {
         let path_type = self.backend.path_type(path)?;
         match path_type {
-            crate::platform::path::PathType::File => Ok(QuickAccess::RecentFiles),
-            crate::platform::path::PathType::Directory => Ok(QuickAccess::FrequentFolders),
+            PathType::File => Ok(QuickAccess::RecentFiles),
+            PathType::Directory => Ok(QuickAccess::FrequentFolders),
         }
     }
 
     fn ensure_not_present(&self, path: &str, qa_type: QuickAccess) -> WincentResult<()> {
-        // Best-effort preflight: Explorer state may change before the shell
-        // operation runs. A missing backing file is exposed by the backend as
-        // an empty category, so the add may initialize it.
+        // Best-effort preflight: Explorer state may change before the Shell
+        // operation runs. A missing backing file is exposed by the item source
+        // as an empty category, so the add may initialize it.
         if self.contains_in_category(path, qa_type)? {
             return Err(WincentError::already_exists(path, qa_type));
         }
@@ -693,8 +735,8 @@ impl QuickAccessManager {
     }
 
     fn ensure_present(&self, path: &str, qa_type: QuickAccess) -> WincentResult<()> {
-        // Best-effort preflight: Explorer state may change before the shell
-        // operation runs. A missing backing file is an empty category and
+        // Best-effort preflight: Explorer state may change before the Shell
+        // operation runs. A missing backing file is an empty UI snapshot and
         // therefore produces `NotInQuickAccess`.
         if !self.contains_in_category(path, qa_type)? {
             return Err(WincentError::not_in_quick_access(path, qa_type));
@@ -805,7 +847,7 @@ mod tests {
         path_type_error: Mutex<Option<WincentError>>,
         add_frequent_folder_error: Mutex<Option<WincentError>>,
         remove_recent_file_error: Mutex<Option<WincentError>>,
-        frequent_pin_status: Mutex<Option<crate::destlist::FrequentFolderPinStatus>>,
+        frequent_pin_status: Mutex<Option<FrequentFolderPinStatus>>,
         refresh_error: Mutex<Option<WincentError>>,
     }
 
@@ -813,15 +855,7 @@ mod tests {
         fn with_items(items: Vec<String>) -> Self {
             Self {
                 items: Mutex::new(items),
-                query_pinned: Mutex::new(false),
-                calls: Mutex::new(Vec::new()),
-                ui_entries_error: Mutex::new(None),
-                refresh_timeouts: Mutex::new(Vec::new()),
-                path_type_error: Mutex::new(None),
-                add_frequent_folder_error: Mutex::new(None),
-                remove_recent_file_error: Mutex::new(None),
-                frequent_pin_status: Mutex::new(None),
-                refresh_error: Mutex::new(None),
+                ..Self::default()
             }
         }
 
@@ -849,7 +883,11 @@ mod tests {
             *self.remove_recent_file_error.lock().unwrap() = Some(error);
         }
 
-        fn set_frequent_pin_status(&self, status: crate::destlist::FrequentFolderPinStatus) {
+        fn fail_refresh_with(&self, error: WincentError) {
+            *self.refresh_error.lock().unwrap() = Some(error);
+        }
+
+        fn set_frequent_pin_status(&self, status: FrequentFolderPinStatus) {
             *self.frequent_pin_status.lock().unwrap() = Some(status);
         }
     }
@@ -864,15 +902,17 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, path)| {
+                    let entry_id = u32::try_from(index).expect("test index fits u32") + 1;
+                    let rank = if category == QuickAccess::RecentFiles {
+                        -1
+                    } else {
+                        i32::try_from(index).expect("test index fits i32")
+                    };
                     crate::destlist::test_support::destlist_entry_for_test(
                         path,
-                        index as u32 + 1,
+                        entry_id,
                         0,
-                        if category == QuickAccess::RecentFiles {
-                            -1
-                        } else {
-                            index as i32
-                        },
+                        rank,
                         3,
                         if category == QuickAccess::FrequentFolders
                             && *self.query_pinned.lock().unwrap()
@@ -975,6 +1015,14 @@ mod tests {
             .timeout(Duration::from_secs(30))
             .build();
         assert_eq!(manager.timeout(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn manager_and_items_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<QuickAccessManager>();
+        assert_send_sync::<QuickAccessItem>();
     }
 
     #[test]
@@ -1163,6 +1211,20 @@ mod tests {
     }
 
     #[test]
+    fn refresh_propagates_backend_error() {
+        let backend = Arc::new(FakeBackend::default());
+        backend.fail_refresh_with(WincentError::SystemError("refresh failed".to_string()));
+        let manager = QuickAccessManager::with_backend_for_tests(Duration::from_secs(9), backend);
+
+        let error = manager.refresh().unwrap_err();
+
+        assert!(matches!(
+            error,
+            WincentError::SystemError(ref message) if message == "refresh failed"
+        ));
+    }
+
+    #[test]
     fn builder_try_timeout_returns_error_for_zero() {
         let error = QuickAccessManager::builder()
             .try_timeout(Duration::ZERO)
@@ -1322,9 +1384,9 @@ mod tests {
     }
 
     #[test]
-    fn remove_unpinned_frequent_folder_uses_native_verb_path() -> WincentResult<()> {
+    fn remove_unpinned_frequent_folder_dispatches_current_state() -> WincentResult<()> {
         let backend = Arc::new(FakeBackend::with_items(vec!["C:\\Projects".to_string()]));
-        backend.set_frequent_pin_status(crate::destlist::FrequentFolderPinStatus::Unpinned);
+        backend.set_frequent_pin_status(FrequentFolderPinStatus::Unpinned);
         let manager =
             QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend.clone());
 
@@ -1335,6 +1397,23 @@ mod tests {
             vec!["remove_frequent_folder:C:\\Projects:10:Unpinned".to_string()]
         );
         Ok(())
+    }
+
+    #[test]
+    fn frequent_folder_not_found_propagates() {
+        let backend = Arc::new(FakeBackend::with_items(vec!["C:\\Projects".to_string()]));
+        backend.set_frequent_pin_status(FrequentFolderPinStatus::NotFound);
+        let manager = QuickAccessManager::with_backend_for_tests(Duration::from_secs(10), backend);
+
+        let error = manager.remove_item("C:\\Projects").unwrap_err();
+
+        assert!(matches!(
+            error,
+            WincentError::NotInQuickAccess {
+                qa_type: QuickAccess::FrequentFolders,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1349,9 +1428,8 @@ mod tests {
     #[test]
     fn add_item_resolves_relative_paths_before_validation() {
         let manager = QuickAccessManager::new();
-        let error = manager
-            .add_item("wincent-relative-missing-add.txt")
-            .unwrap_err();
+        let relative = format!("wincent-relative-missing-add-{}.txt", std::process::id());
+        let error = manager.add_item(&relative).unwrap_err();
 
         match error {
             WincentError::InvalidPath(details) => {
