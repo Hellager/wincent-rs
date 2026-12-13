@@ -1,4 +1,4 @@
-//! Direct DestList v4 entry visibility, pin-state, and ordering updates.
+//! Direct DestList v4/v6 entry visibility, pin-state, and ordering updates.
 
 use crate::destlist::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};
 use crate::destlist::{DestListItemUpdate, DestListPosition};
@@ -375,7 +375,7 @@ fn entry_index(entries: &[MutableEntry], target_id: u64) -> WincentResult<usize>
 fn build_destlist(old_dest: &[u8], entries: &mut [MutableEntry]) -> WincentResult<Vec<u8>> {
     if old_dest.len() < DEST_LIST_HEADER_LEN {
         return Err(WincentError::DestListParse(
-            "DestList stream is shorter than its v4 header".to_string(),
+            "DestList stream is shorter than its header".to_string(),
         ));
     }
     let mut result = old_dest[..DEST_LIST_HEADER_LEN].to_vec();
@@ -698,6 +698,42 @@ mod tests {
     }
 
     #[test]
+    fn v6_update_preserves_version_and_reorders_unpinned_entries() -> WincentResult<()> {
+        let source = build_test_cfb_with_version(
+            &[
+                test_entry(1, "C:\\First", 3.0, 100, -1, 0, 3),
+                test_entry(2, "C:\\Second", 4.0, 200, -1, 1, 3),
+            ],
+            6,
+        );
+
+        let rewritten = rewrite_cfb_bytes(
+            source,
+            DestListKind::FrequentFolders,
+            QuickAccess::FrequentFolders,
+            "C:\\Second",
+            DestListItemUpdate::new()
+                .with_score(7.5)
+                .with_access_count(9)
+                .with_ordinary_candidate_hidden(true)
+                .with_position(DestListPosition::First),
+        )?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
+        let entries = parsed.dest_list().entries();
+        let target = entry_by_id(entries, 2);
+
+        assert_eq!(parsed.dest_list().version(), 6);
+        assert_eq!(entries[0].entry_id(), 2);
+        assert_eq!(target.rank(), 0);
+        assert_eq!(target.score(), 7.5);
+        assert_eq!(target.count(), 9);
+        assert_eq!(target.hide(), Some(1));
+        assert!(target.checksum_valid());
+        assert!(parsed.cfb_info().stream(target.stream_name()).is_some());
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_paths_are_rejected_as_ambiguous() {
         let source = build_test_cfb(&[
             test_entry(1, "C:\\Work", 3.0, 100, -1, 0, 3),
@@ -767,8 +803,12 @@ mod tests {
     }
 
     fn build_test_cfb(entries: &[TestEntry<'_>]) -> Vec<u8> {
+        build_test_cfb_with_version(entries, 4)
+    }
+
+    fn build_test_cfb_with_version(entries: &[TestEntry<'_>], version: u32) -> Vec<u8> {
         let mut dest_list = vec![0_u8; DEST_LIST_HEADER_LEN];
-        write_test_u32(&mut dest_list, 0, 4);
+        write_test_u32(&mut dest_list, 0, version);
         write_test_u32(&mut dest_list, 0x04, entries.len() as u32);
         write_test_u32(
             &mut dest_list,

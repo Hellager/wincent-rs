@@ -1135,13 +1135,20 @@ fn frequent_folder_entries_v6(
     let mut normal: Vec<_> = entries
         .iter()
         .filter(|entry| {
-            entry.pin_order.is_none() && entry.rank >= 0 && entry.rank < rules.frequent_normal_slots
+            entry.pin_order.is_none()
+                && entry_is_v4_visible(entry, rules)
+                && entry.count >= rules.frequent_min_access_count
+                && entry.rank >= 0
+                && entry.rank < rules.frequent_normal_slots
         })
         .cloned()
         .collect();
-    // Windows 11 v6 stores lower-ranked normal entries later in the raw list;
-    // the observed Quick Access order is the reverse rank order.
-    normal.sort_by_key(|entry| std::cmp::Reverse(entry.rank));
+    // Windows 11 v6 uses ascending rank order for unpinned normal entries.
+    // Direct-write experiments on build 26100.6584 showed the newest native-like
+    // entry at rank 0 and first in both the raw list and Quick Access.
+    if rules.frequent_sort_by_rank {
+        normal.sort_by_key(|entry| entry.rank);
+    }
     if rules.dedupe_windows_paths {
         normal.retain(|entry| used_paths.insert(visible_entry_path_key(&entry.path)));
     }
@@ -2668,13 +2675,17 @@ mod tests {
     }
 
     #[test]
-    fn visible_entries_v6_uses_pinned_then_reverse_ranked_normal_slots() {
+    fn visible_entries_v6_uses_pinned_then_ascending_ranked_normal_slots() {
+        let mut hidden = destlist_entry_for_test("C:\\Hidden", 6, 6, 1, 3, None);
+        hidden.hide = Some(1);
         let entries = vec![
-            destlist_entry_for_test("C:\\Normal0", 1, 1, 0, 1, None),
-            destlist_entry_for_test("C:\\Normal3", 2, 2, 3, 1, None),
-            destlist_entry_for_test("C:\\Normal4", 3, 3, 4, 1, None),
+            destlist_entry_for_test("C:\\Normal0", 1, 1, 0, 3, None),
+            destlist_entry_for_test("C:\\Normal3", 2, 2, 3, 3, None),
+            destlist_entry_for_test("C:\\Normal4", 3, 3, 4, 3, None),
             destlist_entry_for_test("C:\\Pinned", 4, 4, 0, 1, Some(0)),
             destlist_entry_for_test("c:/pinned/", 5, 5, 2, 1, None),
+            hidden,
+            destlist_entry_for_test("C:\\LowCount", 7, 7, 2, 1, None),
         ];
         let dest = dest_list_for_test(6, entries);
 
@@ -2683,7 +2694,7 @@ mod tests {
             .map(|entry| entry.path().to_string())
             .collect();
 
-        assert_eq!(visible, vec!["C:\\Pinned", "C:\\Normal3", "C:\\Normal0"]);
+        assert_eq!(visible, vec!["C:\\Pinned", "C:\\Normal0", "C:\\Normal3"]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Direct DestList v4 creation for Recent Files and Frequent Folders.
+//! Direct DestList v4/v6 creation for Recent Files and Frequent Folders.
 
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, Interface, PCWSTR};
 
 use crate::destlist::parser::{
-    AutomaticDestinations, DestListEntry, DestListKind, parse_bytes_with_kind,
+    AutomaticDestinations, DEST_LIST_PROPERTY_STORE_STREAM, DestListEntry, DestListKind,
+    parse_bytes_with_kind,
 };
 use crate::error::WincentError;
 use crate::platform::path::PathComparisonCache;
@@ -105,20 +106,32 @@ pub(super) fn rewrite_add_bytes(
 
     let entry_id = next_entry_id(&parsed)?;
     let numeric_stream = create_destlist_shell_link(target_path, timeout)?;
+    let version = if parsed.dest_list().version() == 0 {
+        default_dest_list_version()?
+    } else {
+        parsed.dest_list().version()
+    };
     let old_dest = parsed
         .cfb_info()
         .stream("DestList")
         .map_or_else(Vec::new, |stream| stream.data().to_vec());
-    let (dest_bytes, stream_name) = build_destlist_v4(
+    let (dest_bytes, stream_name) = build_destlist(
         parsed.dest_list().entries(),
         &old_dest,
         target_path,
         &numeric_stream,
         kind,
+        version,
         entry_id,
         mode,
     )?;
-    let rewritten = replace_cfb_streams(original, &dest_bytes, &stream_name, &numeric_stream)?;
+    let rewritten = replace_cfb_streams(
+        original,
+        &dest_bytes,
+        &stream_name,
+        &numeric_stream,
+        version,
+    )?;
     validate_rewritten(&rewritten, kind, target_path, &stream_name, mode)?;
     Ok(rewritten)
 }
@@ -313,34 +326,45 @@ fn validate_rewritten(
             || path_comparisons.paths_equal(entry.raw_path(), target_path)
     }) {
         return Err(WincentError::DestListParse(
-            "rewritten DestList entry is not visible under v4 rules".to_string(),
+            "rewritten DestList entry is not visible under the selected list rules".to_string(),
         ));
     }
     Ok(())
 }
 
-fn build_destlist_v4(
+fn default_dest_list_version() -> WincentResult<u32> {
+    let build = crate::platform::windows::get_windows_version()?.build();
+    Ok(dest_list_version_for_build(build))
+}
+
+fn dest_list_version_for_build(build: u32) -> u32 {
+    if build >= 22_000 { 6 } else { 4 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_destlist(
     entries: &[DestListEntry],
     old_dest: &[u8],
     target: &str,
     numeric_stream: &[u8],
     kind: DestListKind,
+    version: u32,
     entry_id: u64,
     mode: AddMode,
 ) -> WincentResult<(Vec<u8>, String)> {
     let mut adjusted = if old_dest.is_empty() {
         let mut header = vec![0_u8; DEST_LIST_HEADER_LEN];
-        write_u32(&mut header, 0, 4)?;
+        write_u32(&mut header, 0, version)?;
         header
     } else {
         if old_dest.len() < DEST_LIST_HEADER_LEN {
             return Err(WincentError::DestListParse(
-                "invalid DestList v4 header".to_string(),
+                "invalid DestList header".to_string(),
             ));
         }
-        let version = read_u32(old_dest, 0)?;
-        if version != 4 {
-            return Err(WincentError::DestListUnsupportedVersion(version));
+        let persisted_version = read_u32(old_dest, 0)?;
+        if !matches!(persisted_version, 4 | 6) {
+            return Err(WincentError::DestListUnsupportedVersion(persisted_version));
         }
         old_dest.to_vec()
     };
@@ -405,6 +429,9 @@ fn build_destlist_v4(
     if matches!(mode, AddMode::FrequentFolder | AddMode::FolderUsage) {
         for existing in entries {
             let rank = existing.rank();
+            if rank < 0 {
+                continue;
+            }
             write_i32(
                 &mut adjusted,
                 existing.entry_offset() + 0x70,
@@ -476,6 +503,7 @@ fn replace_cfb_streams(
     dest_bytes: &[u8],
     stream_name: &str,
     numeric: &[u8],
+    version: u32,
 ) -> WincentResult<Vec<u8>> {
     let mut compound = ::cfb::CompoundFile::open(Cursor::new(original))
         .map_err(|e| WincentError::DestListParse(format!("failed to open CFB: {e}")))?;
@@ -492,6 +520,23 @@ fn replace_cfb_streams(
                 WincentError::DestListParse(format!("failed to create numeric stream: {e}"))
             })?;
         stream.write_all(numeric).map_err(WincentError::Io)?;
+    }
+    if version == 6 {
+        let property_store = format!("/{DEST_LIST_PROPERTY_STORE_STREAM}");
+        if !compound.exists(&property_store) {
+            // Explorer's Windows 11 v6 writer creates this four-byte zero stream
+            // next to the first DestList entry. A v6 CFB without it is parsed but
+            // not displayed by the Shell.
+            compound
+                .create_stream(property_store)
+                .map_err(|error| {
+                    WincentError::DestListParse(format!(
+                        "failed to create {DEST_LIST_PROPERTY_STORE_STREAM}: {error}"
+                    ))
+                })?
+                .write_all(&[0_u8; 4])
+                .map_err(WincentError::Io)?;
+        }
     }
     compound.flush().map_err(WincentError::Io)?;
     Ok(compound.into_inner().into_inner())
@@ -763,12 +808,13 @@ mod tests {
         let old = empty_destlist(2.5, 7);
         let numeric = shell_link_with_tracker();
 
-        let (dest, stream_name) = build_destlist_v4(
+        let (dest, stream_name) = build_destlist(
             &[],
             &old,
             "C:\\Work\\report.txt",
             &numeric,
             DestListKind::RecentFiles,
+            4,
             4,
             AddMode::RecentFile,
         )?;
@@ -796,12 +842,13 @@ mod tests {
     fn initializes_v4_header_from_zero_length_destlist() -> WincentResult<()> {
         let numeric = shell_link_with_tracker();
 
-        let (dest, stream_name) = build_destlist_v4(
+        let (dest, stream_name) = build_destlist(
             &[],
             &[],
             "C:\\Work\\first.txt",
             &numeric,
             DestListKind::RecentFiles,
+            4,
             1,
             AddMode::RecentFile,
         )?;
@@ -827,16 +874,17 @@ mod tests {
         let entry_id = next_entry_id(&parsed)?;
         assert_eq!(entry_id, 2);
         let numeric = shell_link_with_tracker();
-        let (dest, stream_name) = build_destlist_v4(
+        let (dest, stream_name) = build_destlist(
             &[],
             &[],
             "C:\\Work\\first.txt",
             &numeric,
             DestListKind::RecentFiles,
+            4,
             entry_id,
             AddMode::RecentFile,
         )?;
-        let rewritten = replace_cfb_streams(original, &dest, &stream_name, &numeric)?;
+        let rewritten = replace_cfb_streams(original, &dest, &stream_name, &numeric, 4)?;
         let result = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
         assert_eq!(result.dest_list().version(), 4);
         assert_eq!(result.dest_list().entries().len(), 1);
@@ -846,14 +894,87 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_add_writes_an_existing_v4_file() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("v4-recent.txt");
+        std::fs::write(&target, b"v4 direct writer test")?;
+        let target_path = target.to_string_lossy().into_owned();
+        let original = {
+            let mut compound =
+                cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
+                    .expect("create test CFB");
+            compound
+                .create_stream("/DestList")
+                .expect("create DestList")
+                .write_all(&empty_destlist(0.0, 0))
+                .expect("write v4 DestList");
+            compound.flush().expect("flush test CFB");
+            compound.into_inner().into_inner()
+        };
+
+        let rewritten = rewrite_add_bytes(
+            original,
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+            &target_path,
+            std::time::Duration::from_secs(10),
+            AddMode::RecentFile,
+        )?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
+        let entry =
+            parsed.dest_list().entries().first().ok_or_else(|| {
+                WincentError::DestListParse("v4 entry was not written".to_string())
+            })?;
+
+        assert_eq!(parsed.dest_list().version(), 4);
+        assert_eq!(parsed.dest_list().declared_entry_count(), 1);
+        assert_eq!(entry.raw_path(), target_path);
+        assert_eq!(entry.rank(), -1);
+        assert_eq!(entry.count(), 1);
+        assert_eq!(entry.score(), 1.0);
+        assert!(entry.checksum_valid());
+        assert!(parsed.cfb_info().stream(entry.stream_name()).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn initializes_v6_header_from_zero_length_destlist() -> WincentResult<()> {
+        let numeric = shell_link_with_tracker();
+
+        let (dest, _) = build_destlist(
+            &[],
+            &[],
+            "C:\\Work\\first.txt",
+            &numeric,
+            DestListKind::RecentFiles,
+            6,
+            1,
+            AddMode::RecentFile,
+        )?;
+
+        assert_eq!(read_u32(&dest, 0)?, 6);
+        assert_eq!(read_u32(&dest, ENTRY_COUNT_OFFSET)?, 1);
+        assert_eq!(read_u64(&dest, LAST_ENTRY_ID_OFFSET)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn selects_default_destlist_version_at_windows_11_build_boundary() {
+        assert_eq!(dest_list_version_for_build(21_999), 4);
+        assert_eq!(dest_list_version_for_build(22_000), 6);
+        assert_eq!(dest_list_version_for_build(26_100), 6);
+    }
+
+    #[test]
     fn high_entry_id_keeps_full_value_but_uses_low_bits_for_stream() -> WincentResult<()> {
         let entry_id = 0x0000_0001_0000_0007;
-        let (dest, stream_name) = build_destlist_v4(
+        let (dest, stream_name) = build_destlist(
             &[],
             &empty_destlist(0.0, 0),
             "C:\\Work\\report.txt",
             &shell_link_with_tracker(),
             DestListKind::RecentFiles,
+            4,
             entry_id,
             AddMode::RecentFile,
         )?;
@@ -869,12 +990,13 @@ mod tests {
         let old = empty_destlist(10.0, 20);
         let numeric = shell_link_with_tracker();
 
-        let (dest, _) = build_destlist_v4(
+        let (dest, _) = build_destlist(
             &[],
             &old,
             "C:\\Work\\Folder",
             &numeric,
             DestListKind::FrequentFolders,
+            4,
             8,
             AddMode::FrequentFolder,
         )?;
@@ -897,12 +1019,13 @@ mod tests {
     fn pinned_folder_appends_to_pin_group_without_usage_or_recent_link() -> WincentResult<()> {
         let mut old = empty_destlist(10.0, 20);
         write_u32(&mut old, PINNED_COUNT_OFFSET, 2)?;
-        let (dest, stream_name) = build_destlist_v4(
+        let (dest, stream_name) = build_destlist(
             &[],
             &old,
             "C:\\Work\\Pinned",
             &shell_link_with_tracker(),
             DestListKind::FrequentFolders,
+            4,
             8,
             AddMode::PinnedFrequentFolder,
         )?;
@@ -922,12 +1045,13 @@ mod tests {
 
     #[test]
     fn folder_usage_adds_invisible_unpinned_entry() -> WincentResult<()> {
-        let (dest, _) = build_destlist_v4(
+        let (dest, _) = build_destlist(
             &[],
             &empty_destlist(0.0, 0),
             "C:\\Work",
             &shell_link_with_tracker(),
             DestListKind::FrequentFolders,
+            4,
             1,
             AddMode::FolderUsage,
         )?;
@@ -954,12 +1078,13 @@ mod tests {
 
     #[test]
     fn rejects_shell_link_without_tracker_block() {
-        let error = build_destlist_v4(
+        let error = build_destlist(
             &[],
             &empty_destlist(0.0, 0),
             "C:\\Work\\report.txt",
             &[0; 0x4c],
             DestListKind::RecentFiles,
+            4,
             1,
             AddMode::RecentFile,
         )
@@ -968,6 +1093,78 @@ mod tests {
         assert!(
             matches!(error, WincentError::DestListParse(message) if message.contains("TrackerDataBlock"))
         );
+    }
+
+    #[test]
+    fn v6_initialization_creates_four_byte_property_store() -> WincentResult<()> {
+        let original = {
+            let mut compound =
+                cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
+                    .expect("create test CFB");
+            compound.create_stream("/DestList").expect("DestList");
+            compound.flush().expect("flush test CFB");
+            compound.into_inner().into_inner()
+        };
+        let (dest, stream_name) = build_destlist(
+            &[],
+            &[],
+            "C:\\Work\\first.txt",
+            &shell_link_with_tracker(),
+            DestListKind::RecentFiles,
+            6,
+            1,
+            AddMode::RecentFile,
+        )?;
+        let rewritten =
+            replace_cfb_streams(original, &dest, &stream_name, &shell_link_with_tracker(), 6)?;
+        let mut compound = cfb::CompoundFile::open(Cursor::new(rewritten))?;
+        let mut property_store = Vec::new();
+        compound
+            .open_stream(format!("/{DEST_LIST_PROPERTY_STORE_STREAM}"))?
+            .read_to_end(&mut property_store)?;
+        assert_eq!(property_store, [0_u8; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn v6_append_preserves_an_existing_property_store() -> WincentResult<()> {
+        let property_store_data = [1_u8, 2, 3, 4];
+        let original = {
+            let mut compound =
+                cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
+                    .expect("create test CFB");
+            compound.create_stream("/DestList").expect("DestList");
+            compound
+                .create_stream(format!("/{DEST_LIST_PROPERTY_STORE_STREAM}"))
+                .expect("DestListPropertyStore")
+                .write_all(&property_store_data)
+                .expect("write property store");
+            compound.flush().expect("flush test CFB");
+            compound.into_inner().into_inner()
+        };
+        let numeric = shell_link_with_tracker();
+        let (dest, stream_name) = build_destlist(
+            &[],
+            &[],
+            "C:\\Work\\first.txt",
+            &numeric,
+            DestListKind::RecentFiles,
+            6,
+            1,
+            AddMode::RecentFile,
+        )?;
+        let rewritten = replace_cfb_streams(original, &dest, &stream_name, &numeric, 6)?;
+        let parsed = parse_bytes_with_kind(rewritten.clone(), DestListKind::RecentFiles)?;
+        assert_eq!(parsed.dest_list().version(), 6);
+        assert!(parsed.dest_list().entries()[0].checksum_valid());
+        assert_eq!(
+            parsed
+                .cfb_info()
+                .stream(DEST_LIST_PROPERTY_STORE_STREAM)
+                .map(|stream| stream.data()),
+            Some(property_store_data.as_slice())
+        );
+        Ok(())
     }
 
     #[test]
@@ -992,7 +1189,7 @@ mod tests {
             compound.flush().expect("flush test CFB");
             compound.into_inner().into_inner()
         };
-        let rewritten = replace_cfb_streams(original, &new_dest, "4", numeric)?;
+        let rewritten = replace_cfb_streams(original, &new_dest, "4", numeric, 4)?;
 
         let mut compound =
             cfb::CompoundFile::open(Cursor::new(rewritten)).expect("open rewritten test CFB");

@@ -4,7 +4,7 @@
   "min_build": 26100,
   "max_build": 26100,
   "expected_destlist": "v6",
-  "direct_write": "pending",
+  "direct_write": "supported",
   "recent_tracking": true,
-  "description": "Windows 11 version 24H2 (build 26100) with DestList v6. Direct writes remain pending the v6 milestone."
+  "description": "Windows 11 version 24H2 (build 26100) with DestList v6. Direct v6 writes were validated by the tests/v6_destlist suite on build 26100.6584."
 }

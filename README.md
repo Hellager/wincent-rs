@@ -16,6 +16,7 @@ Wincent is a Rust library for managing Windows Quick Access functionality. Queri
 
 - Query recent files and frequent folders directly from DestList backing data
 - Add and remove items with duplicate detection, including pinned and unpinned frequent folders
+- Direct DestList v4/v6 add, remove, and clear with atomic CFB replacement
 - Clear Recent Files, Frequent Folders, or both categories
 - Query category-local positions and Frequent Folders pin state as `QuickAccessItem` values
 - Remove a queried item directly with `QuickAccessItem::remove()`

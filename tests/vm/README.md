@@ -36,8 +36,9 @@ Never run `cargo test -- --ignored` on a developer workstation. Use this runner.
 
 Profiles are defined in `profiles/*.json`. The guest-reported platform and
 build are validated after the run; a mismatched profile fails the run instead
-of silently continuing. Win11 direct-write capability remains `pending` until
-the DestList v6 milestone is complete.
+of silently continuing. `win11-24h2` marks direct writes as supported after the
+v6 direct-edit milestone; `win11-22h2` remains pending because its v6 samples
+have not been re-validated.
 
 ## Suites
 
@@ -48,6 +49,21 @@ the DestList v6 milestone is complete.
 | `full` | Full QuickAccessManager suite, 25 Recent fixtures, locks, clear, Shell oracle | Release acceptance |
 | `bench` | `add_item` and `get_item` latency benchmarks | Separate benchmark runs |
 | `experiment` | Refresh synchronization experiment | Separate experiment runs |
+
+The Windows 11 v6 direct-write experiment lives outside the unified runner
+because the milestone VM rejects `vmrun` snapshots. Run it with:
+
+```powershell
+pwsh -File tests/v6_destlist/run_v6_destlist_vm.ps1 `
+    -EvidenceDir temp/win11-24h2-tests/evidence/v6-destlist-<date>-v1
+```
+
+It backs up and restores the complete Recent tree in the guest and validates
+direct add, pin, update, reorder, remove, clear, and Recent/Frequent
+re-initialization against an independent Shell oracle. Stage screenshots are
+host-acknowledged before the guest advances; the evidence includes raw CFB
+snapshots, parsed stream/entry summaries, Recent-tree manifests, and profile
+validation.
 
 Common commands from the repository root:
 

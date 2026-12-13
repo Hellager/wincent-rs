@@ -58,7 +58,7 @@ enum LinkCleanup {
 /// In-memory multi-step editor for one Quick Access backing file.
 ///
 /// Operations update only staged bytes. [`Self::commit`] rechecks the original
-/// file snapshot, validates the final v4 or uninitialized state, replaces the backing
+/// file snapshot, validates the final v4/v6 or uninitialized state, replaces the backing
 /// file, and then applies the matching Recent-directory shortcut changes.
 /// Path-accepting methods reject empty or non-Unicode paths with
 /// [`WincentError::InvalidPath`].

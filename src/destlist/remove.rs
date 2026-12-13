@@ -1,8 +1,7 @@
 //! Direct removal from Explorer automatic destination CFB files.
 //!
-//! This is intentionally narrower than the parser: only DestList v4 is
-//! writable because its entry layout and removal bookkeeping have been
-//! validated against the project's Windows 10 experiments.
+//! DestList v4 and v6 share the entry layout and removal bookkeeping validated
+//! against the project's Windows 10 and Windows 11 experiments.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
@@ -164,7 +163,7 @@ fn update_header(
 ) -> WincentResult<()> {
     if dest_bytes.len() < DEST_LIST_HEADER_LEN {
         return Err(WincentError::DestListParse(
-            "DestList stream is shorter than its v4 header".to_string(),
+            "DestList stream is shorter than its header".to_string(),
         ));
     }
 
@@ -239,7 +238,7 @@ fn compact_frequent_ordering(
     }) {
         let rank_shift = removed
             .iter()
-            .filter(|removed| removed.rank < entry.rank())
+            .filter(|removed| removed.rank >= 0 && removed.rank < entry.rank())
             .count();
         let rank_shift = i32::try_from(rank_shift)
             .map_err(|_| WincentError::DestListParse("rank shift overflow".to_string()))?;
@@ -473,9 +472,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_v4_destlist() {
+    fn accepts_v6_and_rejects_other_destlist_versions() -> WincentResult<()> {
+        let source = build_test_cfb(&[(1, "C:\\Work\\keep.txt", 1.0, -1, -1)]);
+        let rewritten = rewrite_cfb_bytes(
+            source,
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+            "C:\\Work\\keep.txt",
+        )?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
+        assert_eq!(parsed.dest_list().entries().len(), 0);
+
         let mut source = build_test_cfb(&[(1, "C:\\Work\\keep.txt", 1.0, -1, -1)]);
-        let mut compound = ::cfb::CompoundFile::open(Cursor::new(source)).expect("open test CFB");
+        let mut compound =
+            ::cfb::CompoundFile::open(Cursor::new(source.clone())).expect("open test CFB");
         let mut dest_list = Vec::new();
         compound
             .open_stream("/DestList")
@@ -491,14 +501,84 @@ mod tests {
         compound.flush().expect("flush CFB");
         source = compound.into_inner().into_inner();
 
+        let rewritten = rewrite_cfb_bytes(
+            source.clone(),
+            DestListKind::RecentFiles,
+            QuickAccess::RecentFiles,
+            "C:\\Work\\keep.txt",
+        )?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
+        assert_eq!(parsed.dest_list().version(), 6);
+        assert_eq!(parsed.dest_list().entries().len(), 0);
+
+        let mut compound = ::cfb::CompoundFile::open(Cursor::new(source)).expect("open test CFB");
+        let mut dest_list = Vec::new();
+        compound
+            .open_stream("/DestList")
+            .expect("open DestList")
+            .read_to_end(&mut dest_list)
+            .expect("read DestList");
+        dest_list[0..4].copy_from_slice(&5_u32.to_le_bytes());
+        compound
+            .create_stream("/DestList")
+            .expect("replace DestList")
+            .write_all(&dest_list)
+            .expect("write DestList");
+        compound.flush().expect("flush CFB");
         let error = rewrite_cfb_bytes(
-            source,
+            compound.into_inner().into_inner(),
             DestListKind::RecentFiles,
             QuickAccess::RecentFiles,
             "C:\\Work\\keep.txt",
         )
         .unwrap_err();
-        assert!(matches!(error, WincentError::DestListUnsupportedVersion(6)));
+        assert!(matches!(error, WincentError::DestListUnsupportedVersion(5)));
+        Ok(())
+    }
+
+    #[test]
+    fn v6_removal_of_unranked_pinned_entry_keeps_other_ranks() -> WincentResult<()> {
+        let source = build_test_cfb(&[
+            (1, "C:\\PinnedUnranked", 0.0, 6, -1),
+            (2, "C:\\Pinned0", 0.0, 0, 0),
+            (3, "C:\\Frequent", 3.0, -1, 1),
+        ]);
+        let mut compound = ::cfb::CompoundFile::open(Cursor::new(source)).expect("open test CFB");
+        let mut dest_list = Vec::new();
+        compound
+            .open_stream("/DestList")
+            .expect("open DestList")
+            .read_to_end(&mut dest_list)
+            .expect("read DestList");
+        dest_list[0..4].copy_from_slice(&6_u32.to_le_bytes());
+        compound
+            .create_stream("/DestList")
+            .expect("replace DestList")
+            .write_all(&dest_list)
+            .expect("write DestList");
+        compound.flush().expect("flush CFB");
+
+        let rewritten = rewrite_cfb_bytes(
+            compound.into_inner().into_inner(),
+            DestListKind::FrequentFolders,
+            QuickAccess::FrequentFolders,
+            "C:\\PinnedUnranked",
+        )?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
+        let entries = parsed.dest_list().entries();
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entry_rank(entries, "C:\\Pinned0"), 0);
+        assert_eq!(entry_rank(entries, "C:\\Frequent"), 1);
+        Ok(())
+    }
+
+    fn entry_rank(entries: &[DestListEntry], path: &str) -> i32 {
+        entries
+            .iter()
+            .find(|entry| entry.path() == path)
+            .expect("test entry should exist")
+            .rank()
     }
 
     fn build_test_cfb(entries: &[(u32, &str, f32, i32, i32)]) -> Vec<u8> {

@@ -16,6 +16,7 @@ Wincent 是一个用于管理 Windows 快速访问功能的 Rust 库。查询操
 
 - 直接从 DestList 后端数据查询最近文件和常用文件夹
 - 添加和删除项目，自动检测重复项，包括已固定和未固定的常用文件夹
+- DestList v4/v6 直接增删与清空，使用原子 CFB 替换
 - 清空最近文件、常用文件夹或两个分类
 - 通过 `QuickAccessItem` 查询分类内位置与常用文件夹固定状态
 - 通过 `QuickAccessItem::remove()` 直接移除已查询项目

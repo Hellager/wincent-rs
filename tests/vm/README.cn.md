@@ -32,8 +32,8 @@ test target。不要在开发机执行 `cargo test -- --ignored`，请使用下�
 | `win11-24h2` | win11 | 26100 | v6 |
 
 Profile 定义在 `profiles/*.json`。运行结束后会校验 guest 实际上报的平台和 build；
-不匹配会直接失败，不会静默跳过。Win11 的 direct-write 能力在 v6 里程碑完成前
-标记为 `pending`。
+不匹配会直接失败，不会静默跳过。`win11-24h2` 在 v6 直接编辑里程碑完成后标记为
+`supported`；`win11-22h2` 尚未重新验证，仍为 `pending`。
 
 ## Suite
 
@@ -44,6 +44,19 @@ Profile 定义在 `profiles/*.json`。运行结束后会校验 guest 实际上�
 | `full` | 完整 QuickAccessManager 套件、25 个 Recent fixture、锁、清空、Shell oracle | 发布验收 |
 | `bench` | `add_item` / `get_item` 延迟基准 | 独立 benchmark |
 | `experiment` | 刷新同步实验 | 独立 experiment |
+
+Windows 11 v6 直接写入实验独立于统一 runner，因为该里程碑 VM 无法创建
+`vmrun` 快照：
+
+```powershell
+pwsh -File tests/v6_destlist/run_v6_destlist_vm.ps1 `
+    -EvidenceDir temp/win11-24h2-tests/evidence/v6-destlist-<date>-v1
+```
+
+guest 会备份并恢复整个 Recent 树，并用独立 Shell oracle 验证直接新增、pin、
+更新、重排、删除、清空以及 Recent/Frequent 重新初始化。每个阶段由宿主确认
+截图后 guest 才继续；证据包括 CFB 原始快照、流与条目解析摘要、Recent 树清单
+和 profile 校验。
 
 在项目根目录执行：
 

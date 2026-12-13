@@ -150,4 +150,24 @@ mod tests {
         assert!(parsed.cfb_info().streams().is_empty());
         Ok(())
     }
+
+    #[test]
+    fn clears_v6_destlist_and_property_store() -> WincentResult<()> {
+        let mut cfb =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))?;
+        let mut dest = vec![0_u8; 0x20];
+        dest[..4].copy_from_slice(&6_u32.to_le_bytes());
+        cfb.create_stream("/DestList")?.write_all(&dest)?;
+        cfb.create_stream("/DestListPropertyStore")?
+            .write_all(&[0_u8; 4])?;
+
+        let rewritten = rewrite_empty(cfb.into_inner().into_inner(), DestListKind::RecentFiles)?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
+
+        assert_eq!(parsed.dest_list().version(), 0);
+        assert!(parsed.cfb_info().streams().is_empty());
+        assert_eq!(parsed.cfb_info().directory_entries().len(), 1);
+        assert_eq!(parsed.cfb_info().directory_entries()[0].object_type(), 5);
+        Ok(())
+    }
 }

@@ -21,7 +21,8 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2
 `-Profile win11-22h2` 或 `-Profile win11-24h2` 选择 Windows 11 guest。
 历史入口 `run_quick_access_manager_vm.ps1` 仍保留为兼容包装。
 
-`DestListManager` 三种 direct add 的专项（仅 Win10 v4）：
+`DestListManager` 三种 direct add 的专项（该旧模式仍以 Win10 v4 为基线；
+Win11 v6 请使用 `tests/v6_destlist/` 的专用套件）：
 
 ```powershell
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `

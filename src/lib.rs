@@ -92,6 +92,9 @@ mod quick_access_manager_diagnostics;
 #[cfg(all(test, windows))]
 #[path = "../tests/refresh_sync/vm_case.rs"]
 mod refresh_sync_diagnostics;
+#[cfg(all(test, windows))]
+#[path = "../tests/v6_destlist/vm_case.rs"]
+mod v6_destlist_diagnostics;
 mod visible;
 
 pub mod destlist;

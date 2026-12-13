@@ -375,11 +375,15 @@ function Start-WincentGuestScript {
     param(
         [Parameter(Mandatory = $true)][string]$GuestScript,
         [string[]]$Arguments = @(),
-        [int]$TimeoutSeconds = 120
+        [int]$TimeoutSeconds = 120,
+        [switch]$NoWait
     )
     $vmArgs = @(
-        'runProgramInGuest', (Get-WincentVmContext).Vmx, '-interactive',
-        'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
+        'runProgramInGuest', (Get-WincentVmContext).Vmx
+    )
+    if ($NoWait) { $vmArgs += '-noWait' }
+    $vmArgs += @(
+        '-interactive', 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $GuestScript
     )
     $vmArgs += $Arguments

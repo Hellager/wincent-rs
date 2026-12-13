@@ -1,16 +1,18 @@
-//! Validation matching Explorer's observed v4 DestList acceptance boundary.
+//! Validation matching Explorer's observed v4/v6 DestList acceptance boundary.
 
 use crate::WincentResult;
 use crate::destlist::parser::{AutomaticDestinations, DestListKind};
 use crate::error::WincentError;
 
-/// Validates the table-level conditions checked by the observed Windows v4 parser.
+/// Validates the table-level conditions checked by the observed Windows parser.
 ///
+/// DestList versions 4 and 6 share the persisted entry layout and CRC-64
+/// algorithm validated by the project's Windows 10 and Windows 11 experiments.
 /// The check intentionally does not require a numeric stream for every entry and
 /// does not reject orphan numeric streams. Explorer accepts the table in those
 /// cases and filters only the affected candidate during `_GetEntryStream` or
 /// Shell Link loading. Rank, pin status, access count, and `reserved_78` are also
-/// not table-validity gates in the recorded Windows 10 experiments.
+/// not table-validity gates in the recorded experiments.
 pub(super) fn validate_writer_input(
     parsed: &AutomaticDestinations,
     kind: DestListKind,
@@ -22,7 +24,7 @@ pub(super) fn validate_writer_input(
     }
 
     let dest_list = parsed.dest_list();
-    if dest_list.version() != 4 {
+    if !matches!(dest_list.version(), 4 | 6) {
         return Err(WincentError::DestListUnsupportedVersion(
             dest_list.version(),
         ));
@@ -54,7 +56,7 @@ pub(super) fn validate_writer_input(
     Ok(())
 }
 
-/// Accepts a persisted v4 table, a zero-length DestList, or a stream-free CFB.
+/// Accepts a persisted v4/v6 table, a zero-length DestList, or a stream-free CFB.
 pub(super) fn validate_editor_input(
     parsed: &AutomaticDestinations,
     kind: DestListKind,

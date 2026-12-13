@@ -27,19 +27,24 @@
 //!
 //! # Known Limitations
 //!
-//! **DestList versions 4 and 6 are supported.** Other persisted versions return
+//! **DestList versions 4 and 6 are supported for reading and direct editing.**
+//! Other persisted versions return
 //! [`crate::error::WincentError::DestListUnsupportedVersion`].
 //! Windows 11 build 26100.6584 v6 samples use the same observed header, entry,
 //! variable path/SPS layout, and CRC-64 algorithm as v4. V6 Recent Files and
 //! Frequent Folders still require different metadata rules: Recent entries
 //! commonly use rank `-1`, while unpinned Frequent entries use nonnegative
-//! ranks. V6 files may also contain a `DestListPropertyStore` stream, exposed
+//! ranks in ascending Quick Access order. V6 files may also contain a
+//! `DestListPropertyStore` stream, exposed
 //! through [`AutomaticDestinations::dest_list_property_store`] when parsing a
-//! backing file internally.
+//! backing file internally. Direct edits preserve an existing property-store
+//! stream; v6 initialization creates the observed four-byte zero stream when it
+//! is absent.
 //! Explorer can also keep a zero-length `DestList` stream before the first
 //! item is recorded. An empty CFB may have no `DestList` stream at all.
 //! The parser represents either uninitialized state as version `0`; it is
-//! not a persisted DestList format version.
+//! not a persisted DestList format version. A new list is initialized as v6 on
+//! Windows 11 builds (22000 and later) and as v4 on older builds.
 //!
 //! A parsed entry is not necessarily visible in Explorer. Explorer also
 //! applies version- and list-specific metadata filters and loads the expected
