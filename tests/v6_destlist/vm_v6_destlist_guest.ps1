@@ -61,12 +61,32 @@ function Clear-RecentChildren {
     if ([IO.Path]::GetFullPath($Recent) -ne $expected) { throw 'Recent path mismatch' }
     if (Test-Path -LiteralPath $Recent) {
         $null = Get-Manifest $Recent
-        Get-ChildItem -LiteralPath $Recent -Force | ForEach-Object {
-            $resolved = [IO.Path]::GetFullPath($_.FullName)
+        foreach ($child in Get-ChildItem -LiteralPath $Recent -Force) {
+            $resolved = [IO.Path]::GetFullPath($child.FullName)
             if (-not $resolved.StartsWith($expected + '\', [StringComparison]::OrdinalIgnoreCase)) {
                 throw "Unsafe restore path: $resolved"
             }
-            Remove-Item -LiteralPath $resolved -Recurse -Force
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing reparse point in Recent restore: $resolved"
+            }
+            $removed = $false
+            for ($attempt = 1; $attempt -le 15; $attempt++) {
+                try {
+                    Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
+                    $removed = $true
+                    break
+                } catch {
+                    if ($attempt -eq 15) { throw }
+                    # Explorer or Windows Search may briefly hold an AutomaticDestinations CFB.
+                    Get-Process explorer -ErrorAction SilentlyContinue |
+                        Where-Object SessionId -eq $Session |
+                        Stop-Process -Force -ErrorAction SilentlyContinue
+                    Start-Sleep -Seconds 2
+                }
+            }
+            if (-not $removed -and (Test-Path -LiteralPath $resolved)) {
+                throw "Recent child remained after restore retries: $resolved"
+            }
         }
     }
 }
@@ -119,13 +139,50 @@ try {
 
     Stop-Explorer
     New-Item -ItemType Directory -Path $Backup -ErrorAction Stop | Out-Null
-    $recentExisted = Test-Path -LiteralPath $Recent
-    $before = Get-Manifest $Recent
-    if ($recentExisted) {
-        New-Item -ItemType Directory -Path "$Backup\Recent" | Out-Null
-        Get-ChildItem -LiteralPath $Recent -Force |
-            Copy-Item -Destination "$Backup\Recent" -Recurse -Force
-        if ((Get-Manifest "$Backup\Recent") -cne $before) { throw 'Recent backup is inconsistent' }
+    $backupAttemptPath = Join-Path $Root 'backup-attempts.tsv'
+    "attempt`tstable`tbefore_exists`tmanifest_matches_after_copy`tbackup_matches_before`tmessage" |
+        Set-Content -LiteralPath $backupAttemptPath -Encoding UTF8
+    $backupStable = $false
+    $before = $null
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        $candidateBefore = $null
+        $candidateAfter = $null
+        $candidateBackup = '<absent>'
+        $candidateRecentExisted = $false
+        $message = ''
+        $stable = $false
+        try {
+            if (Test-Path -LiteralPath "$Backup\Recent") {
+                Remove-Item -LiteralPath "$Backup\Recent" -Recurse -Force
+            }
+            $candidateRecentExisted = Test-Path -LiteralPath $Recent
+            $candidateBefore = Get-Manifest $Recent
+            if ($candidateRecentExisted) {
+                New-Item -ItemType Directory -Path "$Backup\Recent" | Out-Null
+                Get-ChildItem -LiteralPath $Recent -Force |
+                    Copy-Item -Destination "$Backup\Recent" -Recurse -Force
+                $candidateBackup = Get-Manifest "$Backup\Recent"
+            }
+            $candidateAfter = Get-Manifest $Recent
+            $manifestMatches = $candidateBefore -ceq $candidateAfter
+            $backupMatches = $candidateBefore -ceq $candidateBackup
+            $stable = $manifestMatches -and $backupMatches
+            if ($stable) {
+                $before = $candidateBefore
+                $recentExisted = $candidateRecentExisted
+                $backupStable = $true
+            }
+            $message = "manifest=$manifestMatches;backup=$backupMatches"
+        } catch {
+            $message = $_.Exception.Message.Replace("`t", ' ').Replace("`r", ' ').Replace("`n", ' ')
+        }
+        "$attempt`t$stable`t$candidateRecentExisted`t$($candidateBefore -ceq $candidateAfter)`t$($candidateBefore -ceq $candidateBackup)`t$message" |
+            Add-Content -LiteralPath $backupAttemptPath -Encoding UTF8
+        if ($backupStable) { break }
+        if ($attempt -lt 5) { Start-Sleep -Seconds 2 }
+    }
+    if (-not $backupStable) {
+        throw 'Recent tree did not remain stable long enough to create a verified backup'
     }
     $before | Set-Content -LiteralPath "$Root\recent-before.txt" -Encoding UTF8
     $backupReady = $true

@@ -1,0 +1,10 @@
+{
+  "name": "win11-25h2",
+  "platform": "win11",
+  "min_build": 26200,
+  "max_build": 26200,
+  "expected_destlist": "v6",
+  "direct_write": "supported",
+  "recent_tracking": true,
+  "description": "Windows 11 version 25H2 (build 26200). DestList v6 direct writes passed the 42-check VM suite on build 26200.9168; snapshot-based suites remain unverified."
+}

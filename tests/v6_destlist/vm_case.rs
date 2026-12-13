@@ -92,14 +92,34 @@ where
 {
     let deadline = Instant::now() + WAIT;
     loop {
-        if condition()? {
-            return Ok(());
+        match condition() {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(WincentError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         if Instant::now() >= deadline {
             return Err("condition timed out".into());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+#[test]
+fn wait_for_retries_until_a_missing_destlist_is_initialized() -> TestResult {
+    let mut attempts = 0;
+    wait_for(|| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(WincentError::Io(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            )))
+        } else {
+            Ok(true)
+        }
+    })?;
+    assert_eq!(attempts, 2);
+    Ok(())
 }
 
 fn refresh(native: &QuickAccessManager) -> TestResult {

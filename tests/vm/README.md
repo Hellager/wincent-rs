@@ -33,12 +33,15 @@ Never run `cargo test -- --ignored` on a developer workstation. Use this runner.
 | `win10-22h2` | win10 | 19045 | v4 |
 | `win11-22h2` | win11 | 22621 | v6 |
 | `win11-24h2` | win11 | 26100 | v6 |
+| `win11-25h2` | win11 | 26200 | v6 |
 
 Profiles are defined in `profiles/*.json`. The guest-reported platform and
 build are validated after the run; a mismatched profile fails the run instead
 of silently continuing. `win11-24h2` marks direct writes as supported after the
 v6 direct-edit milestone; `win11-22h2` remains pending because its v6 samples
-have not been re-validated.
+have not been re-validated. `win11-25h2` is supported for direct v6 writes after
+the 42-check suite passed on build 26200.9168; snapshot-based suites still need
+a snapshot-capable VM.
 
 ## Suites
 

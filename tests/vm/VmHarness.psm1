@@ -271,10 +271,19 @@ function Test-WincentGuestDirectory {
 
 function Ensure-WincentGuestDirectory {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-WincentGuestDirectory $Path)) {
-        Invoke-WincentVmrun -Arguments @('createDirectoryInGuest', (Get-WincentVmContext).Vmx, $Path) `
-            -Guest -TimeoutSeconds 60 | Out-Null
+    $Vm = Get-WincentVmContext
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            if (Test-WincentGuestDirectory $Path) { return }
+            Invoke-WincentVmrun -Arguments @('createDirectoryInGuest', $Vm.Vmx, $Path) `
+                -Guest -TimeoutSeconds 60 | Out-Null
+            if (Test-WincentGuestDirectory $Path) { return }
+        } catch {
+            if ($attempt -eq 3) { throw }
+        }
+        Start-Sleep -Seconds $attempt
     }
+    throw "Failed to create or verify guest directory: $Path"
 }
 
 function Start-WincentVmIfNeeded {
@@ -294,9 +303,13 @@ function Wait-WincentGuestControl {
     $Vm = Get-WincentVmContext
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
-        $probe = Invoke-WincentVmrun -Arguments @('listProcessesInGuest', $Vm.Vmx) `
-            -Guest -AllowFailure -TimeoutSeconds 30
-        if ($probe.ExitCode -eq 0) { return }
+        try {
+            $probe = Invoke-WincentVmrun -Arguments @('checkToolsState', $Vm.Vmx) `
+                -Guest -AllowFailure -TimeoutSeconds 30
+            if ($probe.ExitCode -eq 0 -and $probe.Output.Trim() -ieq 'running') { return }
+        } catch {
+            # VMware Tools may be temporarily unresponsive while the guest logs in.
+        }
         Start-Sleep -Seconds 3
     }
     throw "guest control unavailable after ${TimeoutSeconds}s"

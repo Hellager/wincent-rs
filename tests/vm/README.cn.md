@@ -30,10 +30,13 @@ test target。不要在开发机执行 `cargo test -- --ignored`，请使用下�
 | `win10-22h2` | win10 | 19045 | v4 |
 | `win11-22h2` | win11 | 22621 | v6 |
 | `win11-24h2` | win11 | 26100 | v6 |
+| `win11-25h2` | win11 | 26200 | v6 |
 
 Profile 定义在 `profiles/*.json`。运行结束后会校验 guest 实际上报的平台和 build；
 不匹配会直接失败，不会静默跳过。`win11-24h2` 在 v6 直接编辑里程碑完成后标记为
-`supported`；`win11-22h2` 尚未重新验证，仍为 `pending`。
+`supported`；`win11-22h2` 尚未重新验证，仍为 `pending`。`win11-25h2` 已在
+build 26200.9168 通过 42 项 v6 专项，可用于 direct v6 写入；需要快照的套件仍需
+可创建快照的 VM。
 
 ## Suite
 

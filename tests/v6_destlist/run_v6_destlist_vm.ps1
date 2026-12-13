@@ -8,6 +8,7 @@
 param(
     [string]$EvidenceDir = '',
     [string]$EnvFile = '',
+    [string]$ProfileName = 'win11-24h2',
     [int]$TimeoutSeconds = 2400
 )
 
@@ -20,8 +21,11 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Import-Module (Join-Path $RepoRoot 'tests\vm\VmHarness.psm1') -Force -DisableNameChecking
 
 $Vm = Initialize-WincentVmHarness -RepoRoot $RepoRoot -Suite 'v6-destlist' `
-    -EnvFile $EnvFile -ProfileName 'win11-24h2'
+    -EnvFile $EnvFile -ProfileName $ProfileName
 if ($Vm.Platform -ne 'win11') { throw 'The v6 experiment requires WINCENT_VM_PLATFORM=win11' }
+if ($Vm.Profile.expected_destlist -ne 'v6') {
+    throw "The v6 experiment requires a v6 profile, got $($Vm.Profile.expected_destlist)"
+}
 New-WincentEvidenceDirectory -Suite 'v6-destlist' -EvidenceDir $EvidenceDir | Out-Null
 
 $failure = $null
@@ -45,7 +49,7 @@ $stageNames = @(
 )
 $guestFiles = @(
     'result.json', 'final-state.json', 'environment.json', 'guest-version.txt',
-    'checks.tsv', 'test.log', 'test.err.log', 'recent-before.txt',
+    'checks.tsv', 'test.log', 'test.err.log', 'backup-attempts.tsv', 'recent-before.txt',
     'recent-restored.txt', 'recent-after-explorer.txt', 'FAILURE.txt',
     'RESTORE_FAILURE.txt', 'ARTIFACT_FAILURE.txt',
     '00-baseline-recent.cfb', '00-baseline-recent.txt',
