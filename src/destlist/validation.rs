@@ -88,7 +88,7 @@ mod tests {
     use std::io::{Cursor, Read, Write};
 
     use super::*;
-    use crate::destlist::parser::parse_bytes_with_kind;
+    use crate::destlist::parser::{dest_list_entry_checksum, parse_bytes_with_kind};
 
     #[test]
     fn accepts_system_filtered_stream_and_metadata_states() -> WincentResult<()> {
@@ -219,19 +219,7 @@ mod tests {
     }
 
     fn checksum(entry: &[u8]) -> u64 {
-        const POLYNOMIAL: u64 = 0x92c6_4265_d321_39a4;
-        let mut crc = u64::MAX;
-        for (index, byte) in entry[..0x70].iter().copied().enumerate() {
-            crc ^= u64::from(if index < 8 { 0 } else { byte });
-            for _ in 0..8 {
-                crc = if crc & 1 == 0 {
-                    crc >> 1
-                } else {
-                    (crc >> 1) ^ POLYNOMIAL
-                };
-            }
-        }
-        crc
+        dest_list_entry_checksum(entry).expect("test entry should have CRC span")
     }
 
     fn write_u32(data: &mut [u8], offset: usize, value: u32) {

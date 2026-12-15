@@ -401,7 +401,7 @@ fn parse_frequent() -> WincentResult<AutomaticDestinations> {
     parse_file(frequent_folders_dest_path()?)
 }
 
-fn ui_entries(
+pub(super) fn ui_entries(
     parsed: AutomaticDestinations,
     apply_recent_limit: bool,
 ) -> WincentResult<Vec<DestListEntry>> {

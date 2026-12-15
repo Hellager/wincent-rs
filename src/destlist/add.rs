@@ -19,7 +19,7 @@ use windows::core::{GUID, Interface, PCWSTR};
 
 use crate::destlist::parser::{
     AutomaticDestinations, DEST_LIST_PROPERTY_STORE_STREAM, DestListEntry, DestListKind,
-    parse_bytes_with_kind,
+    dest_list_entry_checksum, parse_bytes_with_kind,
 };
 use crate::error::WincentError;
 use crate::platform::path::PathComparisonCache;
@@ -179,7 +179,7 @@ pub(super) fn rewrite_folder_usage_bytes(
     write_u32(&mut dest, offset + 0x60, score.to_bits())?;
     write_u64(&mut dest, offset + 0x64, now)?;
     write_u32(&mut dest, offset + 0x74, count)?;
-    let crc = crc64(&dest[offset..offset + existing.entry_len()]);
+    let crc = crc64(&dest[offset..offset + existing.entry_len()])?;
     write_u64(&mut dest, offset, crc)?;
     let counter = f32::from_bits(read_u32(&dest, SCORE_COUNTER_OFFSET)?);
     write_u32(&mut dest, SCORE_COUNTER_OFFSET, (counter + 1.0).to_bits())?;
@@ -187,7 +187,8 @@ pub(super) fn rewrite_folder_usage_bytes(
         .checked_add(1)
         .ok_or_else(|| WincentError::DestListParse("action count overflow".to_string()))?;
     write_u64(&mut dest, ACTION_COUNT_OFFSET, action)?;
-    let rewritten = replace_destlist_stream(original, &dest)?;
+    let rewritten =
+        super::cfb::replace_stream(original, "/DestList", &dest, "failed to open CFB", None)?;
     let checked = parse_bytes_with_kind(rewritten.clone(), kind)?;
     super::validation::validate_writer_input(&checked, kind)?;
     Ok(rewritten)
@@ -423,7 +424,7 @@ fn build_destlist(
         .map_err(|_| WincentError::DestListParse("path is too long".to_string()))?;
     entry[0x80..0x82].copy_from_slice(&path_chars.to_le_bytes());
     entry[0x82..0x82 + path_bytes.len()].copy_from_slice(&path_bytes);
-    let checksum = crc64(&entry);
+    let checksum = crc64(&entry)?;
     write_u64(&mut entry, 0, checksum)?;
 
     if matches!(mode, AddMode::FrequentFolder | AddMode::FolderUsage) {
@@ -441,7 +442,7 @@ fn build_destlist(
             )?;
             let checksum = crc64(
                 &adjusted[existing.entry_offset()..existing.entry_offset() + existing.entry_len()],
-            );
+            )?;
             write_u64(&mut adjusted, existing.entry_offset(), checksum)?;
         }
     }
@@ -484,18 +485,6 @@ fn build_destlist(
         )?;
     }
     Ok((result, stream_name))
-}
-
-fn replace_destlist_stream(original: Vec<u8>, dest_bytes: &[u8]) -> WincentResult<Vec<u8>> {
-    let mut compound = ::cfb::CompoundFile::open(Cursor::new(original))
-        .map_err(|error| WincentError::DestListParse(format!("failed to open CFB: {error}")))?;
-    compound
-        .create_stream("/DestList")
-        .map_err(WincentError::Io)?
-        .write_all(dest_bytes)
-        .map_err(WincentError::Io)?;
-    compound.flush().map_err(WincentError::Io)?;
-    Ok(compound.into_inner().into_inner())
 }
 
 fn replace_cfb_streams(
@@ -746,20 +735,10 @@ fn tracker_offset(data: &[u8]) -> Option<usize> {
     None
 }
 
-fn crc64(entry: &[u8]) -> u64 {
-    const POLYNOMIAL: u64 = 0x92c6_4265_d321_39a4;
-    let mut crc = u64::MAX;
-    for (index, byte) in entry[..0x70].iter().copied().enumerate() {
-        crc ^= u64::from(if index < 8 { 0 } else { byte });
-        for _ in 0..8 {
-            crc = if crc & 1 == 0 {
-                crc >> 1
-            } else {
-                (crc >> 1) ^ POLYNOMIAL
-            };
-        }
-    }
-    crc
+fn crc64(entry: &[u8]) -> WincentResult<u64> {
+    dest_list_entry_checksum(entry).ok_or_else(|| {
+        WincentError::DestListParse("DestList entry is shorter than its CRC span".to_string())
+    })
 }
 
 fn filetime_now() -> u64 {
@@ -833,7 +812,7 @@ mod tests {
         assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x74)?, 1);
         assert_eq!(
             read_u64(&dest, DEST_LIST_HEADER_LEN)?,
-            crc64(&dest[DEST_LIST_HEADER_LEN..])
+            crc64(&dest[DEST_LIST_HEADER_LEN..])?
         );
         Ok(())
     }

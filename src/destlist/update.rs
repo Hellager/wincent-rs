@@ -1,11 +1,12 @@
 //! Direct DestList v4/v6 entry visibility, pin-state, and ordering updates.
 
-use crate::destlist::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};
+use crate::destlist::parser::{
+    DestListEntry, DestListKind, dest_list_entry_checksum, parse_bytes_with_kind,
+};
 use crate::destlist::{DestListItemUpdate, DestListPosition};
 use crate::error::WincentError;
 use crate::platform::path::PathComparisonCache;
 use crate::{QuickAccess, WincentResult};
-use std::io::{Cursor, Write};
 
 const DEST_LIST_HEADER_LEN: usize = 0x20;
 const PINNED_COUNT_OFFSET: usize = 0x08;
@@ -108,7 +109,13 @@ fn rewrite_selected(
     }
 
     let dest_bytes = build_destlist(old_dest, &mut entries)?;
-    let rewritten = replace_destlist_stream(original, &dest_bytes)?;
+    let rewritten = super::cfb::replace_stream(
+        original,
+        "/DestList",
+        &dest_bytes,
+        "failed to open writable CFB image",
+        Some("failed to replace DestList stream"),
+    )?;
     validate_rewritten(
         &rewritten,
         kind,
@@ -396,20 +403,6 @@ fn build_destlist(old_dest: &[u8], entries: &mut [MutableEntry]) -> WincentResul
     Ok(result)
 }
 
-fn replace_destlist_stream(original: Vec<u8>, dest_bytes: &[u8]) -> WincentResult<Vec<u8>> {
-    let mut compound = ::cfb::CompoundFile::open(Cursor::new(original)).map_err(|error| {
-        WincentError::DestListParse(format!("failed to open writable CFB image: {error}"))
-    })?;
-    {
-        let mut stream = compound.create_stream("/DestList").map_err(|error| {
-            WincentError::DestListParse(format!("failed to replace DestList stream: {error}"))
-        })?;
-        stream.write_all(dest_bytes).map_err(WincentError::Io)?;
-    }
-    compound.flush().map_err(WincentError::Io)?;
-    Ok(compound.into_inner().into_inner())
-}
-
 fn validate_rewritten(
     rewritten: &[u8],
     kind: DestListKind,
@@ -486,22 +479,9 @@ fn validate_rewritten(
 }
 
 fn crc64(entry: &[u8]) -> WincentResult<u64> {
-    const POLYNOMIAL: u64 = 0x92c6_4265_d321_39a4;
-    let covered = entry.get(..0x70).ok_or_else(|| {
+    dest_list_entry_checksum(entry).ok_or_else(|| {
         WincentError::DestListParse("DestList entry is shorter than its CRC span".to_string())
-    })?;
-    let mut crc = u64::MAX;
-    for (index, byte) in covered.iter().copied().enumerate() {
-        crc ^= u64::from(if index < 8 { 0 } else { byte });
-        for _ in 0..8 {
-            crc = if crc & 1 == 0 {
-                crc >> 1
-            } else {
-                (crc >> 1) ^ POLYNOMIAL
-            };
-        }
-    }
-    Ok(crc)
+    })
 }
 
 fn write_i32(data: &mut [u8], offset: usize, value: i32) -> WincentResult<()> {
@@ -530,6 +510,7 @@ fn write_bytes(data: &mut [u8], offset: usize, value: &[u8], name: &str) -> Winc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Cursor, Write};
 
     #[derive(Clone, Copy)]
     struct TestEntry<'a> {

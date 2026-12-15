@@ -15,7 +15,7 @@ use crate::error::WincentError;
 use crate::platform::path::PathComparisonCache;
 use crate::{QuickAccess, WincentResult};
 
-use super::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};
+use super::parser::{DestListEntry, DestListKind, dest_list_entry_checksum, parse_bytes_with_kind};
 
 const DEST_LIST_HEADER_LEN: usize = 0x20;
 const ENTRY_COUNT_OFFSET: usize = 0x04;
@@ -277,22 +277,9 @@ fn compact_frequent_ordering(
 }
 
 fn entry_checksum(entry: &[u8]) -> WincentResult<u64> {
-    const POLYNOMIAL: u64 = 0x92c6_4265_d321_39a4;
-    let protected = entry.get(..0x70).ok_or_else(|| {
+    dest_list_entry_checksum(entry).ok_or_else(|| {
         WincentError::DestListParse("DestList entry is shorter than CRC span".to_string())
-    })?;
-    let mut crc = u64::MAX;
-    for (index, byte) in protected.iter().copied().enumerate() {
-        crc ^= u64::from(if index < 8 { 0 } else { byte });
-        for _ in 0..8 {
-            crc = if crc & 1 == 0 {
-                crc >> 1
-            } else {
-                (crc >> 1) ^ POLYNOMIAL
-            };
-        }
-    }
-    Ok(crc)
+    })
 }
 
 fn validate_rewritten(
@@ -639,19 +626,7 @@ mod tests {
     }
 
     fn test_entry_checksum(entry: &[u8]) -> u64 {
-        const POLYNOMIAL: u64 = 0x92C6_4265_D321_39A4;
-        let mut crc = u64::MAX;
-        for (index, byte) in entry[..0x70].iter().copied().enumerate() {
-            crc ^= u64::from(if index < 8 { 0 } else { byte });
-            for _ in 0..8 {
-                crc = if crc & 1 == 0 {
-                    crc >> 1
-                } else {
-                    (crc >> 1) ^ POLYNOMIAL
-                };
-            }
-        }
-        crc
+        dest_list_entry_checksum(entry).expect("test entry should have CRC span")
     }
 
     fn write_test_u32(data: &mut [u8], offset: usize, value: u32) {

@@ -1129,7 +1129,7 @@ fn frequent_folder_entries_v6(
 
     let mut used_paths: HashSet<String> = pinned
         .iter()
-        .map(|entry| visible_entry_path_key(&entry.path))
+        .map(|entry| normalize_path_for_ui_dedupe(&entry.path))
         .collect();
 
     let mut normal: Vec<_> = entries
@@ -1150,7 +1150,7 @@ fn frequent_folder_entries_v6(
         normal.sort_by_key(|entry| entry.rank);
     }
     if rules.dedupe_windows_paths {
-        normal.retain(|entry| used_paths.insert(visible_entry_path_key(&entry.path)));
+        normal.retain(|entry| used_paths.insert(normalize_path_for_ui_dedupe(&entry.path)));
     }
 
     pinned.extend(normal);
@@ -1220,7 +1220,7 @@ fn frequent_folder_entries_v4(
 
     let mut used_paths: HashSet<String> = pinned
         .iter()
-        .map(|entry| visible_entry_path_key(&entry.path))
+        .map(|entry| normalize_path_for_ui_dedupe(&entry.path))
         .collect();
 
     let mut frequent_candidates: Vec<_> = entries
@@ -1242,7 +1242,8 @@ fn frequent_folder_entries_v4(
         });
     }
     if rules.dedupe_windows_paths {
-        frequent_candidates.retain(|entry| used_paths.insert(visible_entry_path_key(&entry.path)));
+        frequent_candidates
+            .retain(|entry| used_paths.insert(normalize_path_for_ui_dedupe(&entry.path)));
     }
     let normal_slot_limit = usize::try_from(rules.frequent_normal_slots).unwrap_or_default();
     frequent_candidates.truncate(normal_slot_limit);
@@ -1269,7 +1270,9 @@ fn recent_file_entries_v4(
             continue;
         }
 
-        if !rules.dedupe_windows_paths || used_paths.insert(visible_entry_path_key(&entry.path)) {
+        if !rules.dedupe_windows_paths
+            || used_paths.insert(normalize_path_for_ui_dedupe(&entry.path))
+        {
             visible.push(entry.clone());
         }
     }
@@ -1280,7 +1283,7 @@ fn recent_file_entries_v4(
             .then_with(|| left.last_access_filetime.cmp(&right.last_access_filetime))
             .then_with(|| (left.entry_id as u32).cmp(&(right.entry_id as u32)))
     }) {
-        if used_paths.insert(visible_entry_path_key(&best_backing_file.path)) {
+        if used_paths.insert(normalize_path_for_ui_dedupe(&best_backing_file.path)) {
             visible.push(best_backing_file);
         }
     }
@@ -1295,10 +1298,6 @@ fn entry_is_v4_visible(entry: &DestListEntry, rules: &DestListRuleSet) -> bool {
 fn is_automatic_destinations_path(path: &str) -> bool {
     path.to_ascii_lowercase()
         .ends_with(".automaticdestinations-ms")
-}
-
-fn visible_entry_path_key(path: &str) -> String {
-    normalize_path_for_ui_dedupe(path)
 }
 
 /// Returns the path to the Explorer recent-files `.automaticDestinations-ms` file.
@@ -1668,10 +1667,14 @@ fn build_entry(
 }
 
 fn entry_checksum(data: &[u8], offset: usize) -> Option<u64> {
+    dest_list_entry_checksum(data.get(offset..)?)
+}
+
+pub(super) fn dest_list_entry_checksum(entry: &[u8]) -> Option<u64> {
     const SPAN: usize = 0x70;
     const POLYNOMIAL: u64 = 0x92C6_4265_D321_39A4;
 
-    let prefix = data.get(offset..offset.checked_add(SPAN)?)?;
+    let prefix = entry.get(..SPAN)?;
     let mut crc = u64::MAX;
     for (index, byte) in prefix.iter().copied().enumerate() {
         crc ^= u64::from(if index < 8 { 0 } else { byte });

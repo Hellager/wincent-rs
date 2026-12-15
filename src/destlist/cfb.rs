@@ -1,8 +1,11 @@
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
 
 #[cfg(test)]
 use std::path::Path;
+
+use crate::WincentResult;
+use crate::error::WincentError;
 
 pub(super) type CfbResult<T> = Result<T, String>;
 
@@ -85,6 +88,28 @@ impl CompoundFile {
             .find(|stream| stream.path == path)
             .map(|stream| stream.data.as_slice())
     }
+}
+
+pub(super) fn replace_stream(
+    original: Vec<u8>,
+    stream_path: &str,
+    contents: &[u8],
+    open_error_context: &str,
+    create_error_context: Option<&str>,
+) -> WincentResult<Vec<u8>> {
+    let mut compound = ::cfb::CompoundFile::open(Cursor::new(original))
+        .map_err(|error| WincentError::DestListParse(format!("{open_error_context}: {error}")))?;
+    let mut stream =
+        compound
+            .create_stream(stream_path)
+            .map_err(|error| match create_error_context {
+                Some(context) => WincentError::DestListParse(format!("{context}: {error}")),
+                None => WincentError::Io(error),
+            })?;
+    stream.write_all(contents).map_err(WincentError::Io)?;
+    drop(stream);
+    compound.flush().map_err(WincentError::Io)?;
+    Ok(compound.into_inner().into_inner())
 }
 
 fn object_type(entry: &::cfb::Entry) -> u8 {

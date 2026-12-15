@@ -7,17 +7,13 @@ use std::time::Duration;
 
 use crate::error::WincentError;
 use crate::platform::path::{
-    PathComparisonCache, normalize_path_for_ui_dedupe, normalize_path_lightweight,
-    path_to_shell_string,
+    PathComparisonCache, normalize_path_lightweight, path_to_shell_string,
 };
 use crate::recent_links::{delete_recent_links_by_kind, delete_recent_links_for_targets};
 use crate::{QuickAccess, WincentResult};
 
 use super::add::AddMode;
-use super::parser::{
-    AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListKind,
-    parse_bytes_with_kind,
-};
+use super::parser::{AutomaticDestinations, DestListEntry, DestListKind, parse_bytes_with_kind};
 use super::{DestListItemUpdate, DestListManager};
 
 /// Result returned after an edit session is committed.
@@ -132,7 +128,7 @@ impl DestListEditSession {
 
     /// Returns the staged entries predicted to appear in the Quick Access UI.
     pub fn ui_items(&self) -> WincentResult<Vec<DestListEntry>> {
-        ui_items(self.parsed()?, self.kind)
+        super::manager::ui_entries(self.parsed()?, self.kind == DestListKind::RecentFiles)
     }
 
     /// Adds a Recent file to the staged document.
@@ -489,31 +485,12 @@ fn result_from_parsed(
     parsed: AutomaticDestinations,
 ) -> WincentResult<DestListCommitResult> {
     let items = parsed.cfb_entries().to_vec();
-    let ui_items = ui_items(parsed, kind)?;
+    let ui_items = super::manager::ui_entries(parsed, kind == DestListKind::RecentFiles)?;
     Ok(DestListCommitResult {
         qa_type,
         items,
         ui_items,
     })
-}
-
-fn ui_items(
-    parsed: AutomaticDestinations,
-    kind: DestListKind,
-) -> WincentResult<Vec<DestListEntry>> {
-    let show_hidden_items = crate::visible::explorer_shows_hidden_items()?;
-    let show_super_hidden_items = crate::visible::explorer_shows_super_hidden_items()?;
-    let mut entries = parsed.ui_entries(show_hidden_items, show_super_hidden_items);
-    if kind == DestListKind::RecentFiles {
-        entries.truncate(DEFAULT_RECENT_FILES_RESULT_LIMIT);
-    }
-    deduplicate_paths(&mut entries);
-    Ok(entries)
-}
-
-fn deduplicate_paths(entries: &mut Vec<DestListEntry>) {
-    let mut seen = HashSet::with_capacity(entries.len());
-    entries.retain(|entry| seen.insert(normalize_path_for_ui_dedupe(entry.path())));
 }
 
 #[cfg(test)]
@@ -808,19 +785,8 @@ mod tests {
     }
 
     fn checksum(entry: &[u8]) -> u64 {
-        const POLYNOMIAL: u64 = 0x92c6_4265_d321_39a4;
-        let mut crc = u64::MAX;
-        for (index, byte) in entry[..0x70].iter().copied().enumerate() {
-            crc ^= u64::from(if index < 8 { 0 } else { byte });
-            for _ in 0..8 {
-                crc = if crc & 1 == 0 {
-                    crc >> 1
-                } else {
-                    (crc >> 1) ^ POLYNOMIAL
-                };
-            }
-        }
-        crc
+        crate::destlist::parser::dest_list_entry_checksum(entry)
+            .expect("test entry should have CRC span")
     }
 
     fn write_u32(data: &mut [u8], offset: usize, value: u32) {
