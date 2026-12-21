@@ -298,7 +298,7 @@ impl DestListEditSession {
 
     fn clear_items(&mut self, cleanup: LinkCleanup) -> WincentResult<Vec<DestListEntry>> {
         let removed = self.items()?;
-        let rewritten = super::empty::rewrite_empty(self.staged.clone(), self.kind)?;
+        let rewritten = super::empty::rewrite_empty_bytes(self.staged.clone(), self.kind)?;
         self.dirty |= rewritten != self.staged;
         self.staged = rewritten;
         if cleanup == LinkCleanup::ByKind || self.link_cleanup == LinkCleanup::None {
