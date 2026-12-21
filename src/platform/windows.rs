@@ -14,6 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
+use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::UI::Shell::{FOLDERID_Recent, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
@@ -31,6 +32,44 @@ pub(crate) const FREQUENT_FOLDERS_AUTOMATIC_DESTINATION: &str =
 
 pub(crate) fn os_str_to_wide_null(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Decodes bytes using the active system ANSI code page (`CP_ACP`).
+///
+/// Falls back to lossy UTF-8 when the Windows conversion fails so parsing
+/// malformed Shell Link or legacy text never panics.
+pub(crate) fn decode_system_ansi(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.len() > i32::MAX as usize {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+
+    // SAFETY: `bytes` is a valid slice and passing no output buffer asks for the
+    // required UTF-16 length.
+    let wide_len =
+        unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
+    if wide_len <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+
+    let mut wide = vec![0_u16; wide_len as usize];
+    // SAFETY: `wide` is writable and exactly as long as the length requested
+    // by the preceding call.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    wide.truncate(written as usize);
+    String::from_utf16_lossy(&wide)
 }
 
 /// Windows operating-system version information.

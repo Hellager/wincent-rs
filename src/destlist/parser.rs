@@ -1,3 +1,60 @@
+//! Read-only parser for Explorer `.automaticDestinations-ms` backing files.
+//!
+//! This module consumes a Compound File Binary container through
+//! [`super::cfb`], extracts the `DestList` stream and per-entry numeric Shell
+//! Link streams, and exposes raw metadata plus rule-filtered views through
+//! [`AutomaticDestinations`], [`DestList`], and [`DestListEntry`].
+//!
+//! ## Parse pipeline
+//!
+//! 1. [`parse_file`], [`parse_file_if_exists`], and
+//!    [`parse_bytes_with_kind`] read the CFB container and preserve all
+//!    directory entries and bytes in [`CfbInfo`].
+//! 2. A stream-free CFB without `DestList`, or a zero-length `DestList`
+//!    stream, is represented as uninitialized version `0` with an informational
+//!    diagnostic. Other versions besides `4` and `6` return
+//!    [`WincentError::DestListUnsupportedVersion`].
+//! 3. The 32-byte header and variable-length entries are decoded from the
+//!    logical DestList stream. Truncated tails and trailing bytes produce
+//!    warnings; each entry records its checksum validity and per-entry
+//!    diagnostics.
+//! 4. Entries whose raw path starts with `knownfolder:` or `::` resolve a
+//!    display path from the numeric Shell Link stream (`LinkInfo` local path,
+//!    network path, then `StringData` relative path); the raw path is retained
+//!    when the stream is missing or unusable.
+//!
+//! ## Rule evaluation and UI filtering
+//!
+//! [`AutomaticDestinations::rule_entries`] applies [`DestListRuleSet`] for the
+//! detected [`DestListKind`]: whole-table CRC/score validation, `reserved_78`
+//! filtering, Shell Link stream checks, version/kind-specific Frequent
+//! ordering and slot limits, path deduplication, and optional Jump List
+//! backing-file retention. [`AutomaticDestinations::shell_entries`] applies
+//! the caller-supplied query window. [`AutomaticDestinations::ui_entries`]
+//! adds the Folder Options hidden/protected-item filter from file attributes
+//! serialized in the numeric Shell Link stream; it models the Quick Access UI
+//! and is not an independent Shell query oracle.
+//!
+//! `super::manager` and `super::edit` build user-facing operations on these
+//! types, while `super::validation` applies the table-level acceptance boundary
+//! before rewrites are committed. Defaults reflect the Windows 10 1809 and
+//! 22H2 v4 records plus the limited Windows 11 26100.6584 v6 observations.
+//!
+//! ## Known limitations
+//!
+//! - DestList versions other than `4` and `6` are rejected rather than decoded.
+//! - Slot, access-count, and score defaults are observed heuristics and may
+//!   need a custom [`DestListRuleSet`] on untested Windows builds.
+//! - `CfbDirectoryEntry::start_sector` is always `None` because the `cfb`
+//!   backend exposes logical streams rather than allocator sector ids.
+//! - Shell Link path resolution reads `LinkInfo` and `StringData` only;
+//!   `LinkTargetIDList` is skipped and relative paths are returned as stored
+//!   rather than joined to a directory. SPS payload bytes are skipped, not
+//!   interpreted.
+//! - Hostname decoding is heuristic: NUL-padded single-byte text decoded with
+//!   the system ANSI code page is preferred, with a limited UTF-16 fallback for
+//!   empty or UTF-16-patterned fields.
+
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs;
@@ -6,7 +63,9 @@ use std::path::{Path, PathBuf};
 use crate::WincentResult;
 use crate::error::WincentError;
 use crate::platform::path::{PathComparisonCache, normalize_path_for_ui_dedupe};
-use crate::platform::windows::{AUTOMATIC_DESTINATIONS_DIR, get_windows_recent_folder};
+use crate::platform::windows::{
+    AUTOMATIC_DESTINATIONS_DIR, decode_system_ansi, get_windows_recent_folder,
+};
 pub(crate) use crate::platform::windows::{
     FREQUENT_FOLDERS_AUTOMATIC_DESTINATION as FREQUENT_FOLDERS_APPID,
     RECENT_FILES_AUTOMATIC_DESTINATION as RECENT_FILES_APPID,
@@ -34,14 +93,38 @@ pub const DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS: i32 = 4;
 /// returned by Explorer on Windows 10 1809 and 22H2.
 pub const FREQUENT_FOLDERS_MIN_ACCESS_COUNT: u32 = 3;
 
+const DEST_LIST_HEADER_LEN: usize = 0x20;
+const HEADER_VERSION_OFFSET: usize = 0x00;
+const HEADER_ENTRY_COUNT_OFFSET: usize = 0x04;
+const HEADER_PINNED_COUNT_OFFSET: usize = 0x08;
+const HEADER_COUNTER_OFFSET: usize = 0x0c;
+const HEADER_LAST_ENTRY_ID_OFFSET: usize = 0x10;
+const HEADER_ACTION_COUNT_OFFSET: usize = 0x18;
+
+const SHELL_LINK_HEADER_LEN: usize = 0x4c;
+const SHELL_LINK_HEADER_FLAGS_OFFSET: usize = 0x14;
 const SHELL_LINK_FILE_ATTRIBUTES_OFFSET: usize = 0x18;
+const SHELL_LINK_CLSID: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const LINK_FLAG_HAS_ID_LIST: u32 = 0x1;
+const LINK_FLAG_HAS_LINK_INFO: u32 = 0x2;
+const LINK_FLAG_HAS_NAME: u32 = 0x4;
+const LINK_FLAG_HAS_RELATIVE_PATH: u32 = 0x8;
+const LINK_FLAG_HAS_WORKING_DIR: u32 = 0x10;
+const LINK_FLAG_HAS_ARGUMENTS: u32 = 0x20;
+const LINK_FLAG_HAS_ICON_LOCATION: u32 = 0x40;
+const LINK_FLAG_IS_UNICODE: u32 = 0x80;
+const LINK_FLAG_FORCE_NO_LINK_INFO: u32 = 0x0000_0200;
+const LINK_INFO_VOLUME_ID_AND_LOCAL_BASE_PATH: u32 = 0x0000_0001;
+const LINK_INFO_COMMON_NETWORK_RELATIVE_LINK_AND_PATH_SUFFIX: u32 = 0x0000_0002;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
 
 /// Configuration for custom CAutoList-style rule evaluation.
 ///
 /// The crate ships one default configuration per list kind; use
-/// \`DestListRuleSet::for_kind\` to obtain it. The defaults encode the rules
+/// [`DestListRuleSet::for_kind`] to obtain it. The defaults encode the rules
 /// observed on Windows 10 1809 and 22H2 so a future Windows version that
 /// changes one of these behaviors only needs a new default configuration, not
 /// a code change.
@@ -51,9 +134,9 @@ pub struct DestListRuleSet {
     /// checksum empties the whole result, matching the observed system
     /// behavior.
     pub require_all_checksums_valid: bool,
-    /// Requires \`score >= 0.0\` for every entry; ordinary negative values,
-    /// \`-Infinity\`, and \`NaN\` invalidate the whole result while \`-0.0\` and
-    /// \`+Infinity\` remain valid, matching the observed system behavior.
+    /// Requires `score >= 0.0` for every entry; ordinary negative values,
+    /// `-Infinity`, and `NaN` invalidate the whole result while `-0.0` and
+    /// `+Infinity` remain valid, matching the observed system behavior.
     pub require_non_negative_scores: bool,
     /// Drops ordinary candidates whose reserved field at offset `0x78` is
     /// nonzero. Observed Windows 10 v4 pinned Frequent entries bypass this
@@ -66,13 +149,28 @@ pub struct DestListRuleSet {
     pub dedupe_windows_paths: bool,
     /// Keeps the best Jump List backing file as a Recent Files candidate.
     pub keep_jump_list_backing_file: bool,
-    /// Minimum \`count\` for an unpinned Frequent Folders entry.
+    /// Minimum `count` for an unpinned Frequent Folders entry.
     pub frequent_min_access_count: u32,
+    /// Prefers unpinned Frequent Folders candidates with a nonzero score when
+    /// filling the available normal slots.
+    ///
+    /// Positive-score candidates fill up to `frequent_normal_slots` first; if
+    /// slots remain, zero-score candidates fill them in rank order. When
+    /// enough positive-score candidates exist, zero-score candidates are
+    /// excluded. Observed on Windows 10 1809 and 22H2 (including VM probes with
+    /// both filled and unfilled slots). Pinned entries bypass this preference.
+    pub frequent_prefer_nonzero_score: bool,
     /// Maximum number of unpinned Frequent Folders entries returned before
     /// pinned entries are prepended.
+    ///
+    /// v4 truncates the sorted candidate list to this many entries; v6 requires
+    /// a nonnegative rank below this threshold.
     pub frequent_normal_slots: i32,
-    /// Sorts Frequent Folders candidates by \`rank\` ascending, then
-    /// newest interaction first, then highest entry number first.
+    /// Sorts Frequent Folders candidates by `rank` ascending.
+    ///
+    /// v4 additionally breaks rank ties by newest interaction first, then
+    /// highest entry number first. v6 observed direct-write order uses rank
+    /// ascending only.
     pub frequent_sort_by_rank: bool,
 }
 
@@ -80,9 +178,10 @@ impl DestListRuleSet {
     /// Returns the default configuration for the given list kind.
     ///
     /// Recent Files and Frequent Folders use different rules despite sharing
-    /// the same persisted v4/v6 entry layout. \`Unknown\` falls back to Recent
-    /// Files rules unless pinned entries are present, matching the observed
-    /// Explorer heuristic.
+    /// the same persisted v4/v6 entry layout. `Unknown` receives the Recent
+    /// Files configuration; `apply_rule_set` still selects Frequent rules
+    /// when pinned entries are present, matching the observed Explorer
+    /// heuristic.
     #[must_use]
     pub fn for_kind(kind: DestListKind) -> Self {
         match kind {
@@ -102,6 +201,7 @@ impl DestListRuleSet {
             dedupe_windows_paths: true,
             keep_jump_list_backing_file: true,
             frequent_min_access_count: FREQUENT_FOLDERS_MIN_ACCESS_COUNT,
+            frequent_prefer_nonzero_score: true,
             frequent_normal_slots: DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS,
             frequent_sort_by_rank: true,
         }
@@ -118,6 +218,7 @@ impl DestListRuleSet {
             dedupe_windows_paths: true,
             keep_jump_list_backing_file: false,
             frequent_min_access_count: FREQUENT_FOLDERS_MIN_ACCESS_COUNT,
+            frequent_prefer_nonzero_score: true,
             frequent_normal_slots: DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS,
             frequent_sort_by_rank: true,
         }
@@ -209,9 +310,9 @@ impl AutomaticDestinations {
     /// Returns stream-backed entries that satisfy the list's visibility rules.
     ///
     /// This method uses the list kind captured while parsing and drops entries
-    /// whose expected numeric Shell Link stream is absent or empty. It does not
-    /// apply a caller result limit; use [`AutomaticDestinations::shell_entries`]
-    /// for a Shell-query-shaped result.
+    /// whose expected numeric Shell Link stream is absent or does not have a
+    /// valid Shell Link header. It does not apply a caller result limit; use
+    /// [`AutomaticDestinations::shell_entries`] for a Shell-query-shaped result.
     #[must_use]
     pub fn visible_entries(&self) -> Vec<DestListEntry> {
         self.rule_entries()
@@ -386,7 +487,10 @@ impl CfbInfo {
         &self.streams
     }
 
-    /// Finds a stream by its entry name using CFB's case-insensitive naming.
+    /// Finds a stream by its entry name using ASCII case-insensitive matching.
+    ///
+    /// This covers Explorer's `DestList`, `DestListPropertyStore`, and
+    /// hexadecimal numeric Shell Link stream names.
     #[must_use]
     pub fn stream(&self, name: &str) -> Option<&CfbStream> {
         self.streams
@@ -411,8 +515,11 @@ pub struct CfbDirectoryEntry {
     pub(crate) path: PathBuf,
     /// Raw CFB object type.
     pub(crate) object_type: u8,
-    /// First regular-sector id, or first mini-sector id when the stream is
-    /// smaller than [`CfbInfo::mini_cutoff_size`].
+    /// Allocator start sector when exposed by the CFB backend.
+    ///
+    /// The current `cfb` backend exposes logical streams rather than physical
+    /// sector chains, so this value is always `None`. DestList entry offsets
+    /// are likewise logical stream offsets, not physical file offsets.
     pub(crate) start_sector: Option<u32>,
     /// Stream size in bytes.
     pub(crate) stream_size: u64,
@@ -437,8 +544,11 @@ impl CfbDirectoryEntry {
         self.object_type
     }
 
-    /// First regular-sector id, or first mini-sector id when the stream is
-    /// smaller than [`CfbInfo::mini_cutoff_size`].
+    /// Allocator start sector when exposed by the CFB backend.
+    ///
+    /// The current `cfb` backend exposes logical streams rather than physical
+    /// sector chains, so this value is always `None`. DestList entry offsets
+    /// are likewise logical stream offsets, not physical file offsets.
     #[must_use]
     pub fn start_sector(&self) -> Option<u32> {
         self.start_sector
@@ -600,14 +710,12 @@ pub struct DestList {
     pub(crate) last_entry_id: u64,
     /// Low 32 bits of [`DestList::last_entry_id`].
     pub(crate) last_entry_number: u32,
-    /// Raw field stored at header offset `0x18`.
+    /// Raw 64-bit field stored at header offset `0x18`.
     ///
     /// Its exact meaning is not confirmed. Observed v4 files advanced it by
     /// two for one add operation and left it unchanged for a Shell/COM logical
     /// remove operation. A Windows 11 v6 revisit advanced it by one.
     pub(crate) add_delete_action_count: u64,
-    /// Reserved header field at offset `0x1c`.
-    pub(crate) header_reserved_1c: u32,
     /// Parsed DestList entries, including hidden or dangling entries that
     /// Explorer may omit from a query.
     pub(crate) entries: Vec<DestListEntry>,
@@ -679,7 +787,7 @@ impl DestList {
         self.last_entry_number
     }
 
-    /// Raw field stored at header offset `0x18`.
+    /// Raw 64-bit field stored at header offset `0x18`.
     ///
     /// Its exact meaning is not confirmed. Observed v4 files advanced it by
     /// two for one add operation and left it unchanged for a Shell/COM logical
@@ -687,14 +795,6 @@ impl DestList {
     #[must_use]
     pub fn add_delete_action_count(&self) -> u64 {
         self.add_delete_action_count
-    }
-
-    /// Reserved header field at offset `0x1c`.
-    ///
-    /// It was zero in the tested Windows 10 v4 and Windows 11 v6 samples.
-    #[must_use]
-    pub fn header_reserved_1c(&self) -> u32 {
-        self.header_reserved_1c
     }
 
     /// Parsed DestList entries, including hidden or dangling entries that
@@ -944,20 +1044,23 @@ impl DestListEntry {
     /// Access count reported by the DestList entry.
     ///
     /// In observed Windows 10 v4 Recent Files, `0` does not hide an entry by
-    /// itself (`RECENT_FIELD_MODIFICATION_1809_20261014_CN.md` §7). It is a
-    /// candidate-ranking input, not a Recent Files visibility gate; a missing
-    /// stream, path deduplication, or a caller limit can still prevent Explorer
-    /// from returning the entry. Frequent Folders is different: an unpinned
-    /// entry needs at least [`FREQUENT_FOLDERS_MIN_ACCESS_COUNT`].
+    /// itself. It is a candidate-ranking input, not a Recent Files visibility
+    /// gate; a missing stream, path deduplication, or a caller limit can still
+    /// prevent Explorer from returning the entry. Frequent Folders is
+    /// different: an unpinned entry needs at least
+    /// [`FREQUENT_FOLDERS_MIN_ACCESS_COUNT`] and a nonzero score.
     #[must_use]
     pub fn count(&self) -> u32 {
         self.count
     }
 
-    /// Explorer score value reported by the DestList entry. Frequent Folders
-    /// may recompute this value for every entry after one folder is accessed.
-    /// It is not an independent Recent Files visibility indicator: entries
-    /// directly hidden in experiments remained excluded with a positive score.
+    /// Explorer score value reported by the DestList entry.
+    ///
+    /// Frequent Folders may recompute this value for every entry after one
+    /// folder is accessed. A negative score, negative infinity, or `NaN`
+    /// invalidates the whole table in observed v4 queries, while `+Infinity` is
+    /// accepted. For Recent Files a nonnegative score is not an independent
+    /// visibility indicator; for unpinned Frequent Folders, `0.0` is filtered.
     #[must_use]
     pub fn score(&self) -> f32 {
         self.score
@@ -1136,7 +1239,7 @@ fn frequent_folder_entries_v6(
         .iter()
         .filter(|entry| {
             entry.pin_order.is_none()
-                && entry_is_v4_visible(entry, rules)
+                && entry_passes_reserved_78_filter(entry, rules)
                 && entry.count >= rules.frequent_min_access_count
                 && entry.rank >= 0
                 && entry.rank < rules.frequent_normal_slots
@@ -1152,9 +1255,43 @@ fn frequent_folder_entries_v6(
     if rules.dedupe_windows_paths {
         normal.retain(|entry| used_paths.insert(normalize_path_for_ui_dedupe(&entry.path)));
     }
+    let normal_slot_limit = usize::try_from(rules.frequent_normal_slots).unwrap_or_default();
+    let normal = select_frequent_normal_candidates(normal, rules, normal_slot_limit);
 
     pinned.extend(normal);
     pinned
+}
+
+/// Applies the observed positive-score-first slot allocation for unpinned
+/// Frequent Folders candidates while preserving their incoming order.
+fn select_frequent_normal_candidates(
+    candidates: Vec<DestListEntry>,
+    rules: &DestListRuleSet,
+    slot_limit: usize,
+) -> Vec<DestListEntry> {
+    if !rules.frequent_prefer_nonzero_score {
+        return candidates.into_iter().take(slot_limit).collect();
+    }
+    let positive_count = candidates.iter().filter(|entry| entry.score != 0.0).count();
+    let zero_slots = slot_limit.saturating_sub(positive_count.min(slot_limit));
+    let mut positive_taken = 0_usize;
+    let mut zero_taken = 0_usize;
+    let mut selected = Vec::with_capacity(slot_limit.min(candidates.len()));
+    for entry in candidates {
+        if selected.len() >= slot_limit {
+            break;
+        }
+        if entry.score != 0.0 {
+            if positive_taken < slot_limit {
+                positive_taken += 1;
+                selected.push(entry);
+            }
+        } else if zero_taken < zero_slots {
+            zero_taken += 1;
+            selected.push(entry);
+        }
+    }
+    selected
 }
 
 fn apply_rule_set(
@@ -1182,26 +1319,26 @@ fn apply_rule_set(
     let entries = &dest_list.entries;
     if dest_list.version == 6 {
         return match kind {
-            DestListKind::RecentFiles => recent_file_entries_v4(entries, rules),
+            DestListKind::RecentFiles => recent_file_entries(entries, rules),
             DestListKind::FrequentFolders => frequent_folder_entries_v6(entries, rules),
             DestListKind::Unknown => {
                 if entries.iter().any(|entry| entry.pin_order.is_some()) {
                     frequent_folder_entries_v6(entries, rules)
                 } else {
-                    recent_file_entries_v4(entries, rules)
+                    recent_file_entries(entries, rules)
                 }
             }
         };
     }
 
     match kind {
-        DestListKind::RecentFiles => recent_file_entries_v4(entries, rules),
+        DestListKind::RecentFiles => recent_file_entries(entries, rules),
         DestListKind::FrequentFolders => frequent_folder_entries_v4(entries, rules),
         DestListKind::Unknown => {
             if entries.iter().any(|entry| entry.pin_order.is_some()) {
                 frequent_folder_entries_v4(entries, rules)
             } else {
-                recent_file_entries_v4(entries, rules)
+                recent_file_entries(entries, rules)
             }
         }
     }
@@ -1227,7 +1364,7 @@ fn frequent_folder_entries_v4(
         .iter()
         .filter(|entry| {
             entry.pin_order.is_none()
-                && entry_is_v4_visible(entry, rules)
+                && entry_passes_reserved_78_filter(entry, rules)
                 && entry.count >= rules.frequent_min_access_count
                 && entry.rank >= 0
         })
@@ -1246,22 +1383,20 @@ fn frequent_folder_entries_v4(
             .retain(|entry| used_paths.insert(normalize_path_for_ui_dedupe(&entry.path)));
     }
     let normal_slot_limit = usize::try_from(rules.frequent_normal_slots).unwrap_or_default();
-    frequent_candidates.truncate(normal_slot_limit);
+    let frequent_candidates =
+        select_frequent_normal_candidates(frequent_candidates, rules, normal_slot_limit);
 
     pinned.extend(frequent_candidates);
     pinned
 }
 
-fn recent_file_entries_v4(
-    entries: &[DestListEntry],
-    rules: &DestListRuleSet,
-) -> Vec<DestListEntry> {
+fn recent_file_entries(entries: &[DestListEntry], rules: &DestListRuleSet) -> Vec<DestListEntry> {
     let mut visible = Vec::new();
     let mut used_paths = HashSet::new();
     let mut jump_list_backing_files = Vec::new();
 
     for entry in entries {
-        if !entry_is_v4_visible(entry, rules) {
+        if !entry_passes_reserved_78_filter(entry, rules) {
             continue;
         }
 
@@ -1291,7 +1426,7 @@ fn recent_file_entries_v4(
     visible
 }
 
-fn entry_is_v4_visible(entry: &DestListEntry, rules: &DestListRuleSet) -> bool {
+fn entry_passes_reserved_78_filter(entry: &DestListEntry, rules: &DestListRuleSet) -> bool {
     !rules.hide_entries_with_reserved_78 || entry.hide.unwrap_or(0) == 0
 }
 
@@ -1331,9 +1466,8 @@ pub(crate) fn frequent_folders_dest_path() -> WincentResult<PathBuf> {
 /// Returns [`WincentError::Io`] if the file cannot be read,
 /// [`WincentError::DestListParse`] if the Compound File Binary container or
 /// DestList stream is malformed, or
-/// [`WincentError::DestListUnsupportedVersion`] if Explorer uses a DestList
-/// format version this crate does not yet support.
-///
+/// Returns [`WincentError::DestListUnsupportedVersion`] if Explorer uses a
+/// DestList format version this crate does not yet support.
 pub(crate) fn parse_file(path: impl AsRef<Path>) -> WincentResult<AutomaticDestinations> {
     let path = path.as_ref();
     let data = fs::read(path).map_err(WincentError::Io)?;
@@ -1372,7 +1506,10 @@ fn parse_bytes(data: Vec<u8>) -> WincentResult<AutomaticDestinations> {
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`parse_bytes`].
+/// Returns [`WincentError::DestListParse`] if the bytes are not a supported CFB
+/// container with a readable DestList stream, or
+/// [`WincentError::DestListUnsupportedVersion`] if the DestList version is not
+/// supported.
 pub(crate) fn parse_bytes_with_kind(
     data: Vec<u8>,
     kind: DestListKind,
@@ -1387,12 +1524,12 @@ pub(crate) fn parse_bytes_with_kind(
         directory_entries: cfb
             .directory
             .iter()
-            .map(|e| CfbDirectoryEntry {
-                name: e.name.clone(),
-                path: e.path.clone(),
-                object_type: e.object_type,
-                start_sector: e.start_sector,
-                stream_size: e.stream_size,
+            .map(|entry| CfbDirectoryEntry {
+                name: entry.name.clone(),
+                path: entry.path.clone(),
+                object_type: entry.object_type,
+                start_sector: entry.start_sector,
+                stream_size: entry.stream_size,
             })
             .collect(),
         streams: cfb
@@ -1447,7 +1584,6 @@ fn parse_dest_list(cfb: &CompoundFile) -> WincentResult<DestList> {
             last_entry_id: 0,
             last_entry_number: 0,
             add_delete_action_count: 0,
-            header_reserved_1c: 0,
             entries: Vec::new(),
             diagnostics: vec![Diagnostic::info(
                 "destlist",
@@ -1456,28 +1592,32 @@ fn parse_dest_list(cfb: &CompoundFile) -> WincentResult<DestList> {
         });
     }
 
-    if dest_list.len() < 32 {
+    if dest_list.len() < DEST_LIST_HEADER_LEN {
         return Err(WincentError::DestListParse(format!(
             "DestList stream is too small: {} bytes",
             dest_list.len()
         )));
     }
 
-    let version = read_u32(dest_list, 0).map_err(WincentError::DestListParse)?;
+    let version =
+        read_u32(dest_list, HEADER_VERSION_OFFSET).map_err(WincentError::DestListParse)?;
     if !matches!(version, 4 | 6) {
         return Err(WincentError::DestListUnsupportedVersion(version));
     }
 
-    let entry_count = read_u32(dest_list, 4).map_err(WincentError::DestListParse)? as usize;
-    let pinned_entry_count = read_u32(dest_list, 8).map_err(WincentError::DestListParse)?;
-    let header_counter_raw = read_u32(dest_list, 0x0c).map_err(WincentError::DestListParse)?;
+    let entry_count = read_u32(dest_list, HEADER_ENTRY_COUNT_OFFSET)
+        .map_err(WincentError::DestListParse)? as usize;
+    let pinned_entry_count =
+        read_u32(dest_list, HEADER_PINNED_COUNT_OFFSET).map_err(WincentError::DestListParse)?;
+    let header_counter_raw =
+        read_u32(dest_list, HEADER_COUNTER_OFFSET).map_err(WincentError::DestListParse)?;
     let header_counter_f32 = f32::from_bits(header_counter_raw);
-    let last_entry_id = read_u64(dest_list, 0x10).map_err(WincentError::DestListParse)?;
+    let last_entry_id =
+        read_u64(dest_list, HEADER_LAST_ENTRY_ID_OFFSET).map_err(WincentError::DestListParse)?;
     let last_entry_number = last_entry_id as u32;
     let add_delete_action_count =
-        u64::from(read_u32(dest_list, 0x18).map_err(WincentError::DestListParse)?);
-    let header_reserved_1c = read_u32(dest_list, 0x1c).map_err(WincentError::DestListParse)?;
-    let mut offset = 32usize;
+        read_u64(dest_list, HEADER_ACTION_COUNT_OFFSET).map_err(WincentError::DestListParse)?;
+    let mut offset = DEST_LIST_HEADER_LEN;
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
 
@@ -1526,7 +1666,6 @@ fn parse_dest_list(cfb: &CompoundFile) -> WincentResult<DestList> {
         last_entry_id,
         last_entry_number,
         add_delete_action_count,
-        header_reserved_1c,
         entries,
         diagnostics,
     })
@@ -1719,7 +1858,7 @@ fn resolve_path(cfb: &CompoundFile, stream_name: &str, raw_path: &str) -> Resolv
     let mut path_sources = vec![PathSource::new("destlist.raw_path", raw_path)];
     let mut warnings = Vec::new();
 
-    let needs_link_resolution = starts_with_knownfolder(raw_path) || raw_path.starts_with("::");
+    let needs_link_resolution = starts_with_known_folder(raw_path) || raw_path.starts_with("::");
     if !needs_link_resolution {
         return ResolvedPath {
             best_path: raw_path.to_string(),
@@ -1777,7 +1916,7 @@ fn resolve_path(cfb: &CompoundFile, stream_name: &str, raw_path: &str) -> Resolv
     }
 }
 
-pub(crate) fn starts_with_knownfolder(raw_path: &str) -> bool {
+pub(crate) fn starts_with_known_folder(raw_path: &str) -> bool {
     raw_path
         .get(..raw_path.len().min("knownfolder:".len()))
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("knownfolder:"))
@@ -1795,10 +1934,10 @@ fn parse_shell_link_summary(data: &[u8]) -> Option<ShellLinkSummary> {
     }
 
     let mut warnings = Vec::new();
-    let flags = read_u32(data, 0x14).ok()?;
-    let mut offset = 0x4cusize;
+    let flags = read_u32(data, SHELL_LINK_HEADER_FLAGS_OFFSET).ok()?;
+    let mut offset = SHELL_LINK_HEADER_LEN;
 
-    if flags & 0x1 != 0 {
+    if flags & LINK_FLAG_HAS_ID_LIST != 0 {
         match read_u16(data, offset) {
             Ok(id_list_size) => {
                 let next = offset.checked_add(2)?.checked_add(id_list_size as usize)?;
@@ -1807,7 +1946,6 @@ fn parse_shell_link_summary(data: &[u8]) -> Option<ShellLinkSummary> {
                         "lnk.idlist",
                         "IDList extends past stream end",
                     ));
-                    offset = data.len();
                 } else {
                     offset = next;
                 }
@@ -1817,14 +1955,13 @@ fn parse_shell_link_summary(data: &[u8]) -> Option<ShellLinkSummary> {
                     "lnk.idlist",
                     format!("failed to read IDList size: {error}"),
                 ));
-                offset = data.len();
             }
         }
     }
 
     let mut local_path = None;
     let mut network_path = None;
-    if flags & 0x2 != 0 {
+    if flags & LINK_FLAG_HAS_LINK_INFO != 0 && flags & LINK_FLAG_FORCE_NO_LINK_INFO == 0 {
         if offset.checked_add(28).is_some_and(|end| end <= data.len()) {
             if let Some(info) = parse_link_info(data, offset) {
                 local_path = info.local_path;
@@ -1835,34 +1972,38 @@ fn parse_shell_link_summary(data: &[u8]) -> Option<ShellLinkSummary> {
                     "lnk.linkinfo",
                     "failed to parse LinkInfo",
                 ));
+                // The LinkInfo size is unusable, so the following StringData
+                // boundary cannot be located reliably.
+                offset = data.len();
             }
         } else {
             warnings.push(Diagnostic::warning(
                 "lnk.linkinfo",
                 "LinkInfo header extends past stream end",
             ));
+            offset = data.len();
         }
     }
 
     let mut relative_path = None;
-    if flags & 0x4 != 0 {
+    if flags & LINK_FLAG_HAS_NAME != 0 {
         let (_, next) = read_lnk_string(data, offset, flags);
         offset = next;
     }
-    if flags & 0x8 != 0 {
+    if flags & LINK_FLAG_HAS_RELATIVE_PATH != 0 {
         let (value, next) = read_lnk_string(data, offset, flags);
         relative_path = value;
         offset = next;
     }
-    if flags & 0x10 != 0 {
+    if flags & LINK_FLAG_HAS_WORKING_DIR != 0 {
         let (_, next) = read_lnk_string(data, offset, flags);
         offset = next;
     }
-    if flags & 0x20 != 0 {
+    if flags & LINK_FLAG_HAS_ARGUMENTS != 0 {
         let (_, next) = read_lnk_string(data, offset, flags);
         offset = next;
     }
-    if flags & 0x40 != 0 {
+    if flags & LINK_FLAG_HAS_ICON_LOCATION != 0 {
         let (_, _next) = read_lnk_string(data, offset, flags);
     }
 
@@ -1875,13 +2016,9 @@ fn parse_shell_link_summary(data: &[u8]) -> Option<ShellLinkSummary> {
 }
 
 fn looks_like_lnk_stream(data: &[u8]) -> bool {
-    data.len() >= 0x4c
-        && read_u32(data, 0).ok() == Some(0x4c)
-        && data.get(4..20)
-            == Some(&[
-                0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x46,
-            ])
+    data.len() >= SHELL_LINK_HEADER_LEN
+        && read_u32(data, 0).ok() == Some(SHELL_LINK_HEADER_LEN as u32)
+        && data.get(4..20) == Some(SHELL_LINK_CLSID.as_slice())
 }
 
 fn shell_link_file_attributes(data: &[u8]) -> Option<u32> {
@@ -1895,7 +2032,11 @@ fn parse_link_info(data: &[u8], link_info_start: usize) -> Option<LinkInfoSummar
     let link_info_size = read_u32(data, link_info_start).ok()? as usize;
     let link_info_header_size = read_u32(data, link_info_start + 4).ok()? as usize;
     let link_info_end = link_info_start.checked_add(link_info_size)?;
-    if link_info_size < 28 || link_info_end > data.len() {
+    if link_info_size < 28
+        || link_info_header_size < 28
+        || link_info_header_size > link_info_size
+        || link_info_end > data.len()
+    {
         return None;
     }
 
@@ -1903,28 +2044,30 @@ fn parse_link_info(data: &[u8], link_info_start: usize) -> Option<LinkInfoSummar
     let local_base_offset = read_u32(data, link_info_start + 16).ok()? as usize;
     let network_offset = read_u32(data, link_info_start + 20).ok()? as usize;
     let common_suffix_offset = read_u32(data, link_info_start + 24).ok()? as usize;
-    let local_base_unicode_offset =
-        if link_info_header_size >= 0x24 && link_info_start.checked_add(32)? <= data.len() {
-            read_u32(data, link_info_start + 28).ok()? as usize
-        } else {
-            0
-        };
-    let common_suffix_unicode_offset =
-        if link_info_header_size >= 0x24 && link_info_start.checked_add(36)? <= data.len() {
-            read_u32(data, link_info_start + 32).ok()? as usize
-        } else {
-            0
-        };
+    let local_base_unicode_offset = if link_info_header_size >= 0x24 {
+        read_u32(data, link_info_start + 28).ok()? as usize
+    } else {
+        0
+    };
+    let common_suffix_unicode_offset = if link_info_header_size >= 0x24 {
+        read_u32(data, link_info_start + 32).ok()? as usize
+    } else {
+        0
+    };
 
-    let base = read_utf16_z_string_in_link_info(
-        data,
-        link_info_start,
-        link_info_size,
-        local_base_unicode_offset,
-    )
-    .or_else(|| {
-        read_c_string_in_link_info(data, link_info_start, link_info_size, local_base_offset)
-    });
+    let base = if link_info_flags & LINK_INFO_VOLUME_ID_AND_LOCAL_BASE_PATH != 0 {
+        read_utf16_z_string_in_link_info(
+            data,
+            link_info_start,
+            link_info_size,
+            local_base_unicode_offset,
+        )
+        .or_else(|| {
+            read_c_string_in_link_info(data, link_info_start, link_info_size, local_base_offset)
+        })
+    } else {
+        None
+    };
     let suffix = read_utf16_z_string_in_link_info(
         data,
         link_info_start,
@@ -1934,7 +2077,7 @@ fn parse_link_info(data: &[u8], link_info_start: usize) -> Option<LinkInfoSummar
     .or_else(|| {
         read_c_string_in_link_info(data, link_info_start, link_info_size, common_suffix_offset)
     });
-    let network = if link_info_flags & 0x2 != 0 {
+    let network = if link_info_flags & LINK_INFO_COMMON_NETWORK_RELATIVE_LINK_AND_PATH_SUFFIX != 0 {
         parse_common_network_relative_link(data, link_info_start, link_info_size, network_offset)
     } else {
         None
@@ -1970,17 +2113,18 @@ fn parse_common_network_relative_link(
     link_info_size: usize,
     relative_offset: usize,
 ) -> Option<NetworkLinkSummary> {
-    if relative_offset == 0 || relative_offset + 20 > link_info_size {
+    let minimum_size = relative_offset.checked_add(20)?;
+    if relative_offset == 0 || minimum_size > link_info_size {
         return None;
     }
     let start = link_info_start.checked_add(relative_offset)?;
     let size = read_u32(data, start).ok()? as usize;
-    if size < 20 || relative_offset + size > link_info_size {
+    if size < 20 || relative_offset.checked_add(size)? > link_info_size {
         return None;
     }
 
     let net_name_offset = read_u32(data, start + 8).ok()? as usize;
-    let net_name_unicode_offset = if size >= 24 {
+    let net_name_unicode_offset = if net_name_offset > 0x14 && size >= 24 {
         read_u32(data, start + 20).unwrap_or_default() as usize
     } else {
         0
@@ -2020,10 +2164,10 @@ fn read_utf16_z_string_in_link_info(
 }
 
 fn join_windows_path(base: &str, suffix: &str) -> String {
-    if looks_like_windows_path(suffix) {
+    if looks_like_windows_path(suffix) || looks_like_unc_path(suffix) {
         return suffix.to_string();
     }
-    if base.ends_with('\\') || suffix.is_empty() {
+    if base.ends_with('\\') || base.ends_with('/') || suffix.is_empty() {
         format!("{base}{suffix}")
     } else {
         format!("{base}\\{suffix}")
@@ -2040,28 +2184,37 @@ fn looks_like_unc_path(value: &str) -> bool {
 }
 
 fn read_lnk_string(data: &[u8], offset: usize, flags: u32) -> (Option<String>, usize) {
-    if offset + 2 > data.len() {
-        return (None, data.len());
-    }
-    let chars =
-        u16::from_le_bytes(data[offset..offset + 2].try_into().expect("2-byte chunk")) as usize;
-    let string_start = offset + 2;
-    if flags & 0x80 != 0 {
-        let string_end = string_start.saturating_add(chars.saturating_mul(2));
+    let Some(length_end) = offset.checked_add(2) else {
+        return (None, offset);
+    };
+    let Some(length_bytes) = data.get(offset..length_end) else {
+        return (None, offset);
+    };
+    let chars = u16::from_le_bytes(length_bytes.try_into().expect("2-byte chunk")) as usize;
+    let string_start = length_end;
+    if flags & LINK_FLAG_IS_UNICODE != 0 {
+        let Some(string_end) = chars
+            .checked_mul(2)
+            .and_then(|length| string_start.checked_add(length))
+        else {
+            return (None, string_start);
+        };
         if string_end > data.len() {
-            return (None, data.len());
+            return (None, string_start);
         }
         (
             Some(decode_utf16_lossy(&data[string_start..string_end])),
             string_end,
         )
     } else {
-        let string_end = string_start.saturating_add(chars);
+        let Some(string_end) = string_start.checked_add(chars) else {
+            return (None, string_start);
+        };
         if string_end > data.len() {
-            return (None, data.len());
+            return (None, string_start);
         }
         (
-            Some(String::from_utf8_lossy(&data[string_start..string_end]).to_string()),
+            Some(decode_system_ansi(&data[string_start..string_end])),
             string_end,
         )
     }
@@ -2072,7 +2225,7 @@ fn read_c_string(data: &[u8], offset: usize) -> Option<String> {
         return None;
     }
     let end = data[offset..].iter().position(|byte| *byte == 0)? + offset;
-    Some(String::from_utf8_lossy(&data[offset..end]).to_string())
+    Some(decode_system_ansi(&data[offset..end]))
 }
 
 fn read_utf16_z_string(data: &[u8], offset: usize) -> Option<String> {
@@ -2096,20 +2249,41 @@ fn read_utf16_z_string(data: &[u8], offset: usize) -> Option<String> {
 }
 
 fn decode_hostname(bytes: &[u8]) -> String {
-    let ascii = decode_ascii_nul_padded(bytes);
-    if !ascii.is_empty() {
-        ascii
+    if looks_like_utf16_ascii_hostname(bytes) {
+        return decode_utf16_lossy(bytes).trim_end_matches('\0').to_string();
+    }
+    let single_byte = decode_single_byte_nul_padded(bytes);
+    if !single_byte.is_empty() {
+        single_byte
     } else {
         decode_utf16_lossy(bytes).trim_end_matches('\0').to_string()
     }
 }
 
-fn decode_ascii_nul_padded(bytes: &[u8]) -> String {
+fn looks_like_utf16_ascii_hostname(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes.len() % 2 != 0 {
+        return false;
+    }
+    let mut saw_character = false;
+    for pair in bytes.chunks_exact(2) {
+        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+        if unit == 0 {
+            return saw_character;
+        }
+        if unit > 0x7f {
+            return false;
+        }
+        saw_character = true;
+    }
+    false
+}
+
+fn decode_single_byte_nul_padded(bytes: &[u8]) -> String {
     let end = bytes
         .iter()
         .position(|byte| *byte == 0)
         .unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+    decode_system_ansi(&bytes[..end]).trim().to_string()
 }
 
 fn format_guid_from_le_bytes(bytes: &[u8]) -> String {
@@ -2214,8 +2388,7 @@ mod tests {
         assert_eq!(dest.header_counter_f32(), 1.5);
         assert_eq!(dest.last_entry_id(), 0x0000_0001_0000_002a);
         assert_eq!(dest.last_entry_number(), 42);
-        assert_eq!(dest.add_delete_action_count(), 0x64);
-        assert_eq!(dest.header_reserved_1c(), 2);
+        assert_eq!(dest.add_delete_action_count(), 0x0000_0002_0000_0064);
 
         let entry = &dest.entries()[0];
         assert_eq!(entry.entry_id(), 0x0000_0063_0000_002a);
@@ -2247,6 +2420,30 @@ mod tests {
             parsed.dest_list().diagnostics()[0].severity(),
             DiagnosticSeverity::Info
         );
+    }
+
+    #[test]
+    fn parse_bytes_accepts_stream_free_cfb_as_uninitialized() -> WincentResult<()> {
+        let mut compound =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))
+                .map_err(WincentError::Io)?;
+        compound.flush().map_err(WincentError::Io)?;
+
+        let parsed = parse_bytes_with_kind(
+            compound.into_inner().into_inner(),
+            DestListKind::RecentFiles,
+        )
+        .expect("stream-free CFB should parse as uninitialized");
+
+        assert!(parsed.dest_list().is_empty_stream());
+        assert_eq!(parsed.dest_list().version(), 0);
+        assert!(parsed.cfb_info().streams().is_empty());
+        assert_eq!(parsed.dest_list().diagnostics().len(), 1);
+        assert_eq!(
+            parsed.dest_list().diagnostics()[0].severity(),
+            DiagnosticSeverity::Info
+        );
+        Ok(())
     }
 
     #[test]
@@ -2374,6 +2571,129 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn frequent_zero_score_entry_fills_unfilled_slots() {
+        for version in [4, 6] {
+            let mut entry = dest_list_entry_for_test("C:\\ZeroScore", 1, 1, 0, 3, None);
+            entry.score = 0.0;
+
+            let visible = visible_entries_for_kind(
+                &dest_list_for_test(version, vec![entry]),
+                DestListKind::FrequentFolders,
+            );
+
+            assert_eq!(visible.len(), 1, "version {version}");
+            assert_eq!(visible[0].path(), "C:\\ZeroScore");
+        }
+    }
+
+    #[test]
+    fn frequent_positive_candidates_fill_slots_before_zero_score_entries() {
+        let mut zero = dest_list_entry_for_test("C:\\ZeroScore", 1, 1, 0, 3, None);
+        zero.score = 0.0;
+        let entries = vec![
+            zero,
+            dest_list_entry_for_test("C:\\Positive1", 2, 2, 1, 3, None),
+            dest_list_entry_for_test("C:\\Positive2", 3, 3, 2, 3, None),
+            dest_list_entry_for_test("C:\\Positive3", 4, 4, 3, 3, None),
+            dest_list_entry_for_test("C:\\Positive4", 5, 5, 4, 3, None),
+        ];
+
+        let visible = visible_entries_for_kind(
+            &dest_list_for_test(4, entries),
+            DestListKind::FrequentFolders,
+        );
+        let paths: Vec<_> = visible.iter().map(DestListEntry::path).collect();
+
+        assert_eq!(
+            paths,
+            vec![
+                "C:\\Positive1",
+                "C:\\Positive2",
+                "C:\\Positive3",
+                "C:\\Positive4"
+            ]
+        );
+    }
+
+    #[test]
+    fn frequent_zero_score_entry_uses_slot_left_by_positive_candidates() {
+        let mut zero = dest_list_entry_for_test("C:\\ZeroScore", 1, 1, 0, 3, None);
+        zero.score = 0.0;
+        let entries = vec![
+            zero,
+            dest_list_entry_for_test("C:\\Positive1", 2, 2, 1, 3, None),
+            dest_list_entry_for_test("C:\\Positive2", 3, 3, 2, 3, None),
+            dest_list_entry_for_test("C:\\Positive3", 4, 4, 3, 3, None),
+        ];
+        for version in [4, 6] {
+            let visible = visible_entries_for_kind(
+                &dest_list_for_test(version, entries.clone()),
+                DestListKind::FrequentFolders,
+            );
+            let paths: Vec<_> = visible.iter().map(DestListEntry::path).collect();
+
+            assert_eq!(
+                paths,
+                vec![
+                    "C:\\ZeroScore",
+                    "C:\\Positive1",
+                    "C:\\Positive2",
+                    "C:\\Positive3"
+                ],
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn frequent_score_preference_can_be_disabled() {
+        let mut zero = dest_list_entry_for_test("C:\\ZeroScore", 1, 1, 0, 3, None);
+        zero.score = 0.0;
+        let entries = vec![
+            zero,
+            dest_list_entry_for_test("C:\\Positive1", 2, 2, 1, 3, None),
+            dest_list_entry_for_test("C:\\Positive2", 3, 3, 2, 3, None),
+            dest_list_entry_for_test("C:\\Positive3", 4, 4, 3, 3, None),
+            dest_list_entry_for_test("C:\\Positive4", 5, 5, 4, 3, None),
+        ];
+        let mut rules = DestListRuleSet::frequent_folders();
+        rules.frequent_prefer_nonzero_score = false;
+
+        let visible = apply_rule_set(
+            &dest_list_for_test(4, entries),
+            DestListKind::FrequentFolders,
+            &rules,
+        );
+        let paths: Vec<_> = visible.iter().map(DestListEntry::path).collect();
+
+        assert_eq!(
+            paths,
+            vec![
+                "C:\\ZeroScore",
+                "C:\\Positive1",
+                "C:\\Positive2",
+                "C:\\Positive3"
+            ]
+        );
+    }
+
+    #[test]
+    fn frequent_pinned_entries_bypass_score_preference() {
+        for version in [4, 6] {
+            let mut pinned = dest_list_entry_for_test("C:\\Pinned", 1, 1, 0, 0, Some(0));
+            pinned.score = 0.0;
+
+            let visible = visible_entries_for_kind(
+                &dest_list_for_test(version, vec![pinned]),
+                DestListKind::FrequentFolders,
+            );
+
+            assert_eq!(visible.len(), 1, "version {version}");
+            assert_eq!(visible[0].path(), "C:\\Pinned");
+        }
     }
 
     #[test]
@@ -2807,11 +3127,69 @@ mod tests {
     }
 
     #[test]
+    fn decode_hostname_supports_utf16_ascii_text() {
+        let mut bytes = [0_u8; 16];
+        for (index, code_unit) in "HOST".encode_utf16().enumerate() {
+            bytes[index * 2..index * 2 + 2].copy_from_slice(&code_unit.to_le_bytes());
+        }
+
+        assert_eq!(decode_hostname(&bytes), "HOST");
+    }
+
+    #[test]
     fn parse_shell_link_summary_reads_relative_path_as_source() {
         let lnk = build_lnk_with_link_info(None, None, Some("..\\Relative.txt"));
         let summary = parse_shell_link_summary(&lnk).expect("lnk should parse");
 
         assert_eq!(summary.relative_path.as_deref(), Some("..\\Relative.txt"));
+    }
+
+    #[test]
+    fn parse_shell_link_summary_respects_force_no_link_info() {
+        let mut lnk = build_lnk_with_link_info(Some(("C:\\Base", "Child.txt")), None, None);
+        write_u32(
+            &mut lnk,
+            0x14,
+            LINK_FLAG_HAS_LINK_INFO | LINK_FLAG_IS_UNICODE | LINK_FLAG_FORCE_NO_LINK_INFO,
+        );
+
+        let summary = parse_shell_link_summary(&lnk).expect("lnk should parse");
+
+        assert_eq!(summary.local_path, None);
+        assert_eq!(summary.network_path, None);
+    }
+
+    #[test]
+    fn parse_shell_link_summary_recovers_link_info_after_invalid_id_list() {
+        let mut lnk = build_lnk_with_link_info(Some(("C:\\Base", "Child.txt")), None, None);
+        write_u32(
+            &mut lnk,
+            0x14,
+            LINK_FLAG_HAS_ID_LIST | LINK_FLAG_HAS_LINK_INFO | LINK_FLAG_IS_UNICODE,
+        );
+
+        let summary = parse_shell_link_summary(&lnk).expect("lnk should parse");
+
+        assert_eq!(summary.local_path.as_deref(), Some("C:\\Base\\Child.txt"));
+    }
+
+    #[test]
+    fn parse_shell_link_summary_recovers_relative_path_after_invalid_length() {
+        let mut lnk = build_lnk_with_link_info(None, None, None);
+        write_u32(
+            &mut lnk,
+            0x14,
+            LINK_FLAG_HAS_LINK_INFO
+                | LINK_FLAG_HAS_NAME
+                | LINK_FLAG_HAS_RELATIVE_PATH
+                | LINK_FLAG_IS_UNICODE,
+        );
+        lnk.extend_from_slice(&u16::MAX.to_le_bytes());
+        append_lnk_string(&mut lnk, "relative\\target");
+
+        let summary = parse_shell_link_summary(&lnk).expect("lnk should parse");
+
+        assert_eq!(summary.relative_path.as_deref(), Some("relative\\target"));
     }
 
     fn build_minimal_cfb_with_dest_list(path: &str) -> Vec<u8> {
@@ -2901,7 +3279,7 @@ mod tests {
             network_offset = link_info.len() as u32;
             let mut network_block = vec![0u8; 0x18];
             write_u32(&mut network_block, 4, 0x2);
-            write_u32(&mut network_block, 8, 0);
+            write_u32(&mut network_block, 8, 0x18);
             write_u32(&mut network_block, 12, 0);
             write_u32(&mut network_block, 16, 0);
             write_u32(&mut network_block, 20, 0x18);

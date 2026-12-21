@@ -1,4 +1,18 @@
 //! Validation matching Explorer's observed v4/v6 DestList acceptance boundary.
+//!
+//! [`validate_writer_input`] enforces the whole-table conditions checked by the
+//! observed Windows parser: a known list kind, a persisted v4/v6 version, a
+//! complete entry table, valid CRC-64 for every entry, and non-negative,
+//! non-NaN score values. Per-candidate concerns (missing numeric streams,
+//! orphan streams, rank/pin/count, and `reserved_78`) are intentionally left to
+//! `super::parser` rule filtering because Explorer rejects only the affected
+//! candidate for those cases.
+//!
+//! [`validate_editor_input`] additionally accepts Explorer's uninitialized
+//! state (a stream-free CFB or a zero-length `DestList` stream without entries)
+//! so edit sessions can initialize a backing file from scratch. Writers in
+//! `super::{add, remove, update, empty}` and `super::edit` call these checks
+//! before and after rewriting bytes.
 
 use crate::WincentResult;
 use crate::destlist::parser::{AutomaticDestinations, DestListKind};

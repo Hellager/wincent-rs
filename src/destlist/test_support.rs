@@ -49,7 +49,6 @@ pub(crate) fn dest_list_for_test(version: u32, entries: Vec<DestListEntry>) -> D
             .map(|entry| entry.entry_id() as u32)
             .unwrap_or(0),
         add_delete_action_count: 0,
-        header_reserved_1c: 0,
         entries,
         diagnostics: Vec::new(),
     }
@@ -106,7 +105,9 @@ pub(crate) fn automatic_destinations_for_test(
 /// `entry_id_low` forms the low 32 bits of the entry id and the hexadecimal
 /// numeric stream name; `entry_id_high` supplies the high 32 bits. `rank` is
 /// stored directly, and `pin_order` sets both the raw pin status (`-1` when
-/// `None`) and the parsed pin order.
+/// `None`) and the parsed pin order. The score defaults to `1.0` so entries
+/// pass the default Frequent Folders nonzero-score threshold unless a test
+/// overrides it.
 pub(crate) fn dest_list_entry_for_test(
     path: &str,
     entry_id_low: u32,
@@ -136,7 +137,7 @@ pub(crate) fn dest_list_entry_for_test(
         pin_order,
         rank,
         count: access_count,
-        score: 0.0,
+        score: 1.0,
         last_access_filetime: Some(100 + u64::from(entry_id_low)),
         sps_size: None,
         hide: None,

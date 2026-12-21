@@ -1930,6 +1930,240 @@ fn mutations_and_clear(
     Ok(())
 }
 
+fn explorer_process_ids() -> TestResult<String> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-Process explorer -ErrorAction SilentlyContinue | Sort-Object Id | ForEach-Object { $_.Id }) -join ','",
+        ])
+        .output()?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn restart_explorer() -> TestResult {
+    let before = explorer_process_ids()?;
+    let status = Command::new("taskkill")
+        .args(["/F", "/IM", "explorer.exe"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    std::thread::sleep(Duration::from_secs(2));
+    let mut after_kill = explorer_process_ids()?;
+    for _ in 0..20 {
+        if after_kill.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        after_kill = explorer_process_ids()?;
+    }
+    let explorer = PathBuf::from(env::var("WINDIR")?).join("explorer.exe");
+    Command::new(explorer).spawn()?;
+    std::thread::sleep(Duration::from_secs(5));
+    let after_start = explorer_process_ids()?;
+    eprintln!(
+        "parser restart explorer: before={before:?} taskkill={status:?} after_kill={after_kill:?} after_start={after_start:?}"
+    );
+    if !after_kill.is_empty() || after_start.is_empty() || after_start == before {
+        return Err(format!(
+            "Explorer restart did not replace the shell process: before={before}, after_kill={after_kill}, after_start={after_start}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn destlist_parser_checks(
+    checks: &mut Checks,
+    manager: &QuickAccessManager,
+    root: &Path,
+) -> TestResult {
+    let direct = DestListManager::new();
+    let mut fixture_folders = Vec::new();
+    for index in 0..4 {
+        let extra = root
+            .join("targets")
+            .join(format!("parser-zero-score-extra-{index}"));
+        fs::create_dir(&extra)?;
+        direct.add_frequent_folder(&extra)?;
+        fixture_folders.push(extra);
+    }
+    let folder = root.join("targets").join("parser-zero-score");
+    fs::create_dir(&folder)?;
+    fixture_folders.push(folder.clone());
+
+    let added = direct.add_frequent_folder(&folder)?;
+    manager.refresh()?;
+    checks.require(
+        "parser.fixture.add_frequent",
+        !added.is_pinned()
+            && added.rank() == 0
+            && added.count() == 3
+            && added.score() == 3.0
+            && added.checksum_valid(),
+        (
+            added.rank(),
+            added.count(),
+            added.score(),
+            added.checksum_valid(),
+        ),
+    )?;
+    let folder_normalized = normalized(&folder);
+    let baseline_visible = wait_for(|| {
+        let shell_paths = shell::query(QuickAccess::FrequentFolders)?;
+        let ui_entries = direct.ui_entries(QuickAccess::FrequentFolders)?;
+        Ok(shell_paths
+            .iter()
+            .any(|path| normalized(path) == folder_normalized)
+            && ui_entries
+                .iter()
+                .any(|entry| normalized(entry.path()) == folder_normalized))
+    });
+    checks.require(
+        "parser.zero_score.baseline_visible",
+        baseline_visible.is_ok(),
+        baseline_visible,
+    )?;
+    let frequent_path = DestListManager::frequent_folders_dest_path()?;
+    let parsed_visible = DestListManager::parse_file(&frequent_path)?;
+    checks.require(
+        "parser.raw.integrity",
+        parsed_visible.dest_list().declared_entry_count() == parsed_visible.cfb_entries().len()
+            && parsed_visible
+                .cfb_entries()
+                .iter()
+                .all(DestListEntry::checksum_valid),
+        (
+            parsed_visible.dest_list().declared_entry_count(),
+            parsed_visible.cfb_entries().len(),
+        ),
+    )?;
+    fs::copy(&frequent_path, root.join("parser-zero-score-visible.cfb"))?;
+
+    let zeroed = direct.update_item(
+        &folder,
+        QuickAccess::FrequentFolders,
+        DestListItemUpdate::new().with_score(0.0),
+    )?;
+    restart_explorer()?;
+    checks.require(
+        "parser.zero_score.update",
+        zeroed.score() == 0.0 && zeroed.checksum_valid(),
+        (zeroed.score(), zeroed.checksum_valid()),
+    )?;
+    let parsed_zero = DestListManager::parse_file(&frequent_path)?;
+    let raw_zero = parsed_zero
+        .cfb_entries()
+        .iter()
+        .find(|entry| normalized(entry.path()) == folder_normalized);
+    checks.require(
+        "parser.zero_score.raw_entry_present",
+        raw_zero.is_some_and(|entry| {
+            entry.score() == 0.0 && entry.count() == 3 && entry.checksum_valid()
+        }),
+        raw_zero.map(|entry| (entry.score(), entry.count(), entry.checksum_valid())),
+    )?;
+    checks.require(
+        "parser.zero_score.rule_filtered",
+        !parsed_zero
+            .rule_entries()
+            .iter()
+            .any(|entry| normalized(entry.path()) == folder_normalized),
+        parsed_zero
+            .rule_entries()
+            .iter()
+            .map(|entry| entry.path().to_string())
+            .collect::<Vec<_>>(),
+    )?;
+    checks.require(
+        "parser.zero_score.ui_filtered",
+        !direct
+            .ui_entries(QuickAccess::FrequentFolders)?
+            .iter()
+            .any(|entry| normalized(entry.path()) == folder_normalized),
+        "ui entries must exclude zero-score unpinned Frequent entry",
+    )?;
+    fs::copy(&frequent_path, root.join("parser-zero-score-zero.cfb"))?;
+    let shell_hidden = wait_for(|| {
+        let shell_paths = shell::query(QuickAccess::FrequentFolders)?;
+        Ok(!shell_paths
+            .iter()
+            .any(|path| normalized(path) == folder_normalized))
+    });
+    checks.require(
+        "parser.zero_score.shell_filtered",
+        shell_hidden.is_ok(),
+        shell_hidden,
+    )?;
+
+    // Free one normal slot: the zero-score entry must reappear and fill the
+    // remaining slot in both the parser projection and the Shell oracle.
+    direct.remove_entry(&fixture_folders[0], QuickAccess::FrequentFolders)?;
+    restart_explorer()?;
+    let parsed_refill = DestListManager::parse_file(&frequent_path)?;
+    checks.require(
+        "parser.zero_score.refill_rule",
+        parsed_refill
+            .rule_entries()
+            .iter()
+            .any(|entry| normalized(entry.path()) == folder_normalized),
+        parsed_refill
+            .rule_entries()
+            .iter()
+            .map(|entry| entry.path().to_string())
+            .collect::<Vec<_>>(),
+    )?;
+    checks.require(
+        "parser.zero_score.refill_ui",
+        direct
+            .ui_entries(QuickAccess::FrequentFolders)?
+            .iter()
+            .any(|entry| normalized(entry.path()) == folder_normalized),
+        "zero-score entry must fill an unfilled Frequent slot",
+    )?;
+    let shell_refilled = wait_for(|| {
+        let shell_paths = shell::query(QuickAccess::FrequentFolders)?;
+        Ok(shell_paths
+            .iter()
+            .any(|path| normalized(path) == folder_normalized))
+    });
+    checks.require(
+        "parser.zero_score.refill_shell",
+        shell_refilled.is_ok(),
+        shell_refilled,
+    )?;
+    fs::copy(&frequent_path, root.join("parser-zero-score-refill.cfb"))?;
+
+    let restored = direct.update_item(
+        &folder,
+        QuickAccess::FrequentFolders,
+        DestListItemUpdate::new().with_score(3.0),
+    )?;
+    restart_explorer()?;
+    checks.require(
+        "parser.zero_score.restore_update",
+        restored.score() == 3.0,
+        restored.score(),
+    )?;
+    let restored_visible = wait_for(|| {
+        let shell_paths = shell::query(QuickAccess::FrequentFolders)?;
+        let ui_entries = direct.ui_entries(QuickAccess::FrequentFolders)?;
+        Ok(shell_paths
+            .iter()
+            .any(|path| normalized(path) == folder_normalized)
+            && ui_entries
+                .iter()
+                .any(|entry| normalized(entry.path()) == folder_normalized))
+    });
+    checks.require(
+        "parser.zero_score.restored_visible",
+        restored_visible.is_ok(),
+        restored_visible,
+    )?;
+    fs::copy(&frequent_path, root.join("parser-zero-score-restored.cfb"))?;
+    Ok(())
+}
+
 fn smoke_suite(checks: &mut Checks, root: &Path) -> TestResult {
     constructors(checks)?;
     let manager = QuickAccessManager::builder().try_timeout(WAIT)?.build();
@@ -2078,6 +2312,7 @@ fn suite(checks: &mut Checks, root: &Path) -> TestResult {
         false,
     )?;
     mutations_and_clear(checks, &manager, root)?;
+    destlist_parser_checks(checks, &manager, root)?;
     Ok(())
 }
 

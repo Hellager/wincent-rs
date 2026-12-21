@@ -1,3 +1,18 @@
+//! Compound File Binary (CFB) container access for DestList parsing.
+//!
+//! [`CompoundFile`] wraps the `cfb` crate to read V3 (512-byte sectors) and V4
+//! (4096-byte sectors) containers, enumerate every directory entry, and read all
+//! streams into memory. `super::parser` converts this representation into the
+//! public container metadata and uses the stream map for `DestList` and numeric
+//! Shell Link lookup. `super::add` and `super::update` use [`replace_stream`]
+//! to rewrite `/DestList` inside a staged CFB image before an edit session is
+//! committed.
+//!
+//! The adapter exposes logical streams only: [`DirectoryEntry::start_sector`]
+//! is always `None`, and DestList entry offsets are logical stream offsets
+//! rather than physical container offsets. Mini sectors are 64 bytes with a
+//! 4096-byte mini-stream cutoff, as defined for CFB V3 and V4.
+
 use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
 
@@ -8,6 +23,11 @@ use crate::WincentResult;
 use crate::error::WincentError;
 
 pub(super) type CfbResult<T> = Result<T, String>;
+
+const V3_SECTOR_SIZE: usize = 512;
+const V4_SECTOR_SIZE: usize = 4096;
+const MINI_SECTOR_SIZE: usize = 64;
+const MINI_STREAM_CUTOFF_SIZE: u32 = 4096;
 
 #[derive(Debug, Clone)]
 pub(super) struct DirectoryEntry {
@@ -42,8 +62,8 @@ impl CompoundFile {
         })?;
 
         let (major_version, sector_size) = match compound.version() {
-            ::cfb::Version::V3 => (3, 512),
-            ::cfb::Version::V4 => (4, 4096),
+            ::cfb::Version::V3 => (3, V3_SECTOR_SIZE),
+            ::cfb::Version::V4 => (4, V4_SECTOR_SIZE),
         };
 
         let entries: Vec<_> = compound.walk().collect();
@@ -52,7 +72,7 @@ impl CompoundFile {
             .map(|entry| DirectoryEntry {
                 name: entry.name().to_string(),
                 path: entry.path().to_path_buf(),
-                object_type: object_type(entry),
+                object_type: cfb_object_type(entry),
                 // rust-cfb exposes logical objects, not allocator-specific sectors.
                 start_sector: None,
                 stream_size: entry.len(),
@@ -67,8 +87,8 @@ impl CompoundFile {
         Ok(Self {
             major_version,
             sector_size,
-            mini_sector_size: 64,
-            mini_cutoff_size: 4096,
+            mini_sector_size: MINI_SECTOR_SIZE,
+            mini_cutoff_size: MINI_STREAM_CUTOFF_SIZE,
             directory,
             streams,
         })
@@ -90,6 +110,11 @@ impl CompoundFile {
     }
 }
 
+/// Rewrites one stream in an existing CFB image and returns the full bytes.
+///
+/// Context strings distinguish container-open errors from stream-creation
+/// errors so callers can report whether the original file was malformed or the
+/// replacement stream could not be written.
 pub(super) fn replace_stream(
     original: Vec<u8>,
     stream_path: &str,
@@ -112,7 +137,7 @@ pub(super) fn replace_stream(
     Ok(compound.into_inner().into_inner())
 }
 
-fn object_type(entry: &::cfb::Entry) -> u8 {
+fn cfb_object_type(entry: &::cfb::Entry) -> u8 {
     if entry.is_root() {
         5
     } else if entry.is_stream() {

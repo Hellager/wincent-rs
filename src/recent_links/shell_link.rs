@@ -15,10 +15,10 @@
 
 use crate::WincentResult;
 use crate::error::WincentError;
+use crate::platform::windows::decode_system_ansi;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 
 pub(super) const SHELL_LINK_HEADER_SIZE: u32 = 0x4c;
 /// Upper bound for a link file read during target resolution.
@@ -400,40 +400,6 @@ fn read_c_string(data: &[u8], offset: usize) -> Option<String> {
     }
     let end = data[offset..].iter().position(|byte| *byte == 0)? + offset;
     Some(decode_system_ansi(&data[offset..end]))
-}
-
-fn decode_system_ansi(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    if bytes.len() > i32::MAX as usize {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-
-    // SAFETY: `bytes` is a valid slice and passing no output buffer asks for the
-    // required UTF-16 length.
-    let wide_len =
-        unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
-    if wide_len <= 0 {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-
-    let mut wide = vec![0_u16; wide_len as usize];
-    // SAFETY: `wide` is writable and exactly as long as the length requested
-    // by the preceding call.
-    let written = unsafe {
-        MultiByteToWideChar(
-            CP_ACP,
-            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
-            bytes,
-            Some(&mut wide),
-        )
-    };
-    if written <= 0 {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    wide.truncate(written as usize);
-    String::from_utf16_lossy(&wide)
 }
 
 fn read_utf16_z_string(data: &[u8], offset: usize) -> Option<String> {
