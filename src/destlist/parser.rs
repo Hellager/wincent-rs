@@ -2142,7 +2142,7 @@ fn mac_from_droid_bytes(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::destlist::test_support::{
-        automatic_destinations_for_test, dest_list_for_test, destlist_entry_for_test,
+        automatic_destinations_for_test, dest_list_entry_for_test, dest_list_for_test,
     };
     use std::io::{Cursor, Write};
     use std::iter;
@@ -2304,13 +2304,13 @@ mod tests {
     #[test]
     fn visible_entries_v4_frequent_folders_orders_filters_and_dedupes() {
         let entries = vec![
-            destlist_entry_for_test("C:\\Pinned2", 2, 2, 5, 3, Some(1)),
-            destlist_entry_for_test("C:\\Pinned1", 1, 1, 5, 3, Some(0)),
-            destlist_entry_for_test("c:/pinned1/", 7, 7, 0, 4, None),
-            destlist_entry_for_test("C:\\FrequentA", 3, 3, 1, 3, None),
-            destlist_entry_for_test("C:\\Count2Hidden", 4, 4, 0, 2, None),
-            destlist_entry_for_test("C:\\FrequentA", 5, 5, 2, 4, None),
-            destlist_entry_for_test("C:\\LowCount", 6, 6, 0, 1, None),
+            dest_list_entry_for_test("C:\\Pinned2", 2, 2, 5, 3, Some(1)),
+            dest_list_entry_for_test("C:\\Pinned1", 1, 1, 5, 3, Some(0)),
+            dest_list_entry_for_test("c:/pinned1/", 7, 7, 0, 4, None),
+            dest_list_entry_for_test("C:\\FrequentA", 3, 3, 1, 3, None),
+            dest_list_entry_for_test("C:\\Count2Hidden", 4, 4, 0, 2, None),
+            dest_list_entry_for_test("C:\\FrequentA", 5, 5, 2, 4, None),
+            dest_list_entry_for_test("C:\\LowCount", 6, 6, 0, 1, None),
         ];
         let dest = dest_list_for_test(4, entries);
 
@@ -2325,9 +2325,9 @@ mod tests {
     #[test]
     fn explicit_v4_kind_handles_unpinned_frequent_folders() {
         let entries = vec![
-            destlist_entry_for_test("C:\\Count1", 1, 1, 0, 1, None),
-            destlist_entry_for_test("C:\\Count2", 2, 2, 1, 2, None),
-            destlist_entry_for_test("C:\\Count3", 3, 3, 2, 3, None),
+            dest_list_entry_for_test("C:\\Count1", 1, 1, 0, 1, None),
+            dest_list_entry_for_test("C:\\Count2", 2, 2, 1, 2, None),
+            dest_list_entry_for_test("C:\\Count3", 3, 3, 2, 3, None),
         ];
         let dest = dest_list_for_test(4, entries);
 
@@ -2346,7 +2346,7 @@ mod tests {
 
     #[test]
     fn frequent_v4_pinned_entry_bypasses_reserved_78_filter() {
-        let mut pinned = destlist_entry_for_test("C:\\Pinned", 1, 1, 0, 3, Some(0));
+        let mut pinned = dest_list_entry_for_test("C:\\Pinned", 1, 1, 0, 3, Some(0));
         pinned.hide = Some(1);
 
         assert_eq!(pinned.ordinary_candidate_hidden(), Some(true));
@@ -2362,7 +2362,7 @@ mod tests {
 
     #[test]
     fn frequent_v4_unpinned_entry_uses_reserved_78_filter() {
-        let mut hidden = destlist_entry_for_test("C:\\Hidden", 1, 1, 0, 3, None);
+        let mut hidden = dest_list_entry_for_test("C:\\Hidden", 1, 1, 0, 3, None);
         hidden.hide = Some(1);
 
         assert_eq!(hidden.ordinary_candidate_hidden(), Some(true));
@@ -2378,7 +2378,7 @@ mod tests {
 
     #[test]
     fn recent_v4_entry_uses_reserved_78_filter() {
-        let mut hidden = destlist_entry_for_test("C:\\Hidden.txt", 1, 1, -1, 1, None);
+        let mut hidden = dest_list_entry_for_test("C:\\Hidden.txt", 1, 1, -1, 1, None);
         hidden.hide = Some(1);
 
         assert_eq!(hidden.ordinary_candidate_hidden(), Some(true));
@@ -2394,15 +2394,15 @@ mod tests {
 
     #[test]
     fn visible_entries_v4_recent_files_skips_hidden_and_dedupes() {
-        let mut hidden = destlist_entry_for_test("C:\\Hidden.txt", 1, 1, 0, 0, None);
+        let mut hidden = dest_list_entry_for_test("C:\\Hidden.txt", 1, 1, 0, 0, None);
         hidden.hide = Some(1);
         let entries = vec![
             hidden,
-            destlist_entry_for_test("C:\\Report.txt", 2, 2, 0, 1, None),
-            destlist_entry_for_test("c:\\report.txt", 3, 3, 0, 5, None),
-            destlist_entry_for_test("C:/Folder/İtem.txt/", 5, 5, 0, 3, None),
-            destlist_entry_for_test("c:\\folder\\i\u{307}tem.txt", 6, 6, 0, 4, None),
-            destlist_entry_for_test("C:\\Other.txt", 4, 4, 0, 1, None),
+            dest_list_entry_for_test("C:\\Report.txt", 2, 2, 0, 1, None),
+            dest_list_entry_for_test("c:\\report.txt", 3, 3, 0, 5, None),
+            dest_list_entry_for_test("C:/Folder/İtem.txt/", 5, 5, 0, 3, None),
+            dest_list_entry_for_test("c:\\folder\\i\u{307}tem.txt", 6, 6, 0, 4, None),
+            dest_list_entry_for_test("C:\\Other.txt", 4, 4, 0, 1, None),
         ];
         let dest = dest_list_for_test(4, entries);
 
@@ -2419,9 +2419,9 @@ mod tests {
 
     #[test]
     fn recent_v4_visibility_uses_reserved_flag_and_score_not_access_count() {
-        let mut hidden = destlist_entry_for_test("C:\\Hidden.txt", 1, 1, 0, 10, None);
+        let mut hidden = dest_list_entry_for_test("C:\\Hidden.txt", 1, 1, 0, 10, None);
         hidden.hide = Some(1);
-        let mut zero_count = destlist_entry_for_test("C:\\Zero.txt", 2, 2, 0, 0, None);
+        let mut zero_count = dest_list_entry_for_test("C:\\Zero.txt", 2, 2, 0, 0, None);
         zero_count.score = 1.0;
         let visible = visible_entries_for_kind(
             &dest_list_for_test(4, vec![hidden, zero_count]),
@@ -2431,7 +2431,7 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].path(), "C:\\Zero.txt");
 
-        let mut negative_score = destlist_entry_for_test("C:\\Negative.txt", 3, 3, 0, 10, None);
+        let mut negative_score = dest_list_entry_for_test("C:\\Negative.txt", 3, 3, 0, 10, None);
         negative_score.score = -1.0;
         assert!(
             visible_entries_for_kind(
@@ -2451,7 +2451,7 @@ mod tests {
     fn parsed_visibility_drops_missing_streams_and_shell_query_applies_limit() {
         let entries: Vec<_> = (1..=25)
             .map(|number| {
-                destlist_entry_for_test(
+                dest_list_entry_for_test(
                     &format!("C:\\Recent\\item-{number:02}.txt"),
                     number,
                     0,
@@ -2479,7 +2479,7 @@ mod tests {
     fn cfb_entries_are_raw_while_rule_entries_are_unbounded_and_stream_aware() {
         let entries: Vec<_> = (1..=25)
             .map(|number| {
-                destlist_entry_for_test(
+                dest_list_entry_for_test(
                     &format!("C:\\Recent\\item-{number:02}.txt"),
                     number,
                     0,
@@ -2505,8 +2505,8 @@ mod tests {
 
     #[test]
     fn rule_entries_invalidate_v4_list_without_hiding_raw_cfb_entries() {
-        let valid = destlist_entry_for_test("C:\\Valid.txt", 1, 1, 0, 1, None);
-        let mut invalid = destlist_entry_for_test("C:\\Invalid.txt", 2, 2, 0, 1, None);
+        let valid = dest_list_entry_for_test("C:\\Valid.txt", 1, 1, 0, 1, None);
+        let mut invalid = dest_list_entry_for_test("C:\\Invalid.txt", 2, 2, 0, 1, None);
         invalid.checksum_valid = false;
         let parsed = automatic_destinations_for_test(
             DestListKind::RecentFiles,
@@ -2526,7 +2526,7 @@ mod tests {
     #[test]
     fn rule_entries_match_observed_v4_score_float_boundaries() {
         for invalid_score in [f32::NAN, f32::NEG_INFINITY, -1.0] {
-            let mut entry = destlist_entry_for_test("C:\\Invalid.txt", 1, 1, 0, 1, None);
+            let mut entry = dest_list_entry_for_test("C:\\Invalid.txt", 1, 1, 0, 1, None);
             entry.score = invalid_score;
             let parsed = automatic_destinations_for_test(
                 DestListKind::RecentFiles,
@@ -2537,7 +2537,7 @@ mod tests {
         }
 
         for valid_score in [-0.0, 0.0, 100.0, f32::INFINITY] {
-            let mut entry = destlist_entry_for_test("C:\\Valid.txt", 1, 1, 0, 1, None);
+            let mut entry = dest_list_entry_for_test("C:\\Valid.txt", 1, 1, 0, 1, None);
             entry.score = valid_score;
             let parsed = automatic_destinations_for_test(
                 DestListKind::RecentFiles,
@@ -2551,8 +2551,8 @@ mod tests {
     #[test]
     fn rule_entries_require_a_valid_shell_link_header() {
         let entries = vec![
-            destlist_entry_for_test("C:\\Valid.txt", 1, 1, 0, 1, None),
-            destlist_entry_for_test("C:\\Invalid.txt", 2, 2, 0, 1, None),
+            dest_list_entry_for_test("C:\\Valid.txt", 1, 1, 0, 1, None),
+            dest_list_entry_for_test("C:\\Invalid.txt", 2, 2, 0, 1, None),
         ];
         let mut parsed = automatic_destinations_for_test(
             DestListKind::RecentFiles,
@@ -2576,8 +2576,8 @@ mod tests {
     #[test]
     fn ui_entries_use_serialized_hidden_attribute() {
         let entries = vec![
-            destlist_entry_for_test("C:\\AddedThenHidden.txt", 1, 1, 0, 1, None),
-            destlist_entry_for_test("C:\\HiddenBeforeAdd.txt", 2, 2, 0, 1, None),
+            dest_list_entry_for_test("C:\\AddedThenHidden.txt", 1, 1, 0, 1, None),
+            dest_list_entry_for_test("C:\\HiddenBeforeAdd.txt", 2, 2, 0, 1, None),
         ];
         let mut parsed = automatic_destinations_for_test(
             DestListKind::RecentFiles,
@@ -2604,7 +2604,7 @@ mod tests {
 
     #[test]
     fn ui_entries_require_show_super_hidden_for_protected_entries() {
-        let entries = vec![destlist_entry_for_test(
+        let entries = vec![dest_list_entry_for_test(
             "C:\\Protected.txt",
             1,
             1,
@@ -2632,8 +2632,8 @@ mod tests {
     #[test]
     fn ui_entries_apply_hidden_filter_to_pinned_and_unpinned_frequent() {
         let entries = vec![
-            destlist_entry_for_test("C:\\Pinned", 1, 0, 0, 3, Some(0)),
-            destlist_entry_for_test("C:\\Unpinned", 2, 0, 1, 3, None),
+            dest_list_entry_for_test("C:\\Pinned", 1, 0, 0, 3, Some(0)),
+            dest_list_entry_for_test("C:\\Unpinned", 2, 0, 1, 3, None),
         ];
         let mut parsed = automatic_destinations_for_test(
             DestListKind::FrequentFolders,
@@ -2679,16 +2679,16 @@ mod tests {
 
     #[test]
     fn visible_entries_v6_uses_pinned_then_ascending_ranked_normal_slots() {
-        let mut hidden = destlist_entry_for_test("C:\\Hidden", 6, 6, 1, 3, None);
+        let mut hidden = dest_list_entry_for_test("C:\\Hidden", 6, 6, 1, 3, None);
         hidden.hide = Some(1);
         let entries = vec![
-            destlist_entry_for_test("C:\\Normal0", 1, 1, 0, 3, None),
-            destlist_entry_for_test("C:\\Normal3", 2, 2, 3, 3, None),
-            destlist_entry_for_test("C:\\Normal4", 3, 3, 4, 3, None),
-            destlist_entry_for_test("C:\\Pinned", 4, 4, 0, 1, Some(0)),
-            destlist_entry_for_test("c:/pinned/", 5, 5, 2, 1, None),
+            dest_list_entry_for_test("C:\\Normal0", 1, 1, 0, 3, None),
+            dest_list_entry_for_test("C:\\Normal3", 2, 2, 3, 3, None),
+            dest_list_entry_for_test("C:\\Normal4", 3, 3, 4, 3, None),
+            dest_list_entry_for_test("C:\\Pinned", 4, 4, 0, 1, Some(0)),
+            dest_list_entry_for_test("c:/pinned/", 5, 5, 2, 1, None),
             hidden,
-            destlist_entry_for_test("C:\\LowCount", 7, 7, 2, 1, None),
+            dest_list_entry_for_test("C:\\LowCount", 7, 7, 2, 1, None),
         ];
         let dest = dest_list_for_test(6, entries);
 
@@ -2703,8 +2703,8 @@ mod tests {
     #[test]
     fn visible_entries_v6_recent_keeps_rank_minus_one_entries() {
         let entries = vec![
-            destlist_entry_for_test("C:\\Newest.txt", 2, 2, -1, 2, None),
-            destlist_entry_for_test("C:\\Older.txt", 1, 1, -1, 1, None),
+            dest_list_entry_for_test("C:\\Newest.txt", 2, 2, -1, 2, None),
+            dest_list_entry_for_test("C:\\Older.txt", 1, 1, -1, 1, None),
         ];
         let dest = dest_list_for_test(6, entries);
 
@@ -2718,7 +2718,14 @@ mod tests {
 
     #[test]
     fn visible_entries_v6_rejects_an_invalid_checksum() {
-        let mut entries = vec![destlist_entry_for_test("C:\\Recent.txt", 1, 1, -1, 1, None)];
+        let mut entries = vec![dest_list_entry_for_test(
+            "C:\\Recent.txt",
+            1,
+            1,
+            -1,
+            1,
+            None,
+        )];
         entries[0].checksum_valid = false;
         let dest = dest_list_for_test(6, entries);
 
@@ -2727,7 +2734,7 @@ mod tests {
 
     #[test]
     fn frequent_folder_pin_status_from_entries_detects_pinned_entry() {
-        let entries = vec![destlist_entry_for_test("C:\\Folder", 1, 1, 0, 1, Some(0))];
+        let entries = vec![dest_list_entry_for_test("C:\\Folder", 1, 1, 0, 1, Some(0))];
 
         assert_eq!(
             frequent_folder_pin_status_from_entries("c:/folder", &entries),
@@ -2737,7 +2744,7 @@ mod tests {
 
     #[test]
     fn frequent_folder_pin_status_from_entries_detects_unpinned_entry() {
-        let entries = vec![destlist_entry_for_test("C:\\Folder", 1, 1, 0, 1, None)];
+        let entries = vec![dest_list_entry_for_test("C:\\Folder", 1, 1, 0, 1, None)];
 
         assert_eq!(
             frequent_folder_pin_status_from_entries("C:\\Folder", &entries),
@@ -2748,8 +2755,8 @@ mod tests {
     #[test]
     fn frequent_folder_pin_status_from_entries_prefers_any_pinned_match() {
         let entries = vec![
-            destlist_entry_for_test("C:\\Folder", 1, 1, 0, 1, None),
-            destlist_entry_for_test("C:\\Folder", 2, 2, 0, 1, Some(0)),
+            dest_list_entry_for_test("C:\\Folder", 1, 1, 0, 1, None),
+            dest_list_entry_for_test("C:\\Folder", 2, 2, 0, 1, Some(0)),
         ];
 
         assert_eq!(
@@ -2760,7 +2767,7 @@ mod tests {
 
     #[test]
     fn frequent_folder_pin_status_from_entries_returns_not_found_for_unmatched_path() {
-        let entries = vec![destlist_entry_for_test("C:\\Other", 1, 1, 0, 1, Some(0))];
+        let entries = vec![dest_list_entry_for_test("C:\\Other", 1, 1, 0, 1, Some(0))];
 
         assert_eq!(
             frequent_folder_pin_status_from_entries("C:\\Folder", &entries),
@@ -2770,7 +2777,7 @@ mod tests {
 
     #[test]
     fn frequent_folder_pin_status_from_entries_matches_windows_path_variants() {
-        let entries = vec![destlist_entry_for_test("C:\\Folder\\", 1, 1, 0, 1, None)];
+        let entries = vec![dest_list_entry_for_test("C:\\Folder\\", 1, 1, 0, 1, None)];
 
         assert_eq!(
             frequent_folder_pin_status_from_entries("c:/folder", &entries),

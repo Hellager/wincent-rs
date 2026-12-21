@@ -908,7 +908,7 @@ mod tests {
                     } else {
                         i32::try_from(index).expect("test index fits i32")
                     };
-                    crate::destlist::test_support::destlist_entry_for_test(
+                    crate::destlist::test_support::dest_list_entry_for_test(
                         path,
                         entry_id,
                         0,

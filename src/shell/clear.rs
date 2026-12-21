@@ -116,7 +116,7 @@ fn cleanup_links(paths: &[String]) -> WincentResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::destlist::test_support::destlist_entry_for_test;
+    use crate::destlist::test_support::dest_list_entry_for_test;
 
     #[test]
     fn unique_paths_ignores_empty_and_equivalent_paths() {
@@ -129,11 +129,11 @@ mod tests {
     #[test]
     fn frequent_targets_exclude_pinned_and_duplicate_aliases() {
         let entries = vec![
-            destlist_entry_for_test("C:\\Pinned", 1, 0, -1, 0, Some(0)),
-            destlist_entry_for_test("c:/pinned/", 2, 0, 0, 3, None),
-            destlist_entry_for_test("C:\\Dynamic", 3, 0, 0, 3, None),
-            destlist_entry_for_test("c:/dynamic/", 4, 0, 1, 3, None),
-            destlist_entry_for_test("C:\\Hidden", 5, 0, 100, 0, None),
+            dest_list_entry_for_test("C:\\Pinned", 1, 0, -1, 0, Some(0)),
+            dest_list_entry_for_test("c:/pinned/", 2, 0, 0, 3, None),
+            dest_list_entry_for_test("C:\\Dynamic", 3, 0, 0, 3, None),
+            dest_list_entry_for_test("c:/dynamic/", 4, 0, 1, 3, None),
+            dest_list_entry_for_test("C:\\Hidden", 5, 0, 100, 0, None),
         ];
         assert_eq!(
             unpinned_paths_except_pinned(&entries),
