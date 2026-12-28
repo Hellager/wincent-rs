@@ -22,6 +22,7 @@ param(
     [switch]$ClearStress,
     [switch]$RemoveItemsStress,
     [switch]$AddEntries,
+    [switch]$EditBoundaries,
     [ValidateRange(1200, 7200)][int]$TimeoutSeconds = 1500,
     [switch]$SkipBuild
 )
@@ -49,6 +50,7 @@ if ($EmptyItemsStress) { $arguments.EmptyItemsStress = $true }
 if ($ClearStress) { $arguments.ClearStress = $true }
 if ($RemoveItemsStress) { $arguments.RemoveItemsStress = $true }
 if ($AddEntries) { $arguments.AddEntries = $true }
+if ($EditBoundaries) { $arguments.EditBoundaries = $true }
 if ($TimeoutSeconds -gt 0) { $arguments.TimeoutSeconds = $TimeoutSeconds }
 
 & $runner @arguments

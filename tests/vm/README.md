@@ -92,6 +92,8 @@ DestList specialty modes remain available on `full`:
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -AddEntries -IncludeDestListUnitTests
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -EditBoundaries -IncludeDestListUnitTests
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -RemoveItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
@@ -115,6 +117,7 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 | `-TimeoutSeconds` | Suite completion timeout |
 | `-IncludeDestListUnitTests` | Run DestList unit tests on `full` |
 | `-AddEntries`, `-RemoveItemsStress`, `-EmptyItemsStress` | DestList specialty modes on `full` |
+| `-EditBoundaries` | DestListEditSession preview/discard/commit, occupied backing file share modes, stale/concurrent sessions, and temp-file cleanup boundary experiment on `full` |
 | `-ClearStress` | Large native/direct scoped clear comparison on `full`; exclusive with other specialty modes |
 
 VM credentials can also be supplied with `-Vmx`, `-Vmrun`, `-VmPassword`,

@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ use crate::destlist::{
 };
 use crate::recent_links::find_windows_recent_links_for_target;
 use wincent::prelude::*;
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -659,6 +661,607 @@ fn add_entries_vm() -> TestResult {
         true,
         "all three direct additions verified",
     )
+}
+
+#[test]
+#[ignore = "VM-only DestListEditSession atomic replacement and occupancy boundary experiment"]
+fn edit_boundaries_vm() -> TestResult {
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    let direct = DestListManager::with_timeout(Duration::from_secs(60))?;
+    let targets = root.join("targets");
+    fs::create_dir(&targets)?;
+    let frequent_path = DestListManager::frequent_folders_dest_path()?;
+    let recent_path = DestListManager::recent_files_dest_path()?;
+    let baseline_frequent = fs::read(&frequent_path)?;
+    let baseline_recent = fs::read(&recent_path)?;
+    fs::write(root.join("edit-baseline-frequent.cfb"), &baseline_frequent)?;
+    fs::write(root.join("edit-baseline-recent.cfb"), &baseline_recent)?;
+
+    let stage_a = targets.join("edit-stage-a");
+    let stage_b = targets.join("edit-stage-b");
+    fs::create_dir(&stage_a)?;
+    fs::create_dir(&stage_b)?;
+
+    // Staged edits remain memory-only until commit; discard leaves the live CFB unchanged.
+    let mut session = direct.edit(QuickAccess::FrequentFolders)?;
+    session.add_frequent_folder(&stage_a)?;
+    session.add_pinned_frequent_folder(&stage_b)?;
+    let staged_items = session.items()?;
+    let staged_has_a = staged_items
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&stage_a));
+    let staged_has_b = staged_items
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&stage_b) && entry.is_pinned());
+    let live_unchanged = fs::read(&frequent_path)? == baseline_frequent;
+    let links_absent = find_windows_recent_links_for_target(&stage_a.to_string_lossy())?.is_empty()
+        && find_windows_recent_links_for_target(&stage_b.to_string_lossy())?.is_empty();
+    checks.require(
+        "edit.stage.preview_without_live_change",
+        staged_has_a && staged_has_b && live_unchanged && links_absent,
+        (staged_items.len(), live_unchanged, links_absent),
+    )?;
+    session.discard();
+    checks.require(
+        "edit.stage.discard_keeps_live_file",
+        fs::read(&frequent_path)? == baseline_frequent && links_absent,
+        "discarded edit must not modify live CFB or shortcuts",
+    )?;
+
+    // Multi-step staged commit replaces the complete CFB atomically and then applies links.
+    let mut session = direct.edit(QuickAccess::FrequentFolders)?;
+    session.add_frequent_folder(&stage_a)?;
+    session.add_pinned_frequent_folder(&stage_b)?;
+    session.update_item(
+        &stage_a,
+        DestListItemUpdate::new()
+            .with_score(4.5)
+            .with_access_count(5),
+    )?;
+    let preview_items = session.items()?;
+    let preview_ui_items = session.ui_items()?;
+    let preview_entry = preview_items
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&stage_a));
+    let preview_ui_has_a = preview_ui_items
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&stage_a));
+    let preview_ui_has_b = preview_ui_items
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&stage_b));
+    let preview_links_absent = find_windows_recent_links_for_target(&stage_a.to_string_lossy())?
+        .is_empty()
+        && find_windows_recent_links_for_target(&stage_b.to_string_lossy())?.is_empty();
+    checks.require(
+        "edit.stage.multi_step_preview_is_memory_only",
+        preview_entry.is_some_and(|entry| entry.score() == 4.5 && entry.count() == 5)
+            && preview_ui_has_a
+            && preview_ui_has_b
+            && preview_links_absent
+            && fs::read(&frequent_path)? == baseline_frequent,
+        (
+            preview_items.len(),
+            preview_ui_items.len(),
+            preview_entry.map(|entry| (entry.score(), entry.count())),
+            preview_links_absent,
+        ),
+    )?;
+    let commit_result = session.commit()?;
+    let committed_frequent = fs::read(&frequent_path)?;
+    fs::write(
+        root.join("edit-after-commit-frequent.cfb"),
+        &committed_frequent,
+    )?;
+    let parsed_committed = DestListManager::parse_file(&frequent_path)?;
+    let ui_committed = direct.ui_entries(QuickAccess::FrequentFolders)?;
+    let committed_a = parsed_committed
+        .cfb_entries()
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&stage_a));
+    let committed_b = parsed_committed
+        .cfb_entries()
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&stage_b));
+    let stage_a_links = find_windows_recent_links_for_target(&stage_a.to_string_lossy())?;
+    let stage_b_links = find_windows_recent_links_for_target(&stage_b.to_string_lossy())?;
+    let stage_a_ui = ui_committed
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&stage_a));
+    let stage_b_ui = ui_committed
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&stage_b));
+    let commit_ui_ids_match_preview: Vec<u64> = commit_result
+        .ui_items()
+        .iter()
+        .map(DestListEntry::entry_id)
+        .collect();
+    let preview_ui_ids: Vec<u64> = preview_ui_items
+        .iter()
+        .map(DestListEntry::entry_id)
+        .collect();
+    let temps = replacement_temp_files(&frequent_path)?;
+    checks.require(
+        "edit.stage.commit_applies_all_steps",
+        committed_frequent != baseline_frequent
+            && preview_items.len() == commit_result.items().len()
+            && commit_result.items().len() == parsed_committed.cfb_entries().len()
+            && commit_ui_ids_match_preview == preview_ui_ids
+            && committed_a.is_some_and(|entry| entry.score() == 4.5 && entry.count() == 5)
+            && committed_b.is_some_and(DestListEntry::is_pinned)
+            && stage_a_ui
+            && stage_b_ui
+            && !stage_a_links.is_empty()
+            && stage_b_links.is_empty()
+            && temps.is_empty(),
+        (
+            committed_frequent.len(),
+            parsed_committed.cfb_entries().len(),
+            committed_a.map(|entry| (entry.score(), entry.count())),
+            committed_b.map(DestListEntry::is_pinned),
+            stage_a_links.len(),
+            stage_b_links.len(),
+            temps,
+        ),
+    )?;
+
+    // Held before session open: exclusive and read-write holders deny snapshot open.
+    for (mode, label) in [
+        ("exclusive", "exclusive_before_open"),
+        ("read_write_no_delete", "read_write_before_open"),
+    ] {
+        let before = fs::read(&frequent_path)?;
+        let hold = HeldFile::start(&root, &frequent_path, mode, label)?;
+        let open_result = direct.edit(QuickAccess::FrequentFolders);
+        let error_text = format!("{open_result:?}");
+        let rejected = match &open_result {
+            Err(WincentError::Io(error)) => matches!(error.raw_os_error(), Some(32 | 33)),
+            _ => false,
+        };
+        drop(open_result);
+        hold.release()?;
+        let unchanged = fs::read(&frequent_path)? == before;
+        let temps = replacement_temp_files(&frequent_path)?;
+        checks.require(
+            &format!("edit.occupied.{label}"),
+            rejected && unchanged && temps.is_empty(),
+            error_text,
+        )?;
+    }
+
+    // Held after snapshot opened: commit must fail without modifying the original file.
+    for (mode, label, expected_concurrent) in [
+        ("exclusive", "exclusive_after_open", true),
+        ("read_write_no_delete", "read_write_after_open", true),
+    ] {
+        let target = targets.join(format!("edit-{label}"));
+        fs::create_dir(&target)?;
+        let before = fs::read(&frequent_path)?;
+        let mut session = direct.edit(QuickAccess::FrequentFolders)?;
+        session.add_frequent_folder(&target)?;
+        let hold = HeldFile::start(&root, &frequent_path, mode, label)?;
+        let commit_result = session.commit();
+        let error_text = format!("{commit_result:?}");
+        let rejected = matches!(
+            &commit_result,
+            Err(WincentError::DestListConcurrentModification(path)) if path == &frequent_path
+        ) || (!expected_concurrent && commit_result.is_err());
+        hold.release()?;
+        let unchanged = fs::read(&frequent_path)? == before;
+        let present = direct.contains_path(&target, QuickAccess::FrequentFolders)?;
+        let links = find_windows_recent_links_for_target(&target.to_string_lossy())?;
+        let temps = replacement_temp_files(&frequent_path)?;
+        checks.require(
+            &format!("edit.occupied.{label}_rejected"),
+            rejected && unchanged && !present && links.is_empty() && temps.is_empty(),
+            error_text,
+        )?;
+    }
+
+    // Reader without FILE_SHARE_DELETE permits snapshot verification but blocks ReplaceFileW.
+    let reader_target = targets.join("edit-reader-no-delete");
+    fs::create_dir(&reader_target)?;
+    let before = fs::read(&frequent_path)?;
+    let mut session = direct.edit(QuickAccess::FrequentFolders)?;
+    session.add_frequent_folder(&reader_target)?;
+    let hold = HeldFile::start(&root, &frequent_path, "read_no_delete", "reader_no_delete")?;
+    let commit_result = session.commit();
+    let error_text = format!("{commit_result:?}");
+    let rejected = matches!(&commit_result, Err(WincentError::OperationContext { .. }));
+    hold.release()?;
+    let unchanged = fs::read(&frequent_path)? == before;
+    let present = direct.contains_path(&reader_target, QuickAccess::FrequentFolders)?;
+    let links = find_windows_recent_links_for_target(&reader_target.to_string_lossy())?;
+    let temps = replacement_temp_files(&frequent_path)?;
+    checks.require(
+        "edit.occupied.reader_without_delete_rejected",
+        rejected && unchanged && !present && links.is_empty() && temps.is_empty(),
+        error_text,
+    )?;
+
+    // Reader sharing delete may allow ReplaceFileW; verify old-or-new atomic outcome.
+    let share_delete_target = targets.join("edit-reader-share-delete");
+    fs::create_dir(&share_delete_target)?;
+    let before = fs::read(&frequent_path)?;
+    let mut session = direct.edit(QuickAccess::FrequentFolders)?;
+    session.add_frequent_folder(&share_delete_target)?;
+    let hold = HeldFile::start(&root, &frequent_path, "read_delete", "reader_share_delete")?;
+    let commit_result = session.commit();
+    let error_text = commit_result
+        .as_ref()
+        .err()
+        .map(|error| format!("{error:?}"))
+        .unwrap_or_else(|| "Ok".to_string());
+    hold.release()?;
+    let live = fs::read(&frequent_path)?;
+    let present = direct.contains_path(&share_delete_target, QuickAccess::FrequentFolders)?;
+    let links = find_windows_recent_links_for_target(&share_delete_target.to_string_lossy())?;
+    let temps = replacement_temp_files(&frequent_path)?;
+    let success = commit_result.is_ok()
+        && live != before
+        && present
+        && !links.is_empty()
+        && temps.is_empty()
+        && metadata::verify(&frequent_path).is_ok();
+    let failed_safely = commit_result.is_err()
+        && live == before
+        && !present
+        && links.is_empty()
+        && temps.is_empty()
+        && metadata::verify(&frequent_path).is_ok();
+    checks.require(
+        "edit.occupied.reader_with_delete_share_old_or_new",
+        success || failed_safely,
+        (success, failed_safely, error_text),
+    )?;
+
+    // Read-only attribute: replacement must be old-or-new and never leave a temp file.
+    let readonly_target = targets.join("edit-readonly-target");
+    fs::create_dir(&readonly_target)?;
+    let before = fs::read(&frequent_path)?;
+    let mut session = direct.edit(QuickAccess::FrequentFolders)?;
+    session.add_frequent_folder(&readonly_target)?;
+    let readonly_guard = ReadonlyGuard::set(&frequent_path)?;
+    let commit_result = session.commit();
+    let error_text = commit_result
+        .as_ref()
+        .err()
+        .map(|error| format!("{error:?}"))
+        .unwrap_or_else(|| "Ok".to_string());
+    drop(readonly_guard);
+    let live = fs::read(&frequent_path)?;
+    let present = direct.contains_path(&readonly_target, QuickAccess::FrequentFolders)?;
+    let links = find_windows_recent_links_for_target(&readonly_target.to_string_lossy())?;
+    let temps = replacement_temp_files(&frequent_path)?;
+    let readonly_after = fs::metadata(&frequent_path)?.permissions().readonly();
+    let success = commit_result.is_ok()
+        && live != before
+        && present
+        && !links.is_empty()
+        && temps.is_empty()
+        && metadata::verify(&frequent_path).is_ok();
+    let failed_safely = commit_result.is_err()
+        && live == before
+        && !present
+        && links.is_empty()
+        && temps.is_empty()
+        && metadata::verify(&frequent_path).is_ok();
+    checks.require(
+        "edit.occupied.readonly_backing_old_or_new",
+        (success || failed_safely) && !readonly_after,
+        (success, failed_safely, readonly_after, error_text),
+    )?;
+
+    // External commit after session open: stale session must fail, external change stays.
+    let stale_target = targets.join("edit-stale-target");
+    fs::create_dir(&stale_target)?;
+    let mut session = direct.edit(QuickAccess::FrequentFolders)?;
+    session.add_frequent_folder(&stale_target)?;
+    let external_target = targets.join("edit-external-change");
+    fs::create_dir(&external_target)?;
+    direct.add_frequent_folder(&external_target)?;
+    let external_bytes = fs::read(&frequent_path)?;
+    fs::write(root.join("edit-after-external-change.cfb"), &external_bytes)?;
+    let commit_result = session.commit();
+    let error_text = format!("{commit_result:?}");
+    let rejected = matches!(
+        &commit_result,
+        Err(WincentError::DestListConcurrentModification(path)) if path == &frequent_path
+    );
+    let live_external = fs::read(&frequent_path)? == external_bytes;
+    let stale_present = direct.contains_path(&stale_target, QuickAccess::FrequentFolders)?;
+    let external_present = direct.contains_path(&external_target, QuickAccess::FrequentFolders)?;
+    let stale_links = find_windows_recent_links_for_target(&stale_target.to_string_lossy())?;
+    let temps = replacement_temp_files(&frequent_path)?;
+    checks.require(
+        "edit.stale_session_external_change_rejected",
+        rejected
+            && live_external
+            && !stale_present
+            && external_present
+            && stale_links.is_empty()
+            && temps.is_empty(),
+        (error_text, live_external, external_present, temps),
+    )?;
+
+    // Two sessions opened from the same snapshot: first wins, second fails stale.
+    let concurrent_a = targets.join("edit-concurrent-a");
+    let concurrent_b = targets.join("edit-concurrent-b");
+    fs::create_dir(&concurrent_a)?;
+    fs::create_dir(&concurrent_b)?;
+    let mut first = direct.edit(QuickAccess::FrequentFolders)?;
+    let mut second = direct.edit(QuickAccess::FrequentFolders)?;
+    first.add_frequent_folder(&concurrent_a)?;
+    second.add_frequent_folder(&concurrent_b)?;
+    let first_result = first.commit()?;
+    let after_first = fs::read(&frequent_path)?;
+    fs::write(root.join("edit-after-concurrent-first.cfb"), &after_first)?;
+    let parsed_after_first = DestListManager::parse_file(&frequent_path)?;
+    let second_result = second.commit();
+    let error_text = format!("{second_result:?}");
+    let rejected = matches!(
+        &second_result,
+        Err(WincentError::DestListConcurrentModification(path)) if path == &frequent_path
+    );
+    let live_after_first = fs::read(&frequent_path)? == after_first;
+    let first_present = direct.contains_path(&concurrent_a, QuickAccess::FrequentFolders)?;
+    let second_present = direct.contains_path(&concurrent_b, QuickAccess::FrequentFolders)?;
+    let first_links = find_windows_recent_links_for_target(&concurrent_a.to_string_lossy())?;
+    let second_links = find_windows_recent_links_for_target(&concurrent_b.to_string_lossy())?;
+    let temps = replacement_temp_files(&frequent_path)?;
+    checks.require(
+        "edit.concurrent_sessions_first_wins_second_stale",
+        rejected
+            && first_result.items().len() == parsed_after_first.cfb_entries().len()
+            && live_after_first
+            && first_present
+            && !second_present
+            && !first_links.is_empty()
+            && second_links.is_empty()
+            && temps.is_empty(),
+        (error_text, live_after_first, first_links.len(), temps),
+    )?;
+
+    // Recent backing file occupied without share-delete blocks commit before link creation.
+    let recent_target = targets.join("edit-recent-locked.txt");
+    fs::write(&recent_target, b"recent edit lock fixture")?;
+    let before_recent = fs::read(&recent_path)?;
+    let mut recent_session = direct.edit(QuickAccess::RecentFiles)?;
+    recent_session.add_recent_file(&recent_target)?;
+    let hold = HeldFile::start(&root, &recent_path, "read_no_delete", "recent_reader")?;
+    let recent_result = recent_session.commit();
+    let error_text = format!("{recent_result:?}");
+    let rejected = matches!(&recent_result, Err(WincentError::OperationContext { .. }));
+    hold.release()?;
+    let unchanged_recent = fs::read(&recent_path)? == before_recent;
+    let recent_present = direct.contains_path(&recent_target, QuickAccess::RecentFiles)?;
+    let recent_links = find_windows_recent_links_for_target(&recent_target.to_string_lossy())?;
+    let parent_links = find_windows_recent_links_for_target(&targets.to_string_lossy())?;
+    let temps = replacement_temp_files(&recent_path)?;
+    checks.require(
+        "edit.occupied.recent_reader_without_delete_rejected",
+        rejected
+            && unchanged_recent
+            && !recent_present
+            && recent_links.is_empty()
+            && parent_links.is_empty()
+            && temps.is_empty(),
+        error_text,
+    )?;
+    let mut recent_retry = direct.edit(QuickAccess::RecentFiles)?;
+    recent_retry.add_recent_file(&recent_target)?;
+    recent_retry.commit()?;
+    let retry_present = direct.contains_path(&recent_target, QuickAccess::RecentFiles)?;
+    let retry_links = find_windows_recent_links_for_target(&recent_target.to_string_lossy())?;
+    let temps = replacement_temp_files(&recent_path)?;
+    checks.require(
+        "edit.occupied.recent_retry_after_release",
+        retry_present && !retry_links.is_empty() && temps.is_empty(),
+        (retry_present, retry_links.len(), temps),
+    )?;
+
+    // Recovery: a fresh session after all failed cases commits normally.
+    let recovery_target = targets.join("edit-recovery-target");
+    fs::create_dir(&recovery_target)?;
+    let mut recovery = direct.edit(QuickAccess::FrequentFolders)?;
+    recovery.add_frequent_folder(&recovery_target)?;
+    let recovery_result = recovery.commit()?;
+    let recovery_present = direct.contains_path(&recovery_target, QuickAccess::FrequentFolders)?;
+    let recovery_links = find_windows_recent_links_for_target(&recovery_target.to_string_lossy())?;
+    let temps = replacement_temp_files(&frequent_path)?;
+    checks.require(
+        "edit.recovery.commit_after_failures",
+        recovery_result
+            .items()
+            .iter()
+            .any(|entry| normalized(entry.path()) == normalized(&recovery_target))
+            && recovery_present
+            && !recovery_links.is_empty()
+            && temps.is_empty()
+            && metadata::verify(&frequent_path).is_ok(),
+        (recovery_present, recovery_links.len(), temps),
+    )?;
+    checks.check(
+        "suite.completed",
+        true,
+        "edit atomic replacement boundary checks complete",
+    )?;
+    Ok(())
+}
+
+struct HeldFile {
+    child: std::process::Child,
+    ready_path: PathBuf,
+    release_path: PathBuf,
+    label: String,
+    released: bool,
+}
+
+impl HeldFile {
+    fn start(root: &Path, target: &Path, mode: &str, label: &str) -> TestResult<Self> {
+        let ready_path = root.join(format!("hold-{label}-{mode}.ready"));
+        let release_path = root.join(format!("hold-{label}-{mode}.release"));
+        let _ = fs::remove_file(&ready_path);
+        let _ = fs::remove_file(&release_path);
+        let mut child = Command::new(env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "quick_access_manager_diagnostics::file_hold_probe",
+                "--nocapture",
+            ])
+            .env("WINCENT_QAM_HOLD_PATH", target)
+            .env("WINCENT_QAM_HOLD_MODE", mode)
+            .env("WINCENT_QAM_HOLD_READY", &ready_path)
+            .env("WINCENT_QAM_HOLD_RELEASE", &release_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if ready_path.exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait()? {
+                return Err(
+                    format!("hold helper {label}/{mode} exited before ready: {status}").into(),
+                );
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("hold helper {label}/{mode} did not become ready").into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(Self {
+            child,
+            ready_path,
+            release_path,
+            label: format!("{label}/{mode}"),
+            released: false,
+        })
+    }
+
+    fn release(mut self) -> TestResult<()> {
+        fs::write(&self.release_path, b"release")?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                if !status.success() {
+                    return Err(format!("hold helper {} exited with {status}", self.label).into());
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return Err(format!("hold helper {} did not exit", self.label).into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.released = true;
+        let _ = fs::remove_file(&self.ready_path);
+        let _ = fs::remove_file(&self.release_path);
+        Ok(())
+    }
+}
+
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = fs::write(&self.release_path, b"release");
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+struct ReadonlyGuard {
+    path: PathBuf,
+}
+
+impl ReadonlyGuard {
+    fn set(path: &Path) -> TestResult<Self> {
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for ReadonlyGuard {
+    // This suite is Windows-only (`#![cfg(windows)]`); clearing READONLY only
+    // removes FILE_ATTRIBUTE_READONLY and does not touch ACLs.
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn drop(&mut self) {
+        if let Ok(metadata) = fs::metadata(&self.path) {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(&self.path, permissions);
+        }
+    }
+}
+
+fn replacement_temp_files(backing: &Path) -> TestResult<Vec<String>> {
+    let parent = backing.parent().ok_or("backing file has no parent")?;
+    let name = backing
+        .file_name()
+        .ok_or("backing file has no name")?
+        .to_string_lossy();
+    let prefix = format!(".{name}.wincent-");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let candidate = entry.file_name().to_string_lossy().into_owned();
+        if candidate.starts_with(&prefix) && candidate.ends_with(".tmp") {
+            files.push(candidate);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+#[test]
+#[ignore = "VM-only child process used by edit boundary experiments"]
+fn file_hold_probe() -> TestResult {
+    let path = PathBuf::from(env::var("WINCENT_QAM_HOLD_PATH")?);
+    let mode = env::var("WINCENT_QAM_HOLD_MODE")?;
+    let ready = PathBuf::from(env::var("WINCENT_QAM_HOLD_READY")?);
+    let release = PathBuf::from(env::var("WINCENT_QAM_HOLD_RELEASE")?);
+    let mut options = OpenOptions::new();
+    match mode.as_str() {
+        "exclusive" => {
+            options.read(true).write(true).share_mode(0);
+        }
+        "read_no_delete" => {
+            options.read(true).share_mode(FILE_SHARE_READ.0);
+        }
+        "read_delete" => {
+            options
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0);
+        }
+        "read_write_no_delete" => {
+            options
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
+        }
+        other => return Err(format!("unknown hold mode: {other}").into()),
+    }
+    let _file = options.open(&path)?;
+    fs::write(&ready, b"ready")?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !release.exists() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 fn ui_capture(root: &Path, stage: &str) -> TestResult {

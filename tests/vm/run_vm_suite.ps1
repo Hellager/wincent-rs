@@ -20,6 +20,7 @@ param(
     [switch]$ClearStress,
     [switch]$RemoveItemsStress,
     [switch]$AddEntries,
+    [switch]$EditBoundaries,
     [ValidateSet('all', 'add', 'get')][string]$Benchmark = 'all',
     [string]$Series = '',
     [int]$AddIterations = 0,
@@ -39,10 +40,10 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Import-Module (Join-Path $PSScriptRoot 'VmHarness.psm1') -Force -DisableNameChecking
 
 if ($Suite -ne 'full' -and ($IncludeDestListUnitTests -or $EmptyItemsStress -or
-    $ClearStress -or $RemoveItemsStress -or $AddEntries)) {
+    $ClearStress -or $RemoveItemsStress -or $AddEntries -or $EditBoundaries)) {
     throw 'DestList specialty switches require -Suite full'
 }
-if (@($EmptyItemsStress, $ClearStress, $RemoveItemsStress, $AddEntries |
+if (@($EmptyItemsStress, $ClearStress, $RemoveItemsStress, $AddEntries, $EditBoundaries |
     Where-Object { $_ }).Count -gt 1) {
     throw 'Select only one DestList specialty mode'
 }
@@ -50,7 +51,7 @@ if ($Suite -ne 'bench' -and $Benchmark -ne 'all') {
     throw '-Benchmark requires -Suite bench'
 }
 if ($Suite -eq 'bench' -and ($IncludeDestListUnitTests -or $EmptyItemsStress -or
-    $ClearStress -or $RemoveItemsStress -or $AddEntries)) {
+    $ClearStress -or $RemoveItemsStress -or $AddEntries -or $EditBoundaries)) {
     throw 'DestList specialty switches cannot be combined with -Suite bench'
 }
 if ($Suite -eq 'experiment' -and $Benchmark -ne 'all') {
@@ -66,8 +67,8 @@ if ($Platform) { $overrides['WINCENT_VM_PLATFORM'] = $Platform }
 
 $Vm = Initialize-WincentVmHarness -RepoRoot $RepoRoot -Suite $Suite -EnvFile $EnvFile `
     -ProfileName $Profile -Overrides $overrides
-if (($ClearStress -or $EmptyItemsStress -or $RemoveItemsStress -or $AddEntries) -and
-    $Vm.Profile.direct_write -ne 'supported') {
+if (($ClearStress -or $EmptyItemsStress -or $RemoveItemsStress -or $AddEntries -or
+    $EditBoundaries) -and $Vm.Profile.direct_write -ne 'supported') {
     throw "DestList specialty modes require a profile with supported direct writes"
 }
 New-WincentEvidenceDirectory -Suite $Suite -EvidenceDir $EvidenceDir | Out-Null
@@ -111,6 +112,7 @@ function Invoke-QamSuite {
         [switch]$StressClear,
         [switch]$StressRemove,
         [switch]$DirectAdd,
+        [switch]$EditBoundary,
         [int]$Timeout
     )
     $Vm = Get-WincentVmContext
@@ -143,6 +145,7 @@ function Invoke-QamSuite {
         clear_stress = [bool]$StressClear
         remove_items_stress = [bool]$StressRemove
         add_entries = [bool]$DirectAdd
+        edit_boundaries = [bool]$EditBoundary
         source_commit = $commit
         suite = $SuiteName
     }
@@ -470,7 +473,8 @@ try {
             Invoke-QamSuite -SuiteName 'full' -IncludeDestList:$IncludeDestListUnitTests `
                 -StressEmpty:$EmptyItemsStress -StressClear:$ClearStress `
                 -StressRemove:$RemoveItemsStress `
-                -DirectAdd:$AddEntries -Timeout $(if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } else { 1500 })
+                -DirectAdd:$AddEntries -EditBoundary:$EditBoundaries `
+                -Timeout $(if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } else { 1500 })
         }
         'bench' {
             $addIters = if ($AddIterations -gt 0) { $AddIterations } else {

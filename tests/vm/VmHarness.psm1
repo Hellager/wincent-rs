@@ -255,17 +255,20 @@ function Invoke-WincentVmrun {
         -TimeoutSeconds $TimeoutSeconds -AllowFailure:$AllowFailure
 }
 
+# Guest control calls can briefly stall while the guest is under heavy Shell
+# load. A 30s timeout aborted a valid destructive run mid-suite; allow up to
+# 90s so transient stalls do not discard the whole test round.
 function Test-WincentGuestPath {
     param([Parameter(Mandatory = $true)][string]$Path)
     $result = Invoke-WincentVmrun -Arguments @('fileExistsInGuest', (Get-WincentVmContext).Vmx, $Path) `
-        -Guest -AllowFailure -TimeoutSeconds 30
+        -Guest -AllowFailure -TimeoutSeconds 90
     return $result.ExitCode -eq 0
 }
 
 function Test-WincentGuestDirectory {
     param([Parameter(Mandatory = $true)][string]$Path)
     $result = Invoke-WincentVmrun -Arguments @('directoryExistsInGuest', (Get-WincentVmContext).Vmx, $Path) `
-        -Guest -AllowFailure -TimeoutSeconds 30
+        -Guest -AllowFailure -TimeoutSeconds 90
     return $result.ExitCode -eq 0
 }
 

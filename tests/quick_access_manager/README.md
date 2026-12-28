@@ -38,7 +38,10 @@ must permit VMware guest operations and restarting that user's Explorer.
    broad `empty_entries_with_broad_link_cleanup` type-based cleanup.
    `-ClearStress -TimeoutSeconds 7200` compares native and direct scoped
    clear with 205 recent files, 23 pins, and 105 unpinned folders per phase.
-   Both use the same VM snapshot, backup, and restoration path.
+   `-EditBoundaries` runs DestListEditSession staged preview/discard/commit,
+   occupied backing-file share-mode, stale/concurrent session, and
+   temporary-file cleanup boundary checks. All use the same VM snapshot,
+   backup, and restoration path.
 
    The historical `run_quick_access_manager_vm.ps1` entry point remains as a
    compatibility wrapper around `tests/vm/run_vm_suite.ps1`.

@@ -34,6 +34,17 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 CFB 和 Explorer 截图。`final-state.json` 与 `host-result.json` 分别记录
 guest 文件恢复和整机快照回滚。
 
+`DestListEditSession` 原子替换与占用边界专项：
+
+```powershell
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -EditBoundaries -IncludeDestListUnitTests
+```
+
+该模式覆盖 staged preview/discard/commit、原 DestList/CFB 被独占/读写/仅读共享
+（含与不含 delete 共享）占用、只读属性、stale 与并发 session、Recent 占用后重试、
+失败后原 CFB 不变和临时文件清理等边界。
+
 `DestListManager::empty_entries` 压力与性能专项（仅在 `.env` 指定的 Win10 VM 内运行）：
 
 ```powershell

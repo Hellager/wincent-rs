@@ -85,6 +85,8 @@ DestList 专项模式仍通过 `full` 运行：
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -AddEntries -IncludeDestListUnitTests
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -EditBoundaries -IncludeDestListUnitTests
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -RemoveItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
@@ -108,6 +110,7 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 | `-TimeoutSeconds` | 套件完成超时 |
 | `-IncludeDestListUnitTests` | `full` 时运行 DestList 单元测试 |
 | `-AddEntries`、`-RemoveItemsStress`、`-EmptyItemsStress` | `full` 的 DestList 专项模式 |
+| `-EditBoundaries` | `full` 的 `DestListEditSession` preview/discard/commit、原 CFB 占用共享模式、stale/并发 session 与临时文件清理边界试验 |
 | `-ClearStress` | `full` 的原生/直接大规模分类清空对比；与其他专项模式互斥 |
 
 VM 凭据也可以通过 `-Vmx`、`-Vmrun`、`-VmPassword`、`-GuestUser` 和
