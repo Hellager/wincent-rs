@@ -104,9 +104,6 @@ fn rewrite_selected(
     if let Some(position) = update.position_value() {
         set_position(&mut entries, target_id, kind, position)?;
     }
-    if kind == DestListKind::FrequentFolders && update.position_value().is_some() {
-        normalize_frequent_ranks(&mut entries)?;
-    }
 
     let dest_bytes = build_destlist(old_dest, &mut entries)?;
     let rewritten = super::cfb::replace_stream(
@@ -308,30 +305,6 @@ fn assign_pin_order(entries: &mut [MutableEntry], ids: &[u64]) -> WincentResult<
         let index = entry_index(entries, entry_id)?;
         entries[index].pin_status = i32::try_from(order).map_err(|_| {
             WincentError::DestListParse("Frequent Folder pin order overflow".to_string())
-        })?;
-    }
-    Ok(())
-}
-
-fn normalize_frequent_ranks(entries: &mut [MutableEntry]) -> WincentResult<()> {
-    let mut unpinned: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.pin_status < 0)
-        .map(|entry| (entry.rank, entry.entry_id))
-        .collect();
-    unpinned.sort_unstable();
-
-    let mut pinned: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.pin_status >= 0)
-        .map(|entry| (entry.pin_status, entry.entry_id))
-        .collect();
-    pinned.sort_unstable();
-
-    for (rank, (_, entry_id)) in unpinned.into_iter().chain(pinned).enumerate() {
-        let index = entry_index(entries, entry_id)?;
-        entries[index].rank = i32::try_from(rank).map_err(|_| {
-            WincentError::DestListParse("Frequent Folder rank overflow".to_string())
         })?;
     }
     Ok(())
@@ -602,6 +575,62 @@ mod tests {
         assert_eq!(target.score(), 0.0);
         assert_eq!(target.last_access_filetime(), Some(0));
         assert!(parsed.cfb_info().stream("1").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn frequent_unpinned_position_update_preserves_pinned_ranks() -> WincentResult<()> {
+        let source = build_test_cfb(&[
+            test_entry(1, "C:\\Pinned0", 0.0, 100, 0, 4, 3),
+            test_entry(2, "C:\\Pinned1", 0.0, 100, 1, 5, 3),
+            test_entry(3, "C:\\First", 3.0, 100, -1, 0, 3),
+            test_entry(4, "C:\\Second", 3.0, 200, -1, 1, 3),
+            test_entry(5, "C:\\Third", 3.0, 300, -1, 2, 3),
+        ]);
+
+        let rewritten = rewrite_cfb_bytes(
+            source,
+            DestListKind::FrequentFolders,
+            QuickAccess::FrequentFolders,
+            "C:\\Third",
+            DestListItemUpdate::new().with_position(DestListPosition::First),
+        )?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
+        let entries = parsed.dest_list().entries();
+
+        assert_eq!(entry_by_id(entries, 1).rank(), 4);
+        assert_eq!(entry_by_id(entries, 2).rank(), 5);
+        assert_eq!(entry_by_id(entries, 5).rank(), 0);
+        assert_eq!(entry_by_id(entries, 3).rank(), 1);
+        assert_eq!(entry_by_id(entries, 4).rank(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn frequent_pinned_position_update_preserves_all_ranks() -> WincentResult<()> {
+        let source = build_test_cfb(&[
+            test_entry(1, "C:\\Pinned0", 0.0, 100, 0, 4, 3),
+            test_entry(2, "C:\\Pinned1", 0.0, 100, 1, 5, 3),
+            test_entry(3, "C:\\First", 3.0, 100, -1, 0, 3),
+            test_entry(4, "C:\\Second", 3.0, 200, -1, 1, 3),
+        ]);
+
+        let rewritten = rewrite_cfb_bytes(
+            source,
+            DestListKind::FrequentFolders,
+            QuickAccess::FrequentFolders,
+            "C:\\Pinned1",
+            DestListItemUpdate::new().with_position(DestListPosition::First),
+        )?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
+        let entries = parsed.dest_list().entries();
+
+        assert_eq!(entry_by_id(entries, 2).pin_order(), Some(0));
+        assert_eq!(entry_by_id(entries, 1).pin_order(), Some(1));
+        assert_eq!(entry_by_id(entries, 1).rank(), 4);
+        assert_eq!(entry_by_id(entries, 2).rank(), 5);
+        assert_eq!(entry_by_id(entries, 3).rank(), 0);
+        assert_eq!(entry_by_id(entries, 4).rank(), 1);
         Ok(())
     }
 

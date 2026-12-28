@@ -18,10 +18,11 @@
 //!    logical DestList stream. Truncated tails and trailing bytes produce
 //!    warnings; each entry records its checksum validity and per-entry
 //!    diagnostics.
-//! 4. Entries whose raw path starts with `knownfolder:` or `::` resolve a
-//!    display path from the numeric Shell Link stream (`LinkInfo` local path,
-//!    network path, then `StringData` relative path); the raw path is retained
-//!    when the stream is missing or unusable.
+//! 4. Entries resolve a display path from the numeric Shell Link stream when
+//!    possible (`LinkInfo` local path, network path, then `StringData` relative
+//!    path for `knownfolder:`/`::` entries); the raw path is retained when the
+//!    stream is missing or unusable. Ordinary entries prefer a valid Shell Link
+//!    local/network target because the stored raw path can be stale.
 //!
 //! ## Rule evaluation and UI filtering
 //!
@@ -168,9 +169,10 @@ pub struct DestListRuleSet {
     pub frequent_normal_slots: i32,
     /// Sorts Frequent Folders candidates by `rank` ascending.
     ///
-    /// v4 additionally breaks rank ties by newest interaction first, then
-    /// highest entry number first. v6 observed direct-write order uses rank
-    /// ascending only.
+    /// v4 additionally treats the legacy `rank = -1` default-folder state as
+    /// unranked (eligible after ranked entries), breaks ties by newest
+    /// interaction first, then entry number; unranked ties use ascending entry
+    /// number. v6 observed direct-write order uses rank ascending only.
     pub frequent_sort_by_rank: bool,
 }
 
@@ -1366,16 +1368,24 @@ fn frequent_folder_entries_v4(
             entry.pin_order.is_none()
                 && entry_passes_reserved_78_filter(entry, rules)
                 && entry.count >= rules.frequent_min_access_count
-                && entry.rank >= 0
+                // Fresh v4 profiles can keep unpinned system folders at rank -1
+                // while Explorer still returns them (observed on Windows 10 1809).
+                && entry.rank >= -1
         })
         .cloned()
         .collect();
     if rules.frequent_sort_by_rank {
         frequent_candidates.sort_by(|left, right| {
-            left.rank
-                .cmp(&right.rank)
+            frequent_v4_rank_key(left.rank)
+                .cmp(&frequent_v4_rank_key(right.rank))
                 .then_with(|| right.last_access_filetime.cmp(&left.last_access_filetime))
-                .then_with(|| (right.entry_id as u32).cmp(&(left.entry_id as u32)))
+                .then_with(|| {
+                    if left.rank < 0 && right.rank < 0 {
+                        (left.entry_id as u32).cmp(&(right.entry_id as u32))
+                    } else {
+                        (right.entry_id as u32).cmp(&(left.entry_id as u32))
+                    }
+                })
         });
     }
     if rules.dedupe_windows_paths {
@@ -1388,6 +1398,10 @@ fn frequent_folder_entries_v4(
 
     pinned.extend(frequent_candidates);
     pinned
+}
+
+fn frequent_v4_rank_key(rank: i32) -> i32 {
+    if rank < 0 { i32::MAX } else { rank }
 }
 
 fn recent_file_entries(entries: &[DestListEntry], rules: &DestListRuleSet) -> Vec<DestListEntry> {
@@ -1859,28 +1873,24 @@ fn resolve_path(cfb: &CompoundFile, stream_name: &str, raw_path: &str) -> Resolv
     let mut warnings = Vec::new();
 
     let needs_link_resolution = starts_with_known_folder(raw_path) || raw_path.starts_with("::");
-    if !needs_link_resolution {
-        return ResolvedPath {
-            best_path: raw_path.to_string(),
-            path_sources,
-            warnings,
-        };
-    }
-
     let linked_lnk = match cfb.stream(stream_name) {
         Some(stream) => parse_shell_link_summary(stream),
         None => {
-            warnings.push(Diagnostic::warning(
-                "destlist.link",
-                format!("missing Shell Link stream `{stream_name}`"),
-            ));
+            if needs_link_resolution {
+                warnings.push(Diagnostic::warning(
+                    "destlist.link",
+                    format!("missing Shell Link stream `{stream_name}`"),
+                ));
+            }
             None
         }
     };
 
     let mut best_path = None;
     if let Some(link) = linked_lnk {
-        warnings.extend(link.warnings);
+        if needs_link_resolution {
+            warnings.extend(link.warnings);
+        }
         if let Some(path) = link.local_path {
             path_sources.push(PathSource::new("lnk.linkinfo.local", path.clone()));
             best_path = Some(path);
@@ -1896,13 +1906,13 @@ fn resolve_path(cfb: &CompoundFile, stream_name: &str, raw_path: &str) -> Resolv
                 "lnk.stringdata.relative_path",
                 path.clone(),
             ));
-            if best_path.is_none() {
+            if best_path.is_none() && needs_link_resolution {
                 best_path = Some(path);
             }
         }
     }
 
-    if best_path.is_none() {
+    if best_path.is_none() && needs_link_resolution {
         warnings.push(Diagnostic::warning(
             "destlist.path",
             format!("could not resolve Shell Link path for `{raw_path}`"),
@@ -2275,7 +2285,7 @@ fn looks_like_utf16_ascii_hostname(bytes: &[u8]) -> bool {
         }
         saw_character = true;
     }
-    false
+    saw_character
 }
 
 fn decode_single_byte_nul_padded(bytes: &[u8]) -> String {
@@ -2570,6 +2580,36 @@ mod tests {
                 DestListKind::FrequentFolders,
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn frequent_v4_unranked_system_folders_remain_visible_after_ranked_entries() {
+        let mut pinned = dest_list_entry_for_test("C:\\Users\\user\\Desktop", 1, 1, 2, 3, Some(0));
+        pinned.last_access_filetime = Some(100);
+        let mut videos = dest_list_entry_for_test("C:\\Users\\user\\Videos", 6, 6, -1, 3, None);
+        videos.last_access_filetime = Some(100);
+        let mut music = dest_list_entry_for_test("C:\\Users\\user\\Music", 5, 5, -1, 3, None);
+        music.last_access_filetime = Some(100);
+        let mut ranked = dest_list_entry_for_test("C:\\Ranked", 7, 7, 0, 3, None);
+        ranked.last_access_filetime = Some(100);
+        let mut low_count = dest_list_entry_for_test("C:\\LowCount", 8, 8, -1, 2, None);
+        low_count.last_access_filetime = Some(100);
+
+        let visible = visible_entries_for_kind(
+            &dest_list_for_test(4, vec![pinned, videos, music, ranked, low_count]),
+            DestListKind::FrequentFolders,
+        );
+        let paths: Vec<_> = visible.iter().map(DestListEntry::path).collect();
+
+        assert_eq!(
+            paths,
+            vec![
+                "C:\\Users\\user\\Desktop",
+                "C:\\Ranked",
+                "C:\\Users\\user\\Music",
+                "C:\\Users\\user\\Videos",
+            ]
         );
     }
 
@@ -3134,6 +3174,38 @@ mod tests {
         }
 
         assert_eq!(decode_hostname(&bytes), "HOST");
+    }
+
+    #[test]
+    fn decode_hostname_supports_full_width_utf16_ascii_text() {
+        let mut bytes = [0_u8; 16];
+        for (index, code_unit) in "HOSTNAME".encode_utf16().enumerate() {
+            bytes[index * 2..index * 2 + 2].copy_from_slice(&code_unit.to_le_bytes());
+        }
+
+        assert_eq!(decode_hostname(&bytes), "HOSTNAME");
+    }
+
+    #[test]
+    fn parse_bytes_prefers_shell_link_path_for_ordinary_raw_path() -> WincentResult<()> {
+        let raw_path = "Z:\\Original\\report.txt";
+        let dest_list = build_dest_list(raw_path);
+        let lnk = build_lnk_with_link_info(Some(("C:\\Original", "report.txt")), None, None);
+        let mut compound =
+            ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))
+                .map_err(WincentError::Io)?;
+        compound.create_stream("/DestList")?.write_all(&dest_list)?;
+        compound.create_stream("/2a")?.write_all(&lnk)?;
+        compound.flush().map_err(WincentError::Io)?;
+        let parsed = parse_bytes_with_kind(
+            compound.into_inner().into_inner(),
+            DestListKind::RecentFiles,
+        )?;
+        let entry = &parsed.dest_list().entries()[0];
+
+        assert_eq!(entry.raw_path(), raw_path);
+        assert_eq!(entry.path(), "C:\\Original\\report.txt");
+        Ok(())
     }
 
     #[test]

@@ -10,7 +10,7 @@ mod clear_stress;
 mod metadata;
 mod shell;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::destlist::{
     DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListItemUpdate, DestListKind,
-    DestListManager, create_recent_links,
+    DestListManager, DestListPosition, create_recent_links,
 };
 use crate::recent_links::find_windows_recent_links_for_target;
 use wincent::prelude::*;
@@ -231,8 +231,10 @@ fn add_entries_vm() -> TestResult {
     let mut checks = Checks::new(&root)?;
     let targets = root.join("targets");
     fs::create_dir_all(&targets)?;
-    let direct = DestListManager::new();
-    let native = QuickAccessManager::new();
+    let direct = DestListManager::with_timeout(Duration::from_secs(60))?;
+    let native = QuickAccessManager::builder()
+        .timeout(Duration::from_secs(60))
+        .build();
     let native_parent = targets.join("native-parent");
     let direct_parent = targets.join("direct-parent");
     fs::create_dir(&native_parent)?;
@@ -241,6 +243,90 @@ fn add_entries_vm() -> TestResult {
     let recent_file = direct_parent.join("01 DIRECT RECENT.txt");
     fs::write(&native_file, b"native reference")?;
     fs::write(&recent_file, b"direct recent")?;
+
+    // Verify the observed rank -1 legacy/default Frequent behavior against the
+    // live 1809 Shell oracle: unranked unpinned system folders remain visible.
+    let unranked_fixture: Vec<_> = direct
+        .entries(QuickAccess::FrequentFolders)?
+        .into_iter()
+        .filter(|entry| !entry.is_pinned() && entry.count() >= 3 && entry.score() > 0.0)
+        .collect();
+    checks.require(
+        "rank_minus_one.fixture",
+        unranked_fixture.len() >= 2,
+        unranked_fixture.len(),
+    )?;
+    let original_unranked: Vec<_> = unranked_fixture
+        .iter()
+        .map(|entry| (entry.entry_id(), entry.path().to_string(), entry.rank()))
+        .collect();
+    for entry in &unranked_fixture {
+        let updated = direct.update_item(
+            entry.path(),
+            QuickAccess::FrequentFolders,
+            DestListItemUpdate::new().with_rank(-1),
+        )?;
+        checks.check(
+            &format!("rank_minus_one.updated.{}", entry.entry_id()),
+            updated.rank() == -1,
+            updated.rank(),
+        )?;
+    }
+    let marked_entries = direct.entries(QuickAccess::FrequentFolders)?;
+    let marked_ok = unranked_fixture.iter().all(|original| {
+        marked_entries
+            .iter()
+            .any(|entry| entry.entry_id() == original.entry_id() && entry.rank() == -1)
+    });
+    checks.require("rank_minus_one.rank_persisted", marked_ok, &marked_entries)?;
+    native.refresh()?;
+    let after_refresh_entries = direct.entries(QuickAccess::FrequentFolders)?;
+    let remains_unranked = unranked_fixture.iter().all(|original| {
+        after_refresh_entries
+            .iter()
+            .any(|entry| entry.entry_id() == original.entry_id() && entry.rank() == -1)
+    });
+    checks.require(
+        "rank_minus_one.remains_unranked_after_refresh",
+        remains_unranked,
+        &after_refresh_entries,
+    )?;
+    let shell_unranked = shell::query(QuickAccess::FrequentFolders)?;
+    let ui_unranked = direct.ui_entries(QuickAccess::FrequentFolders)?;
+    let unranked_shell_visible = unranked_fixture.iter().all(|entry| {
+        shell_unranked
+            .iter()
+            .any(|path| normalized(path) == normalized(entry.path()))
+    });
+    let unranked_ui_visible = unranked_fixture.iter().all(|entry| {
+        ui_unranked
+            .iter()
+            .any(|visible| normalized(visible.path()) == normalized(entry.path()))
+    });
+    checks.require(
+        "rank_minus_one.shell_visible",
+        unranked_shell_visible,
+        (&unranked_fixture, &shell_unranked),
+    )?;
+    checks.require(
+        "rank_minus_one.ui_visible",
+        unranked_ui_visible,
+        (
+            &unranked_fixture,
+            ui_unranked
+                .iter()
+                .map(|entry| entry.path().to_string())
+                .collect::<Vec<_>>(),
+        ),
+    )?;
+    for (_, path, rank) in original_unranked {
+        direct.update_item(
+            &path,
+            QuickAccess::FrequentFolders,
+            DestListItemUpdate::new().with_rank(rank),
+        )?;
+    }
+
     native.add_item(&native_file)?;
     checks.require(
         "add.native_reference",
@@ -306,6 +392,11 @@ fn add_entries_vm() -> TestResult {
 
     let folder = targets.join("02 DIRECT FREQUENT");
     fs::create_dir(&folder)?;
+    let before_frequent_add: HashMap<u64, (bool, i32)> = frequent
+        .cfb_entries()
+        .iter()
+        .map(|entry| (entry.entry_id(), (entry.is_pinned(), entry.rank())))
+        .collect();
     let unpinned = direct.add_frequent_folder(&folder)?;
     let frequent = DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
     checks.require(
@@ -319,6 +410,26 @@ fn add_entries_vm() -> TestResult {
                 .iter()
                 .any(|item| item.entry_id() == unpinned.entry_id()),
         (unpinned.rank(), unpinned.count(), unpinned.score()),
+    )?;
+    checks.require(
+        "add.frequent.pinned_ranks_unchanged",
+        frequent.cfb_entries().iter().all(|entry| {
+            let Some((was_pinned, previous_rank)) = before_frequent_add.get(&entry.entry_id())
+            else {
+                return entry.entry_id() == unpinned.entry_id() && entry.rank() == 0;
+            };
+            if *was_pinned || *previous_rank < 0 {
+                entry.rank() == *previous_rank
+            } else {
+                entry.rank() == previous_rank + 1
+            }
+        }),
+        frequent
+            .cfb_entries()
+            .iter()
+            .filter(|entry| entry.is_pinned() || entry.rank() < 0)
+            .map(|entry| (entry.entry_id(), entry.is_pinned(), entry.rank()))
+            .collect::<Vec<_>>(),
     )?;
     native.refresh()?;
     let frequent_shell = shell::query(QuickAccess::FrequentFolders)?;
@@ -431,6 +542,70 @@ fn add_entries_vm() -> TestResult {
             native_frequent.dest_list().add_delete_action_count(),
         ),
     )?;
+
+    let ranks_before_unpinned_move: HashMap<u64, (bool, i32)> = native_frequent
+        .cfb_entries()
+        .iter()
+        .map(|entry| (entry.entry_id(), (entry.is_pinned(), entry.rank())))
+        .collect();
+    direct.update_item(
+        &folder,
+        QuickAccess::FrequentFolders,
+        DestListItemUpdate::new().with_position(DestListPosition::Last),
+    )?;
+    let after_unpinned_move =
+        DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
+    checks.require(
+        "update.unpinned_position_preserves_pinned_ranks",
+        after_unpinned_move.cfb_entries().iter().all(|entry| {
+            let Some((was_pinned, previous_rank)) =
+                ranks_before_unpinned_move.get(&entry.entry_id())
+            else {
+                return false;
+            };
+            !*was_pinned || entry.rank() == *previous_rank
+        }),
+        after_unpinned_move
+            .cfb_entries()
+            .iter()
+            .filter(|entry| entry.is_pinned())
+            .map(|entry| (entry.entry_id(), entry.rank()))
+            .collect::<Vec<_>>(),
+    )?;
+
+    let ranks_before_pinned_move: HashMap<u64, i32> = after_unpinned_move
+        .cfb_entries()
+        .iter()
+        .map(|entry| (entry.entry_id(), entry.rank()))
+        .collect();
+    direct.update_item(
+        &native_pinned_path,
+        QuickAccess::FrequentFolders,
+        DestListItemUpdate::new().with_position(DestListPosition::First),
+    )?;
+    let after_pinned_move =
+        DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
+    let moved_pinned = after_pinned_move
+        .cfb_entries()
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&native_pinned_path))
+        .ok_or("moved pinned entry missing")?;
+    checks.require(
+        "update.pinned_position_preserves_ranks",
+        moved_pinned.pin_order() == Some(0)
+            && after_pinned_move.cfb_entries().iter().all(|entry| {
+                ranks_before_pinned_move.get(&entry.entry_id()) == Some(&entry.rank())
+            }),
+        (
+            moved_pinned.pin_order(),
+            after_pinned_move
+                .cfb_entries()
+                .iter()
+                .map(|entry| (entry.entry_id(), entry.rank()))
+                .collect::<Vec<_>>(),
+        ),
+    )?;
+
     let native_second = native_parent.join("native-second.txt");
     let direct_second = direct_parent.join("direct-second.txt");
     fs::write(&native_second, b"native second visit")?;

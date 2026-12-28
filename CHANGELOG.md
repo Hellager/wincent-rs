@@ -95,6 +95,14 @@
   canonicalization deferred until a raw path comparison misses.
 
 ### Fixed
+- Frequent Folders v4 queries retain unpinned system folders whose persisted
+  `rank` is `-1`, ordering unranked entries after ranked entries instead of
+  filtering them out.
+- Frequent Folders direct additions and position updates no longer rewrite
+  pinned or unrelated entries' ranks.
+- Shell Link path resolution prefers a valid embedded local/network target for
+  ordinary DestList entries, and `DestListManager::entries` treats a missing
+  backing file as an empty list.
 - Invalid file-name and NUL-containing paths are reported as
   `WincentError::InvalidPath` instead of `WincentError::Io`.
 - Path conversion rejects non-Unicode OS paths with `WincentError::InvalidPath`

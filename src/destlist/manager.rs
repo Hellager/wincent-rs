@@ -13,9 +13,11 @@ use crate::{QuickAccess, WincentResult};
 use super::DestListEditSession;
 #[cfg(test)]
 use super::DestListItemUpdate;
+#[cfg(test)]
+use super::parser::parse_file;
 use super::parser::{
     AutomaticDestinations, DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListKind,
-    frequent_folders_dest_path, parse_file, parse_file_if_exists, recent_files_dest_path,
+    frequent_folders_dest_path, parse_file_if_exists, recent_files_dest_path,
 };
 
 /// Direct reader and writer for Explorer's Quick Access DestList files.
@@ -98,11 +100,11 @@ impl DestListManager {
     /// Returns file I/O or DestList parsing errors.
     pub fn entries(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
         match qa_type {
-            QuickAccess::RecentFiles => Ok(parse_recent()?.cfb_entries().to_vec()),
-            QuickAccess::FrequentFolders => Ok(parse_frequent()?.cfb_entries().to_vec()),
+            QuickAccess::RecentFiles => entries_if_exists(recent_files_dest_path()?),
+            QuickAccess::FrequentFolders => entries_if_exists(frequent_folders_dest_path()?),
             QuickAccess::All => {
-                let mut entries = parse_recent()?.cfb_entries().to_vec();
-                entries.extend_from_slice(parse_frequent()?.cfb_entries());
+                let mut entries = entries_if_exists(recent_files_dest_path()?)?;
+                entries.extend(entries_if_exists(frequent_folders_dest_path()?)?);
                 Ok(entries)
             }
         }
@@ -393,12 +395,11 @@ fn ui_entries_if_exists(
     ui_entries(parsed, apply_recent_limit)
 }
 
-fn parse_recent() -> WincentResult<AutomaticDestinations> {
-    parse_file(recent_files_dest_path()?)
-}
-
-fn parse_frequent() -> WincentResult<AutomaticDestinations> {
-    parse_file(frequent_folders_dest_path()?)
+fn entries_if_exists(path: PathBuf) -> WincentResult<Vec<DestListEntry>> {
+    let Some(parsed) = parse_file_if_exists(path)? else {
+        return Ok(Vec::new());
+    };
+    Ok(parsed.cfb_entries().to_vec())
 }
 
 pub(super) fn ui_entries(
@@ -427,6 +428,18 @@ mod tests {
             TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         assert!(ui_entries_if_exists(path, true)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_backing_file_has_no_raw_entries() -> WincentResult<()> {
+        static TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "wincent-missing-raw-{}-{}.automaticDestinations-ms",
+            std::process::id(),
+            TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        assert!(entries_if_exists(path)?.is_empty());
         Ok(())
     }
 

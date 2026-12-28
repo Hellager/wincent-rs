@@ -244,7 +244,7 @@ DestListManager (recent = files, frequent = folders):
     removes all entries in the selected list, including pinned folders.
 
 Writes modify Explorer's DestList backing file and Recent shortcuts.
-Only Windows 10 DestList v4 is writable; v6 is read-only.
+DestList v4 and v6 are writable; other persisted versions are rejected.
 "#
     );
 }
