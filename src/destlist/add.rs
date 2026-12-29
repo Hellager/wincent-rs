@@ -1,4 +1,30 @@
-//! Direct DestList v4/v6 creation for Recent Files and Frequent Folders.
+//! Direct DestList v4/v6 creation and folder-usage updates.
+//!
+//! [`rewrite_add_entry_bytes`] and [`rewrite_folder_usage_bytes`] are
+//! byte-level staging operations behind `DestListEditSession` in
+//! `destlist/edit.rs`. Both accept the editor states permitted by
+//! `destlist::validation::validate_editor_input`, update the DestList header
+//! and entry table for one path, and rewrite only the affected CFB streams
+//! while preserving unrelated streams and storages.
+//!
+//! Creation behavior follows the observed Explorer v4/v6 writers:
+//! - [`AddMode::RecentFile`] inserts a rank `-1` entry, advances the action
+//!   counter by two, and records the new entry id and score counter.
+//! - [`AddMode::FrequentFolder`] inserts an unpinned rank `0` entry and shifts
+//!   only nonnegative unpinned ranks; pinned ranks stay unchanged.
+//! - [`AddMode::PinnedFrequentFolder`] appends to the pinned group using the
+//!   current pinned count as pin order, without shifting ranks or adding usage.
+//! - [`AddMode::FolderUsage`] updates an existing folder's score, FILETIME,
+//!   count, checksum, score counter, and action counter, coalescing visits
+//!   within one minute. A missing folder is created through
+//!   [`rewrite_add_entry_bytes`].
+//!
+//! Uninitialized files choose the platform default version: v6 on Windows 11
+//! build 22000 and later, v4 otherwise. V6 rewrites create the observed
+//! four-byte zero `DestListPropertyStore` stream when it is absent. Recent
+//! `.lnk` creation/deletion happens after commit through
+//! [`create_recent_links`] and the Recent-link cleanup helpers, not during
+//! byte staging.
 
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -41,17 +67,25 @@ const PKEY_APP_USER_MODEL_IS_DEST_LIST_LINK: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
     pid: 7,
 };
+/// Explorer coalesces visits to the same parent folder within one minute.
+const FOLDER_USAGE_COALESCE_WINDOW: u64 = 60 * 10_000_000;
 
+/// Kind of entry or usage record staged by this module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AddMode {
+    /// New Recent Files entry with a fresh numeric Shell Link payload.
     RecentFile,
+    /// New visible unpinned Frequent Folders entry at rank `0`.
     FrequentFolder,
+    /// New pinned Frequent Folders entry appended to the pin group.
     PinnedFrequentFolder,
+    /// Increment or create usage for a parent folder in Frequent Folders.
     FolderUsage,
 }
 
 impl AddMode {
-    pub(super) const fn kind(self) -> DestListKind {
+    /// Returns the DestList kind this mode can be applied to.
+    pub(super) const fn dest_list_kind(self) -> DestListKind {
         match self {
             Self::RecentFile => DestListKind::RecentFiles,
             Self::FrequentFolder | Self::PinnedFrequentFolder | Self::FolderUsage => {
@@ -61,7 +95,11 @@ impl AddMode {
     }
 }
 
-pub(super) fn rewrite_add_bytes(
+/// Stages a new DestList entry plus its numeric Shell Link stream bytes.
+///
+/// Rejects a target that already exists under normalized path comparison,
+/// wrong target file/directory types, and mismatched `kind`/`mode` pairs.
+pub(super) fn rewrite_add_entry_bytes(
     original: Vec<u8>,
     kind: DestListKind,
     qa_type: QuickAccess,
@@ -69,7 +107,7 @@ pub(super) fn rewrite_add_bytes(
     timeout: std::time::Duration,
     mode: AddMode,
 ) -> WincentResult<Vec<u8>> {
-    if kind != mode.kind() {
+    if kind != mode.dest_list_kind() {
         return Err(WincentError::InvalidArgument(
             "add mode does not match the DestList kind".to_string(),
         ));
@@ -105,21 +143,21 @@ pub(super) fn rewrite_add_bytes(
     }
 
     let entry_id = next_entry_id(&parsed)?;
-    let numeric_stream = create_destlist_shell_link(target_path, timeout)?;
+    let shell_link_payload = create_dest_list_shell_link(target_path, timeout)?;
     let version = if parsed.dest_list().version() == 0 {
         default_dest_list_version()?
     } else {
         parsed.dest_list().version()
     };
-    let old_dest = parsed
+    let old_dest_list = parsed
         .cfb_info()
         .stream("DestList")
         .map_or_else(Vec::new, |stream| stream.data().to_vec());
-    let (dest_bytes, stream_name) = build_destlist(
+    let (dest_list_bytes, stream_name) = build_dest_list(
         parsed.dest_list().entries(),
-        &old_dest,
+        &old_dest_list,
         target_path,
-        &numeric_stream,
+        &shell_link_payload,
         kind,
         version,
         entry_id,
@@ -127,15 +165,20 @@ pub(super) fn rewrite_add_bytes(
     )?;
     let rewritten = replace_cfb_streams(
         original,
-        &dest_bytes,
+        &dest_list_bytes,
         &stream_name,
-        &numeric_stream,
+        &shell_link_payload,
         version,
     )?;
     validate_rewritten(&rewritten, kind, target_path, &stream_name, mode)?;
     Ok(rewritten)
 }
 
+/// Records one parent-folder visit in staged Frequent Folders bytes.
+///
+/// Existing entries are coalesced within [`FOLDER_USAGE_COALESCE_WINDOW`];
+/// missing entries are created through [`rewrite_add_entry_bytes`] using
+/// [`AddMode::FolderUsage`].
 pub(super) fn rewrite_folder_usage_bytes(
     original: Vec<u8>,
     target_path: &str,
@@ -150,7 +193,7 @@ pub(super) fn rewrite_folder_usage_bytes(
             || path_comparisons.paths_equal(entry.raw_path(), target_path)
     });
     let Some(existing) = matching else {
-        return rewrite_add_bytes(
+        return rewrite_add_entry_bytes(
             original,
             kind,
             QuickAccess::FrequentFolders,
@@ -159,12 +202,12 @@ pub(super) fn rewrite_folder_usage_bytes(
             AddMode::FolderUsage,
         );
     };
-    let now = filetime_now();
+    let now = current_filetime();
     // Explorer coalesces nearby visits to the same parent folder.
     if !should_record_folder_usage(existing.last_access_filetime(), now) {
         return Ok(original);
     }
-    let mut dest = parsed
+    let mut dest_list_bytes = parsed
         .cfb_info()
         .stream("DestList")
         .ok_or_else(|| WincentError::DestListParse("missing DestList stream".to_string()))?
@@ -176,29 +219,43 @@ pub(super) fn rewrite_folder_usage_bytes(
         .count()
         .checked_add(1)
         .ok_or_else(|| WincentError::DestListParse("folder access count overflow".to_string()))?;
-    write_u32(&mut dest, offset + 0x60, score.to_bits())?;
-    write_u64(&mut dest, offset + 0x64, now)?;
-    write_u32(&mut dest, offset + 0x74, count)?;
-    let crc = crc64(&dest[offset..offset + existing.entry_len()])?;
-    write_u64(&mut dest, offset, crc)?;
-    let counter = f32::from_bits(read_u32(&dest, SCORE_COUNTER_OFFSET)?);
-    write_u32(&mut dest, SCORE_COUNTER_OFFSET, (counter + 1.0).to_bits())?;
-    let action = read_u64(&dest, ACTION_COUNT_OFFSET)?
+    write_u32(&mut dest_list_bytes, offset + 0x60, score.to_bits())?;
+    write_u64(&mut dest_list_bytes, offset + 0x64, now)?;
+    write_u32(&mut dest_list_bytes, offset + 0x74, count)?;
+    let crc = entry_crc64(&dest_list_bytes[offset..offset + existing.entry_len()])?;
+    write_u64(&mut dest_list_bytes, offset, crc)?;
+    let counter = f32::from_bits(read_u32(&dest_list_bytes, SCORE_COUNTER_OFFSET)?);
+    write_u32(
+        &mut dest_list_bytes,
+        SCORE_COUNTER_OFFSET,
+        (counter + 1.0).to_bits(),
+    )?;
+    let action = read_u64(&dest_list_bytes, ACTION_COUNT_OFFSET)?
         .checked_add(1)
         .ok_or_else(|| WincentError::DestListParse("action count overflow".to_string()))?;
-    write_u64(&mut dest, ACTION_COUNT_OFFSET, action)?;
-    let rewritten =
-        super::cfb::replace_stream(original, "/DestList", &dest, "failed to open CFB", None)?;
+    write_u64(&mut dest_list_bytes, ACTION_COUNT_OFFSET, action)?;
+    let rewritten = super::cfb::replace_stream(
+        original,
+        "/DestList",
+        &dest_list_bytes,
+        "failed to open CFB",
+        None,
+    )?;
     let checked = parse_bytes_with_kind(rewritten.clone(), kind)?;
     super::validation::validate_writer_input(&checked, kind)?;
     Ok(rewritten)
 }
 
+/// Returns whether `now` is outside the folder-usage coalescing window.
 fn should_record_folder_usage(last_visit: Option<u64>, now: u64) -> bool {
-    const COALESCE_WINDOW: u64 = 60 * 10_000_000;
-    last_visit.is_none_or(|last| now.saturating_sub(last) >= COALESCE_WINDOW)
+    last_visit.is_none_or(|last| now.saturating_sub(last) >= FOLDER_USAGE_COALESCE_WINDOW)
 }
 
+/// Creates or updates the standalone Recent `.lnk` shortcuts for `target_path`.
+///
+/// Recent Files additions also ensure a link to the parent directory, matching
+/// Explorer's paired frequent-folder record. Frequent Folders additions create
+/// a directory link; pinned entries skip link creation during commit.
 pub(crate) fn create_recent_links(
     target_path: &str,
     kind: DestListKind,
@@ -241,6 +298,7 @@ pub(crate) fn create_recent_links(
     Ok(())
 }
 
+/// Notifies Shell clients that file associations/shortcut state changed.
 pub(super) fn notify_shell_change() {
     unsafe {
         // SAFETY: SHChangeNotify accepts null item pointers for ASSOCCHANGED and does not
@@ -249,10 +307,13 @@ pub(super) fn notify_shell_change() {
     }
 }
 
-fn choose_link_path(recent_folder: &Path, stem: &str, target: &str) -> WincentResult<PathBuf> {
+/// Chooses the first reusable or available `{stem}.lnk` name in Recent.
+///
+/// An existing link that already resolves to `target_path` is reused. An
+/// unreadable existing candidate is an error rather than a reason to try the
+/// next suffix, so creation never silently duplicates an unknown link.
+fn choose_link_path(recent_folder: &Path, stem: &str, target_path: &str) -> WincentResult<PathBuf> {
     let mut path_comparisons = PathComparisonCache::default();
-    // An unreadable existing candidate is an error rather than a reason to try
-    // the next suffix, so creation never silently duplicates an unknown link.
     for suffix in 1..=u32::MAX {
         let name = if suffix == 1 {
             format!("{stem}.lnk")
@@ -265,16 +326,20 @@ fn choose_link_path(recent_folder: &Path, stem: &str, target: &str) -> WincentRe
         }
         if resolve_lnk_target(&candidate)?
             .as_deref()
-            .is_some_and(|existing| path_comparisons.paths_equal(existing, target))
+            .is_some_and(|existing| path_comparisons.paths_equal(existing, target_path))
         {
             return Ok(candidate);
         }
     }
     Err(WincentError::SystemError(format!(
-        "could not allocate a Recent shortcut name for {target}"
+        "could not allocate a Recent shortcut name for {target_path}"
     )))
 }
 
+/// Returns the next unused 64-bit entry id and matching numeric stream suffix.
+///
+/// The search starts above both the header's last entry id and every parsed
+/// entry id, then skips stream names already present in the CFB container.
 fn next_entry_id(parsed: &AutomaticDestinations) -> WincentResult<u64> {
     let mut id = parsed
         .dest_list()
@@ -302,6 +367,7 @@ fn next_entry_id(parsed: &AutomaticDestinations) -> WincentResult<u64> {
     Ok(id)
 }
 
+/// Reparses rewritten bytes and checks writer validity plus target visibility.
 fn validate_rewritten(
     rewritten: &[u8],
     kind: DestListKind,
@@ -333,46 +399,52 @@ fn validate_rewritten(
     Ok(())
 }
 
+/// Returns the DestList version Explorer creates on the running Windows build.
 fn default_dest_list_version() -> WincentResult<u32> {
     let build = crate::platform::windows::get_windows_version()?.build();
     Ok(dest_list_version_for_build(build))
 }
 
+/// Maps a Windows build number to Explorer's default DestList format version.
 fn dest_list_version_for_build(build: u32) -> u32 {
     if build >= 22_000 { 6 } else { 4 }
 }
 
+/// Builds a new DestList stream image with one entry inserted at the front.
+///
+/// The returned stream name is the lowercase hexadecimal low 32 bits of
+/// `entry_id`, which also names the numeric Shell Link stream.
 #[allow(clippy::too_many_arguments)]
-fn build_destlist(
+fn build_dest_list(
     entries: &[DestListEntry],
-    old_dest: &[u8],
+    old_dest_list: &[u8],
     target: &str,
-    numeric_stream: &[u8],
+    shell_link_payload: &[u8],
     kind: DestListKind,
     version: u32,
     entry_id: u64,
     mode: AddMode,
 ) -> WincentResult<(Vec<u8>, String)> {
-    let mut adjusted = if old_dest.is_empty() {
+    let mut adjusted = if old_dest_list.is_empty() {
         let mut header = vec![0_u8; DEST_LIST_HEADER_LEN];
         write_u32(&mut header, 0, version)?;
         header
     } else {
-        if old_dest.len() < DEST_LIST_HEADER_LEN {
+        if old_dest_list.len() < DEST_LIST_HEADER_LEN {
             return Err(WincentError::DestListParse(
                 "invalid DestList header".to_string(),
             ));
         }
-        let persisted_version = read_u32(old_dest, 0)?;
+        let persisted_version = read_u32(old_dest_list, 0)?;
         if !matches!(persisted_version, 4 | 6) {
             return Err(WincentError::DestListUnsupportedVersion(persisted_version));
         }
-        old_dest.to_vec()
+        old_dest_list.to_vec()
     };
     let stream_name = format!("{:x}", entry_id as u32);
     let path_bytes: Vec<u8> = target.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut entry = vec![0u8; ENTRY_FIXED_LEN + path_bytes.len() + 4];
-    let tracker = tracker_offset(numeric_stream).ok_or_else(|| {
+    let tracker = tracker_data_block_offset(shell_link_payload).ok_or_else(|| {
         WincentError::DestListParse("numeric Shell Link lacks TrackerDataBlock".to_string())
     })?;
     for (src, dst) in [
@@ -383,7 +455,7 @@ fn build_destlist(
         (0x10, 0x48),
     ] {
         entry[dst..dst + 16].copy_from_slice(
-            numeric_stream
+            shell_link_payload
                 .get(tracker + src..tracker + src + 16)
                 .ok_or_else(|| {
                     WincentError::DestListParse("invalid TrackerDataBlock".to_string())
@@ -397,7 +469,7 @@ fn build_destlist(
         AddMode::PinnedFrequentFolder => (0.0_f32, 0),
     };
     write_u32(&mut entry, 0x60, score.to_bits())?;
-    write_u64(&mut entry, 0x64, filetime_now())?;
+    write_u64(&mut entry, 0x64, current_filetime())?;
     let pin_order = if mode == AddMode::PinnedFrequentFolder {
         Some(
             i32::try_from(read_u32(&adjusted, PINNED_COUNT_OFFSET)?).map_err(|_| {
@@ -424,7 +496,7 @@ fn build_destlist(
         .map_err(|_| WincentError::DestListParse("path is too long".to_string()))?;
     entry[0x80..0x82].copy_from_slice(&path_chars.to_le_bytes());
     entry[0x82..0x82 + path_bytes.len()].copy_from_slice(&path_bytes);
-    let checksum = crc64(&entry)?;
+    let checksum = entry_crc64(&entry)?;
     write_u64(&mut entry, 0, checksum)?;
 
     if matches!(mode, AddMode::FrequentFolder | AddMode::FolderUsage) {
@@ -445,7 +517,7 @@ fn build_destlist(
                     WincentError::DestListParse("Frequent Folder rank overflow".to_string())
                 })?,
             )?;
-            let checksum = crc64(
+            let checksum = entry_crc64(
                 &adjusted[existing.entry_offset()..existing.entry_offset() + existing.entry_len()],
             )?;
             write_u64(&mut adjusted, existing.entry_offset(), checksum)?;
@@ -492,11 +564,16 @@ fn build_destlist(
     Ok((result, stream_name))
 }
 
+/// Replaces `/DestList` and the numeric stream inside an existing CFB image.
+///
+/// Unrelated directory entries and streams are preserved. When `version` is 6
+/// and the property-store stream is missing, a four-byte zero stream is added
+/// as observed in Explorer's Windows 11 writer.
 fn replace_cfb_streams(
     original: Vec<u8>,
-    dest_bytes: &[u8],
+    dest_list_bytes: &[u8],
     stream_name: &str,
-    numeric: &[u8],
+    shell_link_payload: &[u8],
     version: u32,
 ) -> WincentResult<Vec<u8>> {
     let mut compound = ::cfb::CompoundFile::open(Cursor::new(original))
@@ -505,7 +582,9 @@ fn replace_cfb_streams(
         let mut stream = compound
             .create_stream("/DestList")
             .map_err(|e| WincentError::DestListParse(format!("failed to replace DestList: {e}")))?;
-        stream.write_all(dest_bytes).map_err(WincentError::Io)?;
+        stream
+            .write_all(dest_list_bytes)
+            .map_err(WincentError::Io)?;
     }
     {
         let mut stream = compound
@@ -513,7 +592,9 @@ fn replace_cfb_streams(
             .map_err(|e| {
                 WincentError::DestListParse(format!("failed to create numeric stream: {e}"))
             })?;
-        stream.write_all(numeric).map_err(WincentError::Io)?;
+        stream
+            .write_all(shell_link_payload)
+            .map_err(WincentError::Io)?;
     }
     if version == 6 {
         let property_store = format!("/{DEST_LIST_PROPERTY_STORE_STREAM}");
@@ -536,7 +617,12 @@ fn replace_cfb_streams(
     Ok(compound.into_inner().into_inner())
 }
 
-fn create_destlist_shell_link(
+/// Serializes a DestList-flavored Shell Link stream for `target`.
+///
+/// The link uses the observed DestList flags and
+/// `PKEY_AppUserModel_IsDestListLink` property so Explorer treats the embedded
+/// payload like a Jump List destination.
+fn create_dest_list_shell_link(
     target: &str,
     timeout: std::time::Duration,
 ) -> WincentResult<Vec<u8>> {
@@ -550,7 +636,7 @@ fn create_destlist_shell_link(
                     .map_err(|error| {
                         WincentError::operation_context("CoCreateInstance ShellLink failed", error)
                     })?;
-                let target_wide = wide(&target);
+                let target_wide = wide_null(&target);
                 link.SetPath(PCWSTR::from_raw(target_wide.as_ptr()))
                     .map_err(|error| {
                         WincentError::operation_context("IShellLinkW::SetPath failed", error)
@@ -638,6 +724,10 @@ fn create_destlist_shell_link(
     )
 }
 
+/// Saves a standalone Recent `.lnk` for `target` at `link_path`.
+///
+/// `working_directory` is omitted when empty; otherwise it is stored in the
+/// link's working-directory field.
 fn save_file_shell_link(
     link_path: &Path,
     target: &str,
@@ -654,13 +744,13 @@ fn save_file_shell_link(
                 .map_err(|error| {
                     WincentError::operation_context("CoCreateInstance ShellLink failed", error)
                 })?;
-            let target_wide = wide(&target);
+            let target_wide = wide_null(&target);
             link.SetPath(PCWSTR::from_raw(target_wide.as_ptr()))
                 .map_err(|error| {
                     WincentError::operation_context("IShellLinkW::SetPath failed", error)
                 })?;
             if !working_directory.is_empty() {
-                let dir_wide = wide(&working_directory);
+                let dir_wide = wide_null(&working_directory);
                 link.SetWorkingDirectory(PCWSTR::from_raw(dir_wide.as_ptr()))
                     .map_err(|error| {
                         WincentError::operation_context(
@@ -683,7 +773,7 @@ fn save_file_shell_link(
             let persist: IPersistFile = link.cast().map_err(|error| {
                 WincentError::operation_context("IPersistFile cast failed", error)
             })?;
-            let path_wide = wide(&link_path.to_string_lossy());
+            let path_wide = wide_null(&link_path.to_string_lossy());
             persist
                 .Save(PCWSTR::from_raw(path_wide.as_ptr()), true)
                 .map_err(|error| {
@@ -695,7 +785,11 @@ fn save_file_shell_link(
     )
 }
 
-fn tracker_offset(data: &[u8]) -> Option<usize> {
+/// Finds the byte offset of the ExtraData TrackerDataBlock (`0xA0000003`).
+///
+/// Returns `None` when the Shell Link header is truncated, an extra-data
+/// block is malformed, or no TrackerDataBlock is present.
+fn tracker_data_block_offset(data: &[u8]) -> Option<usize> {
     if data.len() < 0x4c {
         return None;
     }
@@ -740,13 +834,15 @@ fn tracker_offset(data: &[u8]) -> Option<usize> {
     None
 }
 
-fn crc64(entry: &[u8]) -> WincentResult<u64> {
+/// Computes the entry CRC-64 or reports an entry shorter than the CRC span.
+fn entry_crc64(entry: &[u8]) -> WincentResult<u64> {
     dest_list_entry_checksum(entry).ok_or_else(|| {
         WincentError::DestListParse("DestList entry is shorter than its CRC span".to_string())
     })
 }
 
-fn filetime_now() -> u64 {
+/// Returns the current time as a Windows FILETIME value.
+fn current_filetime() -> u64 {
     const EPOCH: u64 = 116_444_736_000_000_000;
     let duration = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -754,7 +850,8 @@ fn filetime_now() -> u64 {
     EPOCH + duration.as_secs() * 10_000_000 + u64::from(duration.subsec_nanos() / 100)
 }
 
-fn wide(value: &str) -> Vec<u16> {
+/// Encodes `value` as UTF-16 with a trailing NUL terminator.
+fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -789,10 +886,10 @@ mod tests {
 
     #[test]
     fn builds_recent_v4_entry_and_header() -> WincentResult<()> {
-        let old = empty_destlist(2.5, 7);
+        let old = empty_dest_list(2.5, 7);
         let numeric = shell_link_with_tracker();
 
-        let (dest, stream_name) = build_destlist(
+        let (dest_list, stream_name) = build_dest_list(
             &[],
             &old,
             "C:\\Work\\report.txt",
@@ -804,29 +901,32 @@ mod tests {
         )?;
 
         assert_eq!(stream_name, "4");
-        assert_eq!(read_u32(&dest, ENTRY_COUNT_OFFSET)?, 1);
-        assert_eq!(f32::from_bits(read_u32(&dest, SCORE_COUNTER_OFFSET)?), 3.5);
-        assert_eq!(read_u64(&dest, LAST_ENTRY_ID_OFFSET)?, 4);
-        assert_eq!(read_u64(&dest, ACTION_COUNT_OFFSET)?, 9);
+        assert_eq!(read_u32(&dest_list, ENTRY_COUNT_OFFSET)?, 1);
         assert_eq!(
-            read_u32(&dest, DEST_LIST_HEADER_LEN + 0x60)?,
+            f32::from_bits(read_u32(&dest_list, SCORE_COUNTER_OFFSET)?),
+            3.5
+        );
+        assert_eq!(read_u64(&dest_list, LAST_ENTRY_ID_OFFSET)?, 4);
+        assert_eq!(read_u64(&dest_list, ACTION_COUNT_OFFSET)?, 9);
+        assert_eq!(
+            read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x60)?,
             1.0_f32.to_bits()
         );
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x6c)?, u32::MAX);
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x70)?, u32::MAX);
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x74)?, 1);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x6c)?, u32::MAX);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x70)?, u32::MAX);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x74)?, 1);
         assert_eq!(
-            read_u64(&dest, DEST_LIST_HEADER_LEN)?,
-            crc64(&dest[DEST_LIST_HEADER_LEN..])?
+            read_u64(&dest_list, DEST_LIST_HEADER_LEN)?,
+            entry_crc64(&dest_list[DEST_LIST_HEADER_LEN..])?
         );
         Ok(())
     }
 
     #[test]
-    fn initializes_v4_header_from_zero_length_destlist() -> WincentResult<()> {
+    fn initializes_v4_header_from_zero_length_dest_list() -> WincentResult<()> {
         let numeric = shell_link_with_tracker();
 
-        let (dest, stream_name) = build_destlist(
+        let (dest_list, stream_name) = build_dest_list(
             &[],
             &[],
             "C:\\Work\\first.txt",
@@ -838,10 +938,10 @@ mod tests {
         )?;
 
         assert_eq!(stream_name, "1");
-        assert_eq!(read_u32(&dest, 0)?, 4);
-        assert_eq!(read_u32(&dest, ENTRY_COUNT_OFFSET)?, 1);
-        assert_eq!(read_u64(&dest, LAST_ENTRY_ID_OFFSET)?, 1);
-        assert_eq!(read_u64(&dest, ACTION_COUNT_OFFSET)?, 2);
+        assert_eq!(read_u32(&dest_list, 0)?, 4);
+        assert_eq!(read_u32(&dest_list, ENTRY_COUNT_OFFSET)?, 1);
+        assert_eq!(read_u64(&dest_list, LAST_ENTRY_ID_OFFSET)?, 1);
+        assert_eq!(read_u64(&dest_list, ACTION_COUNT_OFFSET)?, 2);
         Ok(())
     }
 
@@ -858,7 +958,7 @@ mod tests {
         let entry_id = next_entry_id(&parsed)?;
         assert_eq!(entry_id, 2);
         let numeric = shell_link_with_tracker();
-        let (dest, stream_name) = build_destlist(
+        let (dest_list, stream_name) = build_dest_list(
             &[],
             &[],
             "C:\\Work\\first.txt",
@@ -868,7 +968,7 @@ mod tests {
             entry_id,
             AddMode::RecentFile,
         )?;
-        let rewritten = replace_cfb_streams(original, &dest, &stream_name, &numeric, 4)?;
+        let rewritten = replace_cfb_streams(original, &dest_list, &stream_name, &numeric, 4)?;
         let result = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
         assert_eq!(result.dest_list().version(), 4);
         assert_eq!(result.dest_list().entries().len(), 1);
@@ -890,13 +990,13 @@ mod tests {
             compound
                 .create_stream("/DestList")
                 .expect("create DestList")
-                .write_all(&empty_destlist(0.0, 0))
+                .write_all(&empty_dest_list(0.0, 0))
                 .expect("write v4 DestList");
             compound.flush().expect("flush test CFB");
             compound.into_inner().into_inner()
         };
 
-        let rewritten = rewrite_add_bytes(
+        let rewritten = rewrite_add_entry_bytes(
             original,
             DestListKind::RecentFiles,
             QuickAccess::RecentFiles,
@@ -922,10 +1022,10 @@ mod tests {
     }
 
     #[test]
-    fn initializes_v6_header_from_zero_length_destlist() -> WincentResult<()> {
+    fn initializes_v6_header_from_zero_length_dest_list() -> WincentResult<()> {
         let numeric = shell_link_with_tracker();
 
-        let (dest, _) = build_destlist(
+        let (dest_list, _) = build_dest_list(
             &[],
             &[],
             "C:\\Work\\first.txt",
@@ -936,14 +1036,14 @@ mod tests {
             AddMode::RecentFile,
         )?;
 
-        assert_eq!(read_u32(&dest, 0)?, 6);
-        assert_eq!(read_u32(&dest, ENTRY_COUNT_OFFSET)?, 1);
-        assert_eq!(read_u64(&dest, LAST_ENTRY_ID_OFFSET)?, 1);
+        assert_eq!(read_u32(&dest_list, 0)?, 6);
+        assert_eq!(read_u32(&dest_list, ENTRY_COUNT_OFFSET)?, 1);
+        assert_eq!(read_u64(&dest_list, LAST_ENTRY_ID_OFFSET)?, 1);
         Ok(())
     }
 
     #[test]
-    fn selects_default_destlist_version_at_windows_11_build_boundary() {
+    fn selects_default_dest_list_version_at_windows_11_build_boundary() {
         assert_eq!(dest_list_version_for_build(21_999), 4);
         assert_eq!(dest_list_version_for_build(22_000), 6);
         assert_eq!(dest_list_version_for_build(26_100), 6);
@@ -952,9 +1052,9 @@ mod tests {
     #[test]
     fn high_entry_id_keeps_full_value_but_uses_low_bits_for_stream() -> WincentResult<()> {
         let entry_id = 0x0000_0001_0000_0007;
-        let (dest, stream_name) = build_destlist(
+        let (dest_list, stream_name) = build_dest_list(
             &[],
-            &empty_destlist(0.0, 0),
+            &empty_dest_list(0.0, 0),
             "C:\\Work\\report.txt",
             &shell_link_with_tracker(),
             DestListKind::RecentFiles,
@@ -964,17 +1064,17 @@ mod tests {
         )?;
 
         assert_eq!(stream_name, "7");
-        assert_eq!(read_u64(&dest, LAST_ENTRY_ID_OFFSET)?, entry_id);
-        assert_eq!(read_u64(&dest, DEST_LIST_HEADER_LEN + 0x58)?, entry_id);
+        assert_eq!(read_u64(&dest_list, LAST_ENTRY_ID_OFFSET)?, entry_id);
+        assert_eq!(read_u64(&dest_list, DEST_LIST_HEADER_LEN + 0x58)?, entry_id);
         Ok(())
     }
 
     #[test]
     fn builds_visible_unpinned_frequent_v4_entry() -> WincentResult<()> {
-        let old = empty_destlist(10.0, 20);
+        let old = empty_dest_list(10.0, 20);
         let numeric = shell_link_with_tracker();
 
-        let (dest, _) = build_destlist(
+        let (dest_list, _) = build_dest_list(
             &[],
             &old,
             "C:\\Work\\Folder",
@@ -985,25 +1085,28 @@ mod tests {
             AddMode::FrequentFolder,
         )?;
 
-        assert_eq!(read_u32(&dest, ENTRY_COUNT_OFFSET)?, 1);
-        assert_eq!(read_u32(&dest, PINNED_COUNT_OFFSET)?, 0);
-        assert_eq!(f32::from_bits(read_u32(&dest, SCORE_COUNTER_OFFSET)?), 13.0);
-        assert_eq!(read_u64(&dest, ACTION_COUNT_OFFSET)?, 21);
+        assert_eq!(read_u32(&dest_list, ENTRY_COUNT_OFFSET)?, 1);
+        assert_eq!(read_u32(&dest_list, PINNED_COUNT_OFFSET)?, 0);
         assert_eq!(
-            read_u32(&dest, DEST_LIST_HEADER_LEN + 0x60)?,
+            f32::from_bits(read_u32(&dest_list, SCORE_COUNTER_OFFSET)?),
+            13.0
+        );
+        assert_eq!(read_u64(&dest_list, ACTION_COUNT_OFFSET)?, 21);
+        assert_eq!(
+            read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x60)?,
             3.0_f32.to_bits()
         );
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x6c)?, u32::MAX);
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x70)?, 0);
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x74)?, 3);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x6c)?, u32::MAX);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x70)?, 0);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x74)?, 3);
         Ok(())
     }
 
     #[test]
     fn pinned_folder_appends_to_pin_group_without_usage_or_recent_link() -> WincentResult<()> {
-        let mut old = empty_destlist(10.0, 20);
+        let mut old = empty_dest_list(10.0, 20);
         write_u32(&mut old, PINNED_COUNT_OFFSET, 2)?;
-        let (dest, stream_name) = build_destlist(
+        let (dest_list, stream_name) = build_dest_list(
             &[],
             &old,
             "C:\\Work\\Pinned",
@@ -1014,24 +1117,27 @@ mod tests {
             AddMode::PinnedFrequentFolder,
         )?;
         assert_eq!(stream_name, "8");
-        assert_eq!(read_u32(&dest, PINNED_COUNT_OFFSET)?, 3);
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x6c)?, 2);
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x70)?, u32::MAX);
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x74)?, 0);
+        assert_eq!(read_u32(&dest_list, PINNED_COUNT_OFFSET)?, 3);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x6c)?, 2);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x70)?, u32::MAX);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x74)?, 0);
         assert_eq!(
-            read_u32(&dest, DEST_LIST_HEADER_LEN + 0x60)?,
+            read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x60)?,
             0.0_f32.to_bits()
         );
-        assert_eq!(read_u32(&dest, SCORE_COUNTER_OFFSET)?, 10.0_f32.to_bits());
-        assert_eq!(read_u64(&dest, ACTION_COUNT_OFFSET)?, 21);
+        assert_eq!(
+            read_u32(&dest_list, SCORE_COUNTER_OFFSET)?,
+            10.0_f32.to_bits()
+        );
+        assert_eq!(read_u64(&dest_list, ACTION_COUNT_OFFSET)?, 21);
         Ok(())
     }
 
     #[test]
     fn folder_usage_adds_invisible_unpinned_entry() -> WincentResult<()> {
-        let (dest, _) = build_destlist(
+        let (dest_list, _) = build_dest_list(
             &[],
-            &empty_destlist(0.0, 0),
+            &empty_dest_list(0.0, 0),
             "C:\\Work",
             &shell_link_with_tracker(),
             DestListKind::FrequentFolders,
@@ -1039,10 +1145,10 @@ mod tests {
             1,
             AddMode::FolderUsage,
         )?;
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x6c)?, u32::MAX);
-        assert_eq!(read_u32(&dest, DEST_LIST_HEADER_LEN + 0x74)?, 1);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x6c)?, u32::MAX);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x74)?, 1);
         assert_eq!(
-            read_u32(&dest, DEST_LIST_HEADER_LEN + 0x60)?,
+            read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x60)?,
             1.0_f32.to_bits()
         );
         Ok(())
@@ -1052,7 +1158,7 @@ mod tests {
     fn frequent_add_shifts_only_unpinned_ranks() -> WincentResult<()> {
         for mode in [AddMode::FrequentFolder, AddMode::FolderUsage] {
             let (original, parsed) = frequent_cfb_with_pinned_ranks()?;
-            let old_dest = parsed
+            let old_dest_list = parsed
                 .cfb_info()
                 .stream("DestList")
                 .expect("test DestList stream")
@@ -1060,9 +1166,9 @@ mod tests {
                 .to_vec();
             let target = "C:\\Work\\New";
             let new_entry_len = ENTRY_FIXED_LEN + target.encode_utf16().count() * 2 + 4;
-            let (dest, _) = build_destlist(
+            let (dest_list, _) = build_dest_list(
                 parsed.dest_list().entries(),
-                &old_dest,
+                &old_dest_list,
                 target,
                 &shell_link_with_tracker(),
                 DestListKind::FrequentFolders,
@@ -1071,12 +1177,13 @@ mod tests {
                 mode,
             )?;
             assert_eq!(
-                read_u32(&dest, DEST_LIST_HEADER_LEN + 0x70)? as i32,
+                read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x70)? as i32,
                 0,
                 "{mode:?}"
             );
             for entry in parsed.dest_list().entries() {
-                let rank = read_u32(&dest, entry.entry_offset() + new_entry_len + 0x70)? as i32;
+                let rank =
+                    read_u32(&dest_list, entry.entry_offset() + new_entry_len + 0x70)? as i32;
                 let expected = if entry.is_pinned() {
                     entry.rank()
                 } else {
@@ -1103,9 +1210,9 @@ mod tests {
 
     #[test]
     fn rejects_shell_link_without_tracker_block() {
-        let error = build_destlist(
+        let error = build_dest_list(
             &[],
-            &empty_destlist(0.0, 0),
+            &empty_dest_list(0.0, 0),
             "C:\\Work\\report.txt",
             &[0; 0x4c],
             DestListKind::RecentFiles,
@@ -1130,7 +1237,7 @@ mod tests {
             compound.flush().expect("flush test CFB");
             compound.into_inner().into_inner()
         };
-        let (dest, stream_name) = build_destlist(
+        let (dest_list, stream_name) = build_dest_list(
             &[],
             &[],
             "C:\\Work\\first.txt",
@@ -1140,8 +1247,13 @@ mod tests {
             1,
             AddMode::RecentFile,
         )?;
-        let rewritten =
-            replace_cfb_streams(original, &dest, &stream_name, &shell_link_with_tracker(), 6)?;
+        let rewritten = replace_cfb_streams(
+            original,
+            &dest_list,
+            &stream_name,
+            &shell_link_with_tracker(),
+            6,
+        )?;
         let mut compound = cfb::CompoundFile::open(Cursor::new(rewritten))?;
         let mut property_store = Vec::new();
         compound
@@ -1168,7 +1280,7 @@ mod tests {
             compound.into_inner().into_inner()
         };
         let numeric = shell_link_with_tracker();
-        let (dest, stream_name) = build_destlist(
+        let (dest_list, stream_name) = build_dest_list(
             &[],
             &[],
             "C:\\Work\\first.txt",
@@ -1178,7 +1290,7 @@ mod tests {
             1,
             AddMode::RecentFile,
         )?;
-        let rewritten = replace_cfb_streams(original, &dest, &stream_name, &numeric, 6)?;
+        let rewritten = replace_cfb_streams(original, &dest_list, &stream_name, &numeric, 6)?;
         let parsed = parse_bytes_with_kind(rewritten.clone(), DestListKind::RecentFiles)?;
         assert_eq!(parsed.dest_list().version(), 6);
         assert!(parsed.dest_list().entries()[0].checksum_valid());
@@ -1194,8 +1306,8 @@ mod tests {
 
     #[test]
     fn complete_rewrite_contains_all_streams_before_commit() -> WincentResult<()> {
-        let old_dest = empty_destlist(2.0, 4);
-        let new_dest = empty_destlist(3.0, 6);
+        let old_dest_list = empty_dest_list(2.0, 4);
+        let new_dest_list = empty_dest_list(3.0, 6);
         let numeric = b"numeric-stream";
         let original = {
             let cursor = Cursor::new(Vec::new());
@@ -1204,7 +1316,7 @@ mod tests {
             compound
                 .create_stream("/DestList")
                 .expect("create DestList")
-                .write_all(&old_dest)
+                .write_all(&old_dest_list)
                 .expect("write old DestList");
             compound
                 .create_stream("/Keep")
@@ -1214,15 +1326,15 @@ mod tests {
             compound.flush().expect("flush test CFB");
             compound.into_inner().into_inner()
         };
-        let rewritten = replace_cfb_streams(original, &new_dest, "4", numeric, 4)?;
+        let rewritten = replace_cfb_streams(original, &new_dest_list, "4", numeric, 4)?;
 
         let mut compound =
             cfb::CompoundFile::open(Cursor::new(rewritten)).expect("open rewritten test CFB");
-        let mut actual_dest = Vec::new();
+        let mut actual_dest_list = Vec::new();
         compound
             .open_stream("/DestList")
             .expect("open DestList")
-            .read_to_end(&mut actual_dest)
+            .read_to_end(&mut actual_dest_list)
             .expect("read DestList");
         let mut actual_numeric = Vec::new();
         compound
@@ -1237,29 +1349,29 @@ mod tests {
             .read_to_end(&mut unrelated)
             .expect("read unrelated stream");
 
-        assert_eq!(actual_dest, new_dest);
+        assert_eq!(actual_dest_list, new_dest_list);
         assert_eq!(actual_numeric, numeric);
         assert_eq!(unrelated, b"keep");
         Ok(())
     }
 
     fn frequent_cfb_with_pinned_ranks() -> WincentResult<(Vec<u8>, AutomaticDestinations)> {
-        let mut dest = vec![0u8; DEST_LIST_HEADER_LEN];
-        write_u32(&mut dest, 0, 4)?;
-        write_u32(&mut dest, ENTRY_COUNT_OFFSET, 3)?;
-        write_u32(&mut dest, PINNED_COUNT_OFFSET, 1)?;
-        write_u32(&mut dest, SCORE_COUNTER_OFFSET, 7.0_f32.to_bits())?;
-        write_u64(&mut dest, LAST_ENTRY_ID_OFFSET, 3)?;
-        dest.extend_from_slice(&test_frequent_entry(1, "C:\\Work\\Pinned", 0, 4)?);
-        dest.extend_from_slice(&test_frequent_entry(2, "C:\\Work\\Frequent", -1, 0)?);
-        dest.extend_from_slice(&test_frequent_entry(3, "C:\\Work\\Later", -1, 1)?);
+        let mut dest_list = vec![0u8; DEST_LIST_HEADER_LEN];
+        write_u32(&mut dest_list, 0, 4)?;
+        write_u32(&mut dest_list, ENTRY_COUNT_OFFSET, 3)?;
+        write_u32(&mut dest_list, PINNED_COUNT_OFFSET, 1)?;
+        write_u32(&mut dest_list, SCORE_COUNTER_OFFSET, 7.0_f32.to_bits())?;
+        write_u64(&mut dest_list, LAST_ENTRY_ID_OFFSET, 3)?;
+        dest_list.extend_from_slice(&test_frequent_entry(1, "C:\\Work\\Pinned", 0, 4)?);
+        dest_list.extend_from_slice(&test_frequent_entry(2, "C:\\Work\\Frequent", -1, 0)?);
+        dest_list.extend_from_slice(&test_frequent_entry(3, "C:\\Work\\Later", -1, 1)?);
 
         let mut compound =
             cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
                 .map_err(WincentError::Io)?;
         compound
             .create_stream("/DestList")?
-            .write_all(&dest)
+            .write_all(&dest_list)
             .map_err(WincentError::Io)?;
         compound.flush().map_err(WincentError::Io)?;
         let original = compound.into_inner().into_inner();
@@ -1284,17 +1396,17 @@ mod tests {
             .map_err(|_| WincentError::DestListParse("test path is too long".to_string()))?;
         entry[0x80..0x82].copy_from_slice(&path_chars.to_le_bytes());
         entry[0x82..0x82 + path_bytes.len()].copy_from_slice(&path_bytes);
-        let checksum = crc64(&entry)?;
+        let checksum = entry_crc64(&entry)?;
         write_u64(&mut entry, 0, checksum)?;
         Ok(entry)
     }
 
-    fn empty_destlist(counter: f32, action_count: u64) -> Vec<u8> {
-        let mut dest = vec![0u8; DEST_LIST_HEADER_LEN];
-        write_u32(&mut dest, 0, 4).expect("version field");
-        write_u32(&mut dest, SCORE_COUNTER_OFFSET, counter.to_bits()).expect("counter field");
-        write_u64(&mut dest, ACTION_COUNT_OFFSET, action_count).expect("action field");
-        dest
+    fn empty_dest_list(counter: f32, action_count: u64) -> Vec<u8> {
+        let mut dest_list = vec![0u8; DEST_LIST_HEADER_LEN];
+        write_u32(&mut dest_list, 0, 4).expect("version field");
+        write_u32(&mut dest_list, SCORE_COUNTER_OFFSET, counter.to_bits()).expect("counter field");
+        write_u64(&mut dest_list, ACTION_COUNT_OFFSET, action_count).expect("action field");
+        dest_list
     }
 
     fn shell_link_with_tracker() -> Vec<u8> {

@@ -1,4 +1,22 @@
 //! Staged, single-backing-file DestList edits.
+//!
+//! [`DestListEditSession`] opens one backing file through
+//! `destlist::transaction::DirectWriteGuard`, captures an immutable snapshot,
+//! keeps a mutable staged CFB image in memory, and delegates each operation to
+//! the byte-level staging modules (`destlist::{add, remove, update, empty}`).
+//! Staged operations never touch the live file.
+//!
+//! [`DestListEditSession::commit`] re-validates the staged image, checks that
+//! the original file snapshot is unchanged, atomically replaces the backing
+//! file, reparses and re-validates the live image, then applies post-commit
+//! Recent-link cleanup/creation and notifies the Shell. Link effects are
+//! derived from raw entry paths before and after the committed image: precise
+//! clears delete shortcuts matching removed entries, while
+//! `empty_items_with_broad_link_cleanup` deletes every recognizable shortcut
+//! of the selected list kind. Backing-file verification failures are reported
+//! as [`WincentError::DestListConcurrentModification`]; failures after the
+//! bytes were replaced, including live-read verification and link side
+//! effects, are reported as [`WincentError::DestListPostCommit`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -44,19 +62,23 @@ impl DestListCommitResult {
     }
 }
 
+/// Requested post-commit Recent shortcut cleanup mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkCleanup {
+    /// No clear operation has been staged.
     None,
+    /// A precise clear (`empty_items`) has been staged.
     Exact,
+    /// A type-wide clear (`empty_items_with_broad_link_cleanup`) has been staged.
     ByKind,
 }
 
 /// In-memory multi-step editor for one Quick Access backing file.
 ///
 /// Operations update only staged bytes. [`Self::commit`] rechecks the original
-/// file snapshot, validates the final v4/v6 or uninitialized state, replaces the backing
-/// file, and then applies the matching Recent-directory shortcut changes.
-/// Path-accepting methods reject empty or non-Unicode paths with
+/// file snapshot, validates the final v4/v6 or uninitialized state, replaces
+/// the backing file, and then applies the matching Recent-directory shortcut
+/// changes. Path-accepting methods reject empty or non-Unicode paths with
 /// [`WincentError::InvalidPath`].
 pub struct DestListEditSession {
     path: PathBuf,
@@ -67,6 +89,7 @@ pub struct DestListEditSession {
     staged: Vec<u8>,
     dirty: bool,
     link_cleanup: LinkCleanup,
+    /// Normalized paths added without a Recent shortcut that commit should skip.
     linkless_adds: HashSet<String>,
 }
 
@@ -84,11 +107,13 @@ impl std::fmt::Debug for DestListEditSession {
 }
 
 impl DestListEditSession {
+    /// Opens a session for the manager-selected Quick Access category.
     pub(super) fn open(manager: &DestListManager, qa_type: QuickAccess) -> WincentResult<Self> {
         let (path, kind) = manager.target(qa_type)?;
         Self::open_at(manager, path, kind, qa_type)
     }
 
+    /// Opens a session for an explicit backing file (used by tests).
     fn open_at(
         manager: &DestListManager,
         path: PathBuf,
@@ -123,12 +148,12 @@ impl DestListEditSession {
 
     /// Returns every staged raw entry without modifying the live file.
     pub fn items(&self) -> WincentResult<Vec<DestListEntry>> {
-        Ok(self.parsed()?.cfb_entries().to_vec())
+        Ok(self.parse_staged()?.cfb_entries().to_vec())
     }
 
     /// Returns the staged entries predicted to appear in the Quick Access UI.
     pub fn ui_items(&self) -> WincentResult<Vec<DestListEntry>> {
-        super::manager::ui_entries(self.parsed()?, self.kind == DestListKind::RecentFiles)
+        super::manager::ui_entries(self.parse_staged()?, self.kind == DestListKind::RecentFiles)
     }
 
     /// Adds a Recent file to the staged document.
@@ -178,13 +203,13 @@ impl DestListEditSession {
         path: P,
         mode: AddMode,
     ) -> WincentResult<DestListEntry> {
-        if self.kind != mode.kind() {
+        if self.kind != mode.dest_list_kind() {
             return Err(WincentError::InvalidArgument(
                 "add mode does not match the edit session category".to_string(),
             ));
         }
         let path = path_to_shell_string(path.as_ref())?;
-        let rewritten = super::add::rewrite_add_bytes(
+        let rewritten = super::add::rewrite_add_entry_bytes(
             self.staged.clone(),
             self.kind,
             self.qa_type,
@@ -203,6 +228,7 @@ impl DestListEditSession {
         self.unique_entry(&path)
     }
 
+    /// Records one parent-folder visit in the staged Frequent Folders image.
     pub(super) fn record_folder_usage<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<()> {
         if self.kind != DestListKind::FrequentFolders {
             return Err(WincentError::InvalidArgument(
@@ -229,8 +255,12 @@ impl DestListEditSession {
     pub fn remove_entry<P: AsRef<Path>>(&mut self, path: P) -> WincentResult<DestListEntry> {
         let path = path_to_shell_string(path.as_ref())?;
         let removed = self.unique_entry(&path)?;
-        let rewritten =
-            super::remove::rewrite_cfb_bytes(self.staged.clone(), self.kind, self.qa_type, &path)?;
+        let rewritten = super::remove::rewrite_remove_entry_bytes(
+            self.staged.clone(),
+            self.kind,
+            self.qa_type,
+            &path,
+        )?;
         self.dirty |= rewritten != self.staged;
         self.staged = rewritten;
         Ok(removed)
@@ -248,7 +278,7 @@ impl DestListEditSession {
             ));
         }
         let path = path_to_shell_string(path.as_ref())?;
-        let rewritten = super::update::rewrite_cfb_bytes(
+        let rewritten = super::update::rewrite_update_entry_bytes(
             self.staged.clone(),
             self.kind,
             self.qa_type,
@@ -271,7 +301,7 @@ impl DestListEditSession {
                 "direct DestList update must request at least one change".to_string(),
             ));
         }
-        let rewritten = super::update::rewrite_cfb_entry_id_bytes(
+        let rewritten = super::update::rewrite_update_entry_by_id_bytes(
             self.staged.clone(),
             self.kind,
             entry_id,
@@ -296,6 +326,7 @@ impl DestListEditSession {
         self.clear_items(LinkCleanup::ByKind)
     }
 
+    /// Stages an empty CFB and records the requested link cleanup mode.
     fn clear_items(&mut self, cleanup: LinkCleanup) -> WincentResult<Vec<DestListEntry>> {
         let removed = self.items()?;
         let rewritten = super::empty::rewrite_empty_bytes(self.staged.clone(), self.kind)?;
@@ -309,16 +340,19 @@ impl DestListEditSession {
 
     /// Runs the same table-level acceptance check used immediately before commit.
     pub fn validate(&self) -> WincentResult<()> {
-        let parsed = self.parsed()?;
+        let parsed = self.parse_staged()?;
         super::validation::validate_editor_input(&parsed, self.kind)
     }
 
     /// Applies the staged backing-file bytes, then applies Recent-link effects.
     ///
     /// The backing-file replacement is atomic, but link deletion and creation
-    /// are separate post-commit steps. If one of those steps fails, the backing
+    /// are separate post-commit steps. If one of those steps fails, or the
+    /// live file cannot be reread/revalidated after replacement, the backing
     /// file stays committed and the failure is reported as
-    /// [`WincentError::DestListPostCommit`].
+    /// [`WincentError::DestListPostCommit`]. If the live snapshot changed
+    /// before replacement, no write occurs and
+    /// [`WincentError::DestListConcurrentModification`] is returned.
     pub fn commit(self) -> WincentResult<DestListCommitResult> {
         self.validate()?;
         if !self.dirty && self.link_cleanup == LinkCleanup::None {
@@ -326,11 +360,11 @@ impl DestListEditSession {
         }
         let result = self.result()?;
 
-        let original_paths = entry_paths(parse_bytes_with_kind(
+        let original_paths = normalized_entry_paths(parse_bytes_with_kind(
             self.snapshot.bytes().to_vec(),
             self.kind,
         )?);
-        let final_paths = entry_paths(self.parsed()?);
+        let final_paths = normalized_entry_paths(self.parse_staged()?);
         let deletes = removed_link_targets(&original_paths, &final_paths);
         let creates = new_link_targets(
             &original_paths,
@@ -411,10 +445,12 @@ impl DestListEditSession {
     /// Drops the staged changes without touching the live file.
     pub fn discard(self) {}
 
-    fn parsed(&self) -> WincentResult<AutomaticDestinations> {
+    /// Parses the current staged bytes using the session's list kind.
+    fn parse_staged(&self) -> WincentResult<AutomaticDestinations> {
         parse_bytes_with_kind(self.staged.clone(), self.kind)
     }
 
+    /// Returns the single staged entry whose resolved or raw path matches.
     fn unique_entry(&self, path: &str) -> WincentResult<DestListEntry> {
         let mut path_comparisons = PathComparisonCache::default();
         let mut matches = self.items()?.into_iter().filter(|entry| {
@@ -432,6 +468,7 @@ impl DestListEditSession {
         Ok(entry)
     }
 
+    /// Returns the staged entry with the exact DestList entry id.
     fn entry_by_id(&self, entry_id: u64) -> WincentResult<DestListEntry> {
         self.items()?
             .into_iter()
@@ -441,12 +478,14 @@ impl DestListEditSession {
             })
     }
 
+    /// Builds the commit result from the current staged bytes.
     fn result(&self) -> WincentResult<DestListCommitResult> {
-        result_from_parsed(self.qa_type, self.kind, self.parsed()?)
+        result_from_parsed(self.qa_type, self.kind, self.parse_staged()?)
     }
 }
 
-fn entry_paths(parsed: AutomaticDestinations) -> BTreeMap<String, String> {
+/// Maps normalized paths to the first stored path variant for each entry.
+fn normalized_entry_paths(parsed: AutomaticDestinations) -> BTreeMap<String, String> {
     let mut paths = BTreeMap::new();
     for entry in parsed.cfb_entries() {
         paths
@@ -456,6 +495,7 @@ fn entry_paths(parsed: AutomaticDestinations) -> BTreeMap<String, String> {
     paths
 }
 
+/// Returns final entry paths that need a Recent shortcut created after commit.
 fn new_link_targets(
     original: &BTreeMap<String, String>,
     final_paths: &BTreeMap<String, String>,
@@ -468,6 +508,7 @@ fn new_link_targets(
         .collect()
 }
 
+/// Returns original entry paths that are absent from the final staged list.
 fn removed_link_targets(
     original: &BTreeMap<String, String>,
     final_paths: &BTreeMap<String, String>,
@@ -479,6 +520,7 @@ fn removed_link_targets(
         .collect()
 }
 
+/// Builds the public commit result from one parsed staged image.
 fn result_from_parsed(
     qa_type: QuickAccess,
     kind: DestListKind,
@@ -686,7 +728,7 @@ mod tests {
         )?;
         edit.empty_items()?;
         assert_eq!(edit.link_cleanup, LinkCleanup::Exact);
-        let original = entry_paths(parse_bytes_with_kind(
+        let original = normalized_entry_paths(parse_bytes_with_kind(
             edit.snapshot.bytes().to_vec(),
             edit.kind,
         )?);

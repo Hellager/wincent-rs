@@ -1,4 +1,18 @@
 //! Cross-process serialization and optimistic commit checks for direct writers.
+//!
+//! Direct DestList edits must coordinate with other Wincent processes and
+//! avoid overwriting an Explorer or external write that landed after a session
+//! opened. [`DirectWriteGuard`] holds a process-wide mutex plus a named Windows
+//! mutex derived from the canonical backing-file path, then cleans up stale
+//! temporary replacement files left by inactive writers.
+//!
+//! [`BackingFileSnapshot`] records file identity (volume serial plus file
+//! index), content hash, and bytes. [`DirectWriteGuard::verify_unchanged`]
+//! reopens the path with a share mode that denies writers but permits
+//! `ReplaceFileW`, compares identity/hash/bytes, and keeps the handle alive
+//! until the atomic replacement finishes. Temporary replacement names embed
+//! process id and creation time so cleanup can distinguish a reused pid from a
+//! still-active writer.
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
@@ -24,37 +38,51 @@ use windows::core::{HRESULT, PCWSTR};
 use crate::WincentResult;
 use crate::error::WincentError;
 
-static DIRECT_DESTLIST_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes direct writes within this process.
+static DIRECT_DEST_LIST_LOCK: Mutex<()> = Mutex::new(());
+/// Generates unique suffixes for temporary replacement files.
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const STALE_TEMP_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+/// Minimum age before an inactive writer's temporary file is eligible for cleanup.
+const STALE_TEMP_FILE_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+/// Win32 `ERROR_INVALID_PARAMETER`, returned by `OpenProcess` for a missing pid.
 const ERROR_INVALID_PARAMETER_HRESULT: HRESULT = HRESULT::from_win32(87);
 
+/// Process id paired with its creation time to detect pid reuse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ProcessIdentity {
     pid: u32,
     creation_time: u64,
 }
 
+/// Parsed owner identity from a temporary replacement file name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TempOwner {
+    /// Versioned name storing both pid and process creation time.
     Version1(ProcessIdentity),
+    /// Legacy name storing only the pid.
     Legacy(u32),
 }
 
+/// Result of querying whether a process id is still alive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProcessState {
+    /// No process with that pid exists.
     Missing,
+    /// A process with that pid exists and has this creation time.
     Present(u64),
+    /// The process could not be queried reliably.
     Unknown,
 }
 
+/// File-system identity captured from `BY_HANDLE_FILE_INFORMATION`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FileIdentity {
     volume_serial_number: u32,
     file_index: u64,
 }
 
+/// Immutable view of the backing file captured when a session opens.
 pub(super) struct BackingFileSnapshot {
     identity: FileIdentity,
     hash: [u8; 16],
@@ -62,6 +90,7 @@ pub(super) struct BackingFileSnapshot {
 }
 
 impl BackingFileSnapshot {
+    /// Returns the captured backing-file bytes.
     pub(super) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -72,14 +101,16 @@ pub(super) struct VerifiedBackingFile {
     _file: File,
 }
 
+/// Process-wide and OS-level serialization for one direct backing-file write.
 pub(super) struct DirectWriteGuard {
     mutex_handle: HANDLE,
     _process_guard: MutexGuard<'static, ()>,
 }
 
 impl DirectWriteGuard {
+    /// Acquires the process lock and named mutex for `path`.
     pub(super) fn acquire(path: &Path) -> WincentResult<Self> {
-        let process_guard = DIRECT_DESTLIST_LOCK.lock().map_err(|_| {
+        let process_guard = DIRECT_DEST_LIST_LOCK.lock().map_err(|_| {
             WincentError::SystemError("direct DestList write lock was poisoned".to_string())
         })?;
         let canonical_path = fs::canonicalize(path).map_err(WincentError::Io)?;
@@ -136,7 +167,7 @@ impl DirectWriteGuard {
 
     /// Reads a stable snapshot after both the process and named mutexes are held.
     pub(super) fn read_snapshot(&self, path: &Path) -> WincentResult<BackingFileSnapshot> {
-        read_snapshot(path).map(|(snapshot, _file)| snapshot)
+        capture_snapshot(path).map(|(snapshot, _file)| snapshot)
     }
 
     /// Reopens and verifies the path immediately before commit.
@@ -148,7 +179,7 @@ impl DirectWriteGuard {
         path: &Path,
         expected: &BackingFileSnapshot,
     ) -> WincentResult<VerifiedBackingFile> {
-        let (current, file) = read_snapshot(path).map_err(|error| match error {
+        let (current, file) = capture_snapshot(path).map_err(|error| match error {
             WincentError::Io(ref io_error) if matches!(io_error.raw_os_error(), Some(32 | 33)) => {
                 WincentError::DestListConcurrentModification(path.to_path_buf())
             }
@@ -166,6 +197,7 @@ impl DirectWriteGuard {
     }
 }
 
+/// Returns a unique same-directory temporary replacement path for `path`.
 pub(super) fn temporary_replacement_path(path: &Path) -> WincentResult<PathBuf> {
     let parent = path.parent().ok_or_else(|| {
         WincentError::InvalidArgument(format!(
@@ -189,10 +221,12 @@ pub(super) fn temporary_replacement_path(path: &Path) -> WincentResult<PathBuf> 
     )))
 }
 
+/// Removes stale temporary replacement files for `path` at the current time.
 fn cleanup_stale_replacement_files(path: &Path) -> WincentResult<()> {
     cleanup_stale_replacement_files_at(path, SystemTime::now())
 }
 
+/// Removes old temporary replacements whose recorded owner is inactive.
 fn cleanup_stale_replacement_files_at(path: &Path, now: SystemTime) -> WincentResult<()> {
     let parent = path.parent().ok_or_else(|| {
         WincentError::InvalidArgument(format!(
@@ -240,7 +274,7 @@ fn cleanup_stale_replacement_files_at(path: &Path, now: SystemTime) -> WincentRe
                 error,
             )
         })?;
-        if !candidate_is_old(&candidate_path, &metadata, now, STALE_TEMP_MIN_AGE)?
+        if !candidate_is_old(&candidate_path, &metadata, now, STALE_TEMP_FILE_MIN_AGE)?
             || !owner_is_definitely_inactive(owner)
         {
             continue;
@@ -260,6 +294,10 @@ fn cleanup_stale_replacement_files_at(path: &Path, now: SystemTime) -> WincentRe
     Ok(())
 }
 
+/// Parses a temporary replacement name for `backing_name`.
+///
+/// Accepts the current `.name.wincent-v1-{pid}-{creation_time_hex}-{counter_hex}.tmp`
+/// form and the legacy `.name.wincent-{pid}-{counter}.tmp` form.
 fn parse_temp_candidate(backing_name: &str, candidate_name: &str) -> Option<TempOwner> {
     let prefix = format!(".{backing_name}.wincent-");
     let body = candidate_name.strip_prefix(&prefix)?.strip_suffix(".tmp")?;
@@ -283,11 +321,13 @@ fn parse_temp_candidate(backing_name: &str, candidate_name: &str) -> Option<Temp
     Some(TempOwner::Legacy(pid))
 }
 
+/// Parses a strict nonzero decimal pid.
 fn parse_pid(value: &str) -> Option<u32> {
     let pid = parse_decimal_u64(value).and_then(|pid| u32::try_from(pid).ok())?;
     (pid != 0).then_some(pid)
 }
 
+/// Parses canonical unsigned decimal without leading zeros.
 fn parse_decimal_u64(value: &str) -> Option<u64> {
     if value.is_empty()
         || (value.len() > 1 && value.starts_with('0'))
@@ -298,6 +338,7 @@ fn parse_decimal_u64(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
+/// Parses exactly 16 lowercase hexadecimal digits into a `u64`.
 fn parse_fixed_hex_u64(value: &str) -> Option<u64> {
     if value.len() != 16
         || !value
@@ -309,6 +350,7 @@ fn parse_fixed_hex_u64(value: &str) -> Option<u64> {
     u64::from_str_radix(value, 16).ok()
 }
 
+/// Checks that a temporary replacement is at least `minimum_age` old.
 fn candidate_is_old(
     path: &Path,
     metadata: &Metadata,
@@ -327,6 +369,7 @@ fn candidate_is_old(
         .is_ok_and(|age| age >= minimum_age))
 }
 
+/// Returns whether the recorded owner process can no longer use its temp file.
 fn owner_is_definitely_inactive(owner: TempOwner) -> bool {
     match (owner, query_process_state(owner_pid(owner))) {
         (_, ProcessState::Missing) => true,
@@ -337,6 +380,7 @@ fn owner_is_definitely_inactive(owner: TempOwner) -> bool {
     }
 }
 
+/// Returns the pid stored in `owner`.
 const fn owner_pid(owner: TempOwner) -> u32 {
     match owner {
         TempOwner::Version1(identity) => identity.pid,
@@ -344,6 +388,7 @@ const fn owner_pid(owner: TempOwner) -> u32 {
     }
 }
 
+/// Captures the current process pid and creation time.
 fn current_process_identity() -> WincentResult<ProcessIdentity> {
     // SAFETY: GetCurrentProcess returns a pseudo-handle valid in this process. It must not be
     // closed and is used only for the duration of GetProcessTimes.
@@ -357,6 +402,7 @@ fn current_process_identity() -> WincentResult<ProcessIdentity> {
     })
 }
 
+/// Queries whether `pid` exists and captures its creation time if available.
 fn query_process_state(pid: u32) -> ProcessState {
     // SAFETY: The requested access is query-only, handle inheritance is disabled, and any
     // returned owned handle is closed below.
@@ -378,6 +424,7 @@ fn query_process_state(pid: u32) -> ProcessState {
     }
 }
 
+/// Reads a process creation time as a raw `FILETIME` tick count.
 fn process_creation_time(handle: HANDLE) -> windows::core::Result<u64> {
     let mut creation_time = FILETIME::default();
     let mut exit_time = FILETIME::default();
@@ -397,6 +444,7 @@ fn process_creation_time(handle: HANDLE) -> windows::core::Result<u64> {
     Ok((u64::from(creation_time.dwHighDateTime) << 32) | u64::from(creation_time.dwLowDateTime))
 }
 
+/// Attaches the failed cleanup action and path to an I/O error.
 fn cleanup_io_error(action: &str, path: &Path, error: std::io::Error) -> WincentError {
     WincentError::operation_context(format!("failed to {action} {}", path.display()), error)
 }
@@ -412,6 +460,7 @@ impl Drop for DirectWriteGuard {
     }
 }
 
+/// Derives the local named-mutex name from the normalized canonical path.
 fn mutex_name(path: &Path) -> String {
     let normalized = path.as_os_str().to_string_lossy().to_lowercase();
     format!(
@@ -420,7 +469,8 @@ fn mutex_name(path: &Path) -> String {
     )
 }
 
-fn read_snapshot(path: &Path) -> WincentResult<(BackingFileSnapshot, File)> {
+/// Reads file identity, bytes, and MD5 hash while keeping the file open.
+fn capture_snapshot(path: &Path) -> WincentResult<(BackingFileSnapshot, File)> {
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
@@ -440,6 +490,7 @@ fn read_snapshot(path: &Path) -> WincentResult<(BackingFileSnapshot, File)> {
     ))
 }
 
+/// Reads the volume serial number and file index for an open file handle.
 fn file_identity(file: &File) -> WincentResult<FileIdentity> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: as_raw_handle returns the live handle borrowed from file. info points to writable,
@@ -673,7 +724,7 @@ mod tests {
         fs::write(&path, b"backing").map_err(WincentError::Io)?;
         let identity = current_process_identity()?;
         let now = SystemTime::now();
-        let old = now - STALE_TEMP_MIN_AGE - Duration::from_secs(1);
+        let old = now - STALE_TEMP_FILE_MIN_AGE - Duration::from_secs(1);
 
         let reused_pid = temp_dir.path().join(format!(
             ".backing.bin.wincent-v1-{}-{:016x}-0000000000000001.tmp",
@@ -746,7 +797,7 @@ mod tests {
         let now = SystemTime::now();
         set_file_mtime(
             &candidate,
-            FileTime::from_system_time(now - STALE_TEMP_MIN_AGE - Duration::from_secs(1)),
+            FileTime::from_system_time(now - STALE_TEMP_FILE_MIN_AGE - Duration::from_secs(1)),
         )
         .map_err(WincentError::Io)?;
 
@@ -768,7 +819,7 @@ mod tests {
 
         cleanup_stale_replacement_files_at(
             &path,
-            SystemTime::now() + STALE_TEMP_MIN_AGE + Duration::from_secs(1),
+            SystemTime::now() + STALE_TEMP_FILE_MIN_AGE + Duration::from_secs(1),
         )?;
 
         assert!(candidate.is_dir());

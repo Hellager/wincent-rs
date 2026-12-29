@@ -4,9 +4,14 @@
 //! (4096-byte sectors) containers, enumerate every directory entry, and read all
 //! streams into memory. `super::parser` converts this representation into the
 //! public container metadata and uses the stream map for `DestList` and numeric
-//! Shell Link lookup. `super::add` and `super::update` use [`replace_stream`]
-//! to rewrite `/DestList` inside a staged CFB image before an edit session is
-//! committed.
+//! Shell Link lookup. `super::add` (folder-usage updates) and `super::update`
+//! use [`replace_stream`] to rewrite `/DestList` inside a staged CFB image
+//! before an edit session is committed.
+//!
+//! Parsing errors are returned as [`CfbResult`] strings for
+//! `super::parser` to wrap in [`WincentError::DestListParse`]. Stream-name
+//! lookup follows CFB's ASCII case-insensitive directory rule, while
+//! [`replace_stream`] preserves unrelated directory entries and streams.
 //!
 //! The adapter exposes logical streams only: [`DirectoryEntry::start_sector`]
 //! is always `None`, and DestList entry offsets are logical stream offsets
@@ -29,33 +34,51 @@ const V4_SECTOR_SIZE: usize = 4096;
 const MINI_SECTOR_SIZE: usize = 64;
 const MINI_STREAM_CUTOFF_SIZE: u32 = 4096;
 
+/// Raw CFB directory entry metadata exposed to the DestList parser.
 #[derive(Debug, Clone)]
 pub(super) struct DirectoryEntry {
+    /// Entry name without its parent path.
     pub(super) name: String,
+    /// Full logical path inside the container.
     pub(super) path: PathBuf,
+    /// CFB object type: `5` root, `2` stream, or `1` storage.
     pub(super) object_type: u8,
+    /// Allocator start sector, always `None` with the logical `cfb` backend.
     pub(super) start_sector: Option<u32>,
+    /// Logical stream size in bytes.
     pub(super) stream_size: u64,
 }
 
+/// Complete contents of one CFB stream read into memory.
 #[derive(Debug, Clone)]
 pub(super) struct StreamData {
+    /// Stream entry name without its parent path.
     pub(super) name: String,
+    /// Full logical path inside the container.
     pub(super) path: PathBuf,
+    /// Stream bytes validated against the declared directory size.
     pub(super) data: Vec<u8>,
 }
 
+/// Parsed logical view of a Compound File Binary container.
 #[derive(Debug)]
 pub(super) struct CompoundFile {
+    /// CFB major version (`3` or `4`).
     pub(super) major_version: u16,
+    /// Regular sector size in bytes.
     pub(super) sector_size: usize,
+    /// Mini-sector size in bytes.
     pub(super) mini_sector_size: usize,
+    /// Stream-size cutoff below which mini streams are used.
     pub(super) mini_cutoff_size: u32,
+    /// Every directory entry in walk order.
     pub(super) directory: Vec<DirectoryEntry>,
+    /// Every stream with its complete bytes.
     pub(super) streams: Vec<StreamData>,
 }
 
 impl CompoundFile {
+    /// Parses container metadata and reads every directory stream into memory.
     pub(super) fn parse(data: Vec<u8>) -> CfbResult<Self> {
         let mut compound = ::cfb::CompoundFile::open(Cursor::new(data)).map_err(|error| {
             format!("failed to parse OLE Compound File Binary container: {error}")
@@ -94,6 +117,7 @@ impl CompoundFile {
         })
     }
 
+    /// Finds a stream by entry name using ASCII case-insensitive matching.
     pub(super) fn stream(&self, name: &str) -> Option<&[u8]> {
         self.streams
             .iter()
@@ -101,6 +125,7 @@ impl CompoundFile {
             .map(|stream| stream.data.as_slice())
     }
 
+    /// Finds a stream by exact logical path (used by parser tests).
     #[cfg(test)]
     pub(super) fn stream_at(&self, path: &Path) -> Option<&[u8]> {
         self.streams
@@ -137,6 +162,7 @@ pub(super) fn replace_stream(
     Ok(compound.into_inner().into_inner())
 }
 
+/// Maps a `cfb` entry to the raw CFB directory object type.
 fn cfb_object_type(entry: &::cfb::Entry) -> u8 {
     if entry.is_root() {
         5
@@ -147,6 +173,7 @@ fn cfb_object_type(entry: &::cfb::Entry) -> u8 {
     }
 }
 
+/// Reads one stream and verifies its length matches the directory size.
 fn read_stream(
     compound: &mut ::cfb::CompoundFile<Cursor<Vec<u8>>>,
     entry: &::cfb::Entry,
@@ -186,6 +213,8 @@ fn read_stream(
     })
 }
 
+/// Decodes little-endian UTF-16 bytes, replacing trailing odd bytes and
+/// unpaired surrogates lossily.
 pub(super) fn decode_utf16_lossy(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
         .chunks_exact(2)
@@ -194,6 +223,7 @@ pub(super) fn decode_utf16_lossy(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Reads a little-endian `u16` at `offset` or reports a bounds error.
 pub(super) fn read_u16(data: &[u8], offset: usize) -> CfbResult<u16> {
     let bytes = data
         .get(offset..offset + 2)
@@ -201,6 +231,7 @@ pub(super) fn read_u16(data: &[u8], offset: usize) -> CfbResult<u16> {
     Ok(u16::from_le_bytes(bytes.try_into().expect("2-byte chunk")))
 }
 
+/// Reads a little-endian `u32` at `offset` or reports a bounds error.
 pub(super) fn read_u32(data: &[u8], offset: usize) -> CfbResult<u32> {
     let bytes = data
         .get(offset..offset + 4)
@@ -208,6 +239,7 @@ pub(super) fn read_u32(data: &[u8], offset: usize) -> CfbResult<u32> {
     Ok(u32::from_le_bytes(bytes.try_into().expect("4-byte chunk")))
 }
 
+/// Reads a little-endian `i32` at `offset` or reports a bounds error.
 pub(super) fn read_i32(data: &[u8], offset: usize) -> CfbResult<i32> {
     let bytes = data
         .get(offset..offset + 4)
@@ -215,6 +247,7 @@ pub(super) fn read_i32(data: &[u8], offset: usize) -> CfbResult<i32> {
     Ok(i32::from_le_bytes(bytes.try_into().expect("4-byte chunk")))
 }
 
+/// Reads a little-endian `u64` at `offset` or reports a bounds error.
 pub(super) fn read_u64(data: &[u8], offset: usize) -> CfbResult<u64> {
     let bytes = data
         .get(offset..offset + 8)

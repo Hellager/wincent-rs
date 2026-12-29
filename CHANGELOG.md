@@ -26,6 +26,9 @@
 - The `destlist::parser` module and its free parsing/query functions are no
   longer public. Use `DestListManager` for DestList access; `DestListEntry`
   remains the public read model.
+- Renamed `DestList::is_empty_stream` to `DestList::is_uninitialized` so the
+  check names the version-0 uninitialized state shared by stream-free CFBs and
+  zero-length `DestList` streams.
 
 ### Added
 

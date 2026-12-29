@@ -53,6 +53,17 @@
 //! did not repair the stream, remove the dangling entry, or rebuild the file.
 //! [`DestListManager::entries`] returns raw entries, while
 //! [`DestListManager::ui_entries`] applies the observed UI rules.
+//!
+//! # Module layout
+//!
+//! - `parser` decodes CFB metadata and DestList streams and applies the
+//!   observed Explorer rule sets.
+//! - `cfb` adapts the `cfb` crate and stages stream replacements.
+//! - `validation` defines the pre- and post-write acceptance boundary.
+//! - `manager` and [`DestListEditSession`] expose read and staged edit APIs.
+//! - `add`, `remove`, `update`, and `empty` hold byte-level staging
+//!   operations; `transaction` serializes writers and verifies snapshots.
+//! - `test_support` (test builds only) supplies shared synthetic fixtures.
 
 mod add;
 pub(super) mod cfb;
@@ -80,7 +91,11 @@ pub use parser::{
 pub(crate) use parser::{FrequentFolderPinStatus, frequent_folder_pin_status};
 pub(crate) use parser::{frequent_folders_dest_path, parse_file_if_exists};
 
-/// Zero-based destination for a direct DestList item move.
+/// Target position for a direct DestList item move.
+///
+/// The index is zero-based within the item's order group: the full list for
+/// Recent Files, the pinned group for pinned Frequent Folders, or the
+/// ranked/unranked slots for unpinned Frequent Folders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DestListPosition {
@@ -92,7 +107,13 @@ pub enum DestListPosition {
     Index(usize),
 }
 
-/// Changes supported for one DestList entry.
+/// Builder-style patch for a direct DestList entry update.
+///
+/// Each `with_*` setter records one field change. At least one change must be
+/// requested; [`DestListEditSession::update_item`] and
+/// [`DestListEditSession::update_entry`] reject empty updates. Values are
+/// written as raw persisted fields unless a helper documents a derived view,
+/// such as [`Self::with_ordinary_candidate_hidden`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DestListItemUpdate {
     score: Option<f32>,
@@ -146,6 +167,11 @@ impl DestListItemUpdate {
     }
 
     /// Sets the raw reserved field written at entry offset `0x78`.
+    ///
+    /// The parsed value is exposed as [`DestListEntry::hide`]. Nonzero values
+    /// hide ordinary Recent and unpinned Frequent candidates; prefer
+    /// [`Self::with_ordinary_candidate_hidden`] when expressing the observed
+    /// hidden state directly.
     #[must_use]
     pub const fn with_reserved_78(mut self, reserved_78: u32) -> Self {
         self.reserved_78 = Some(reserved_78);
@@ -156,7 +182,7 @@ impl DestListItemUpdate {
     ///
     /// `true` writes `reserved_78 = 1`; `false` writes `reserved_78 = 0`.
     /// Pinned Frequent entries bypass this field and can remain visible when
-    /// this is `true`.
+    /// this is `true`. This mirrors [`DestListEntry::ordinary_candidate_hidden`].
     #[must_use]
     pub const fn with_ordinary_candidate_hidden(self, hidden: bool) -> Self {
         self.with_reserved_78(if hidden { 1 } else { 0 })
@@ -169,30 +195,37 @@ impl DestListItemUpdate {
         self
     }
 
-    pub(crate) const fn score_value(&self) -> Option<f32> {
+    /// Returns the requested score change, if any.
+    pub(crate) const fn score(&self) -> Option<f32> {
         self.score
     }
 
-    pub(crate) const fn pin_status_value(&self) -> Option<i32> {
+    /// Returns the requested raw pin-status change, if any.
+    pub(crate) const fn pin_status(&self) -> Option<i32> {
         self.pin_status
     }
 
-    pub(crate) const fn rank_value(&self) -> Option<i32> {
+    /// Returns the requested rank change, if any.
+    pub(crate) const fn rank(&self) -> Option<i32> {
         self.rank
     }
 
-    pub(crate) const fn access_count_value(&self) -> Option<u32> {
+    /// Returns the requested access-count change, if any.
+    pub(crate) const fn access_count(&self) -> Option<u32> {
         self.access_count
     }
 
-    pub(crate) const fn reserved_78_value(&self) -> Option<u32> {
+    /// Returns the requested raw `reserved_78` change, if any.
+    pub(crate) const fn reserved_78(&self) -> Option<u32> {
         self.reserved_78
     }
 
-    pub(crate) const fn position_value(&self) -> Option<DestListPosition> {
+    /// Returns the requested position change, if any.
+    pub(crate) const fn position(&self) -> Option<DestListPosition> {
         self.position
     }
 
+    /// Returns whether no field changes were requested.
     pub(crate) const fn is_empty(&self) -> bool {
         self.score.is_none()
             && self.pin_status.is_none()

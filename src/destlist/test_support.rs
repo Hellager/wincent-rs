@@ -27,7 +27,9 @@ use crate::destlist::parser::{
     DestListKind, PathSource,
 };
 
+/// Minimum Shell Link header length validated by parser stream checks.
 const SHELL_LINK_HEADER_LEN: usize = 0x4c;
+/// Shell Link CLSID (`00021401-0000-0000-C000-000000000046`).
 const SHELL_LINK_CLSID: [u8; 16] = [
     0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
 ];

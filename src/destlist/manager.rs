@@ -1,4 +1,18 @@
-//! Direct manager for Explorer Quick Access DestList files.
+//! Public manager and query API for Explorer Quick Access DestList files.
+//!
+//! [`DestListManager`] resolves the Recent Files and Frequent Folders backing
+//! files, exposes raw and UI-filtered entry views, and drives direct edit
+//! sessions through [`DestListEditSession`]. Queries treat a missing backing
+//! file as an empty category; `QuickAccess::All` concatenates Recent Files
+//! before Frequent Folders, and [`DestListManager::ui_entries`] additionally
+//! deduplicates overlapping paths across the two categories.
+//!
+//! Direct mutations stage one backing file at a time because Windows has no
+//! transaction spanning both files. [`DestListManager::empty_entries`] clears
+//! Recent Files before Frequent Folders and reports a second-category failure
+//! as [`WincentError::PartialClear`]; [`DestListManager::add_recent_file`]
+//! commits Recent Files first and reports parent-folder usage failures as
+//! [`WincentError::DestListPostCommit`].
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -42,11 +56,21 @@ impl DestListManager {
     }
 
     /// Returns the Recent Files DestList backing-file path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the current user's Windows Recent folder cannot be
+    /// resolved.
     pub fn recent_files_dest_path() -> WincentResult<PathBuf> {
         recent_files_dest_path()
     }
 
     /// Returns the Frequent Folders DestList backing-file path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the current user's Windows Recent folder cannot be
+    /// resolved.
     pub fn frequent_folders_dest_path() -> WincentResult<PathBuf> {
         frequent_folders_dest_path()
     }
@@ -93,7 +117,9 @@ impl DestListManager {
     ///
     /// Unlike [`crate::destlist::DestList::entries`], which returns the entries
     /// of one already-parsed DestList, this reads the selected Quick Access
-    /// category's backing file and returns all persisted entries.
+    /// category's backing file and returns all persisted entries. A missing
+    /// backing file yields an empty list. `QuickAccess::All` returns Recent
+    /// Files entries followed by Frequent Folders entries.
     ///
     /// # Errors
     ///
@@ -119,7 +145,9 @@ impl DestListManager {
     /// target's current filesystem attributes. This models the Quick Access UI,
     /// not an independent Shell query; Shell results may differ on some builds.
     /// Section visibility flags such as `ShowRecent` and `ShowFrequent` are not
-    /// applied here.
+    /// applied here. `QuickAccess::All` returns Recent Files entries first and
+    /// omits later Frequent Folders entries whose normalized path is already
+    /// present.
     ///
     /// # Errors
     ///
@@ -170,6 +198,9 @@ impl DestListManager {
     }
 
     /// Returns raw entries whose resolved or stored path contains `keyword`.
+    ///
+    /// Matching lowercases both sides and checks substring containment, so the
+    /// comparison is Unicode-aware rather than ASCII-only.
     ///
     /// # Errors
     ///
@@ -310,7 +341,7 @@ impl DestListManager {
     /// post-commit side effect or verification failure is reported as
     /// [`WincentError::DestListPostCommit`].
     pub fn empty_entries(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
-        self.empty_items_with_cleanup(qa_type, false)
+        self.empty_entries_with_cleanup(qa_type, false)
     }
 
     /// Rebuilds an empty CFB and deletes all recognizable Recent shortcuts of its type.
@@ -330,10 +361,11 @@ impl DestListManager {
         &self,
         qa_type: QuickAccess,
     ) -> WincentResult<Vec<DestListEntry>> {
-        self.empty_items_with_cleanup(qa_type, true)
+        self.empty_entries_with_cleanup(qa_type, true)
     }
 
-    fn empty_items_with_cleanup(
+    /// Clears one category or both (Recent first) with the selected cleanup.
+    fn empty_entries_with_cleanup(
         &self,
         qa_type: QuickAccess,
         broad_link_cleanup: bool,
@@ -351,9 +383,9 @@ impl DestListManager {
             }
             QuickAccess::All => {
                 let mut removed =
-                    self.empty_items_with_cleanup(QuickAccess::RecentFiles, broad_link_cleanup)?;
+                    self.empty_entries_with_cleanup(QuickAccess::RecentFiles, broad_link_cleanup)?;
                 match self
-                    .empty_items_with_cleanup(QuickAccess::FrequentFolders, broad_link_cleanup)
+                    .empty_entries_with_cleanup(QuickAccess::FrequentFolders, broad_link_cleanup)
                 {
                     Ok(frequent) => removed.extend(frequent),
                     Err(source) => {
@@ -369,10 +401,11 @@ impl DestListManager {
         }
     }
 
-    pub(super) fn target(
-        &self,
-        qa_type: QuickAccess,
-    ) -> WincentResult<(std::path::PathBuf, DestListKind)> {
+    /// Resolves the backing-file path and DestList kind for one category.
+    ///
+    /// `QuickAccess::All` is rejected because one edit session targets a single
+    /// backing file.
+    pub(super) fn target(&self, qa_type: QuickAccess) -> WincentResult<(PathBuf, DestListKind)> {
         match qa_type {
             QuickAccess::RecentFiles => Ok((recent_files_dest_path()?, DestListKind::RecentFiles)),
             QuickAccess::FrequentFolders => {
@@ -385,6 +418,7 @@ impl DestListManager {
     }
 }
 
+/// Reads and filters UI-visible entries, treating a missing file as empty.
 fn ui_entries_if_exists(
     path: PathBuf,
     apply_recent_limit: bool,
@@ -395,6 +429,7 @@ fn ui_entries_if_exists(
     ui_entries(parsed, apply_recent_limit)
 }
 
+/// Reads raw entries, treating a missing backing file as empty.
 fn entries_if_exists(path: PathBuf) -> WincentResult<Vec<DestListEntry>> {
     let Some(parsed) = parse_file_if_exists(path)? else {
         return Ok(Vec::new());
@@ -402,6 +437,7 @@ fn entries_if_exists(path: PathBuf) -> WincentResult<Vec<DestListEntry>> {
     Ok(parsed.cfb_entries().to_vec())
 }
 
+/// Applies Quick Access UI rules and the optional Recent result-window limit.
 pub(super) fn ui_entries(
     parsed: AutomaticDestinations,
     apply_recent_limit: bool,

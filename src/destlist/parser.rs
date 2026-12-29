@@ -408,12 +408,14 @@ impl AutomaticDestinations {
         self.dest_list.entries()
     }
 
+    /// Checks for a numeric stream with a valid Shell Link header.
     fn has_shell_link_stream(&self, entry: &DestListEntry) -> bool {
         self.cfb_info
             .stream(entry.stream_name())
             .is_some_and(|stream| looks_like_lnk_stream(stream.data()))
     }
 
+    /// Applies the Folder Options hidden/super-hidden rule to one entry.
     fn shell_link_target_is_filtered(
         &self,
         entry: &DestListEntry,
@@ -671,6 +673,7 @@ pub struct PathSource {
 }
 
 impl PathSource {
+    /// Creates a path candidate tagged with the parser location that produced it.
     pub(crate) fn new(source: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             source: source.into(),
@@ -738,9 +741,11 @@ impl DestList {
 
     /// Returns whether the DestList is uninitialized (version `0`).
     ///
-    /// This is also true for a stream-free CFB without a `DestList` stream.
+    /// This covers both a stream-free CFB without a `DestList` stream and an
+    /// Explorer-created zero-length `DestList` stream before the first item is
+    /// recorded. A parsed version-0 state always has no entries.
     #[must_use]
-    pub fn is_empty_stream(&self) -> bool {
+    pub fn is_uninitialized(&self) -> bool {
         self.version == 0 && self.declared_entry_count == 0 && self.entries.is_empty()
     }
 
@@ -1197,6 +1202,7 @@ fn frequent_folder_pin_status_from_file(
     ))
 }
 
+/// Classifies `path` against parsed Frequent Folders entries without I/O.
 pub(crate) fn frequent_folder_pin_status_from_entries(
     path: &str,
     entries: &[DestListEntry],
@@ -1221,6 +1227,7 @@ pub(crate) fn frequent_folder_pin_status_from_entries(
     }
 }
 
+/// Evaluates v6 Frequent Folders pinned and ranked normal candidates.
 fn frequent_folder_entries_v6(
     entries: &[DestListEntry],
     rules: &DestListRuleSet,
@@ -1296,6 +1303,7 @@ fn select_frequent_normal_candidates(
     selected
 }
 
+/// Applies whole-table checks and kind/version-specific ordering rules.
 fn apply_rule_set(
     dest_list: &DestList,
     kind: DestListKind,
@@ -1346,6 +1354,7 @@ fn apply_rule_set(
     }
 }
 
+/// Evaluates v4 Frequent Folders pinned and ranked normal candidates.
 fn frequent_folder_entries_v4(
     entries: &[DestListEntry],
     rules: &DestListRuleSet,
@@ -1400,10 +1409,12 @@ fn frequent_folder_entries_v4(
     pinned
 }
 
+/// Sorts legacy v4 rank `-1` entries after nonnegative ranks.
 fn frequent_v4_rank_key(rank: i32) -> i32 {
     if rank < 0 { i32::MAX } else { rank }
 }
 
+/// Evaluates Recent Files visibility, deduplication, and Jump List retention.
 fn recent_file_entries(entries: &[DestListEntry], rules: &DestListRuleSet) -> Vec<DestListEntry> {
     let mut visible = Vec::new();
     let mut used_paths = HashSet::new();
@@ -1440,10 +1451,12 @@ fn recent_file_entries(entries: &[DestListEntry], rules: &DestListRuleSet) -> Ve
     visible
 }
 
+/// Applies the optional `reserved_78` hidden-candidate filter.
 fn entry_passes_reserved_78_filter(entry: &DestListEntry, rules: &DestListRuleSet) -> bool {
     !rules.hide_entries_with_reserved_78 || entry.hide.unwrap_or(0) == 0
 }
 
+/// Checks for a `.automaticDestinations-ms` file name suffix.
 fn is_automatic_destinations_path(path: &str) -> bool {
     path.to_ascii_lowercase()
         .ends_with(".automaticdestinations-ms")
@@ -1480,8 +1493,8 @@ pub(crate) fn frequent_folders_dest_path() -> WincentResult<PathBuf> {
 /// Returns [`WincentError::Io`] if the file cannot be read,
 /// [`WincentError::DestListParse`] if the Compound File Binary container or
 /// DestList stream is malformed, or
-/// Returns [`WincentError::DestListUnsupportedVersion`] if Explorer uses a
-/// DestList format version this crate does not yet support.
+/// [`WincentError::DestListUnsupportedVersion`] if Explorer uses a DestList
+/// format version this crate does not yet support.
 pub(crate) fn parse_file(path: impl AsRef<Path>) -> WincentResult<AutomaticDestinations> {
     let path = path.as_ref();
     let data = fs::read(path).map_err(WincentError::Io)?;
@@ -1577,6 +1590,7 @@ fn dest_list_kind_from_path(path: &Path) -> DestListKind {
     }
 }
 
+/// Decodes the `DestList` header and entry table from a parsed CFB container.
 fn parse_dest_list(cfb: &CompoundFile) -> WincentResult<DestList> {
     let dest_list = match cfb.stream("DestList") {
         Some(stream) => stream,
@@ -1685,6 +1699,8 @@ fn parse_dest_list(cfb: &CompoundFile) -> WincentResult<DestList> {
     })
 }
 
+/// Parses one entry at `offset`, returning `None` when the remaining bytes are
+/// truncated at this entry boundary.
 fn parse_dest_list_entry(
     cfb: &CompoundFile,
     dest_list: &[u8],
@@ -1698,6 +1714,7 @@ fn parse_dest_list_entry(
     }
 }
 
+/// Parses one shared v4/v6 entry and resolves its path from the numeric stream.
 fn parse_dest_list_entry_v4_or_v6(
     cfb: &CompoundFile,
     dest_list: &[u8],
@@ -1734,7 +1751,7 @@ fn parse_dest_list_entry_v4_or_v6(
         return Ok(None);
     }
 
-    Ok(Some(build_entry(
+    Ok(Some(build_dest_list_entry(
         cfb,
         dest_list,
         offset,
@@ -1753,8 +1770,9 @@ fn parse_dest_list_entry_v4_or_v6(
     )))
 }
 
+/// Builds a `DestListEntry` from one already-bounded entry byte range.
 #[allow(clippy::too_many_arguments)]
-fn build_entry(
+fn build_dest_list_entry(
     cfb: &CompoundFile,
     dest_list: &[u8],
     entry_offset: usize,
@@ -1775,7 +1793,7 @@ fn build_entry(
     let stream_name = format!("{:x}", entry_id as u32);
     let mut resolved = resolve_path(cfb, &stream_name, &raw_path);
     let checksum = read_u64(dest_list, entry_offset).unwrap_or_default();
-    let checksum_valid = entry_checksum(dest_list, entry_offset) == Some(checksum);
+    let checksum_valid = entry_checksum_at(dest_list, entry_offset) == Some(checksum);
     if !checksum_valid {
         resolved.warnings.push(Diagnostic::warning(
             "destlist.checksum",
@@ -1819,10 +1837,15 @@ fn build_entry(
     }
 }
 
-fn entry_checksum(data: &[u8], offset: usize) -> Option<u64> {
+/// Computes the CRC-64 of the entry beginning at `offset` in `data`.
+fn entry_checksum_at(data: &[u8], offset: usize) -> Option<u64> {
     dest_list_entry_checksum(data.get(offset..)?)
 }
 
+/// Computes Explorer's CRC-64 over the first `0x70` entry bytes.
+///
+/// The first eight bytes (the stored checksum field) are treated as zero.
+/// Returns `None` when `entry` is shorter than the CRC span.
 pub(super) fn dest_list_entry_checksum(entry: &[u8]) -> Option<u64> {
     const SPAN: usize = 0x70;
     const POLYNOMIAL: u64 = 0x92C6_4265_D321_39A4;
@@ -1842,12 +1865,14 @@ pub(super) fn dest_list_entry_checksum(entry: &[u8]) -> Option<u64> {
     Some(crc)
 }
 
+/// Resolved display path plus the observed candidates and parse warnings.
 struct ResolvedPath {
     best_path: String,
     path_sources: Vec<PathSource>,
     warnings: Vec<Diagnostic>,
 }
 
+/// Path-related fields extracted from one numeric Shell Link stream.
 #[derive(Debug)]
 struct ShellLinkSummary {
     local_path: Option<String>,
@@ -1856,6 +1881,7 @@ struct ShellLinkSummary {
     warnings: Vec<Diagnostic>,
 }
 
+/// Decoded `LinkInfo` paths and the declared block size.
 #[derive(Debug)]
 struct LinkInfoSummary {
     size: usize,
@@ -1863,11 +1889,13 @@ struct LinkInfoSummary {
     network_path: Option<String>,
 }
 
+/// Decoded `CommonNetworkRelativeLink` fields.
 #[derive(Debug)]
 struct NetworkLinkSummary {
     net_name: Option<String>,
 }
 
+/// Resolves an entry display path, preferring valid Shell Link targets.
 fn resolve_path(cfb: &CompoundFile, stream_name: &str, raw_path: &str) -> ResolvedPath {
     let mut path_sources = vec![PathSource::new("destlist.raw_path", raw_path)];
     let mut warnings = Vec::new();
@@ -1926,18 +1954,21 @@ fn resolve_path(cfb: &CompoundFile, stream_name: &str, raw_path: &str) -> Resolv
     }
 }
 
+/// Returns whether `raw_path` starts with `knownfolder:` ASCII case-insensitively.
 pub(crate) fn starts_with_known_folder(raw_path: &str) -> bool {
     raw_path
         .get(..raw_path.len().min("knownfolder:".len()))
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("knownfolder:"))
 }
 
+/// Test helper returning a Shell Link's local or network path.
 #[cfg(test)]
 fn parse_lnk_local_path(data: &[u8]) -> Option<String> {
     let summary = parse_shell_link_summary(data)?;
     summary.local_path.or(summary.network_path)
 }
 
+/// Parses the supported Shell Link sections into path candidates and warnings.
 fn parse_shell_link_summary(data: &[u8]) -> Option<ShellLinkSummary> {
     if !looks_like_lnk_stream(data) {
         return None;
@@ -2025,12 +2056,14 @@ fn parse_shell_link_summary(data: &[u8]) -> Option<ShellLinkSummary> {
     })
 }
 
+/// Checks the Shell Link header size and CLSID.
 fn looks_like_lnk_stream(data: &[u8]) -> bool {
     data.len() >= SHELL_LINK_HEADER_LEN
         && read_u32(data, 0).ok() == Some(SHELL_LINK_HEADER_LEN as u32)
         && data.get(4..20) == Some(SHELL_LINK_CLSID.as_slice())
 }
 
+/// Reads the serialized file attributes from a valid Shell Link header.
 fn shell_link_file_attributes(data: &[u8]) -> Option<u32> {
     if !looks_like_lnk_stream(data) {
         return None;
@@ -2038,6 +2071,7 @@ fn shell_link_file_attributes(data: &[u8]) -> Option<u32> {
     read_u32(data, SHELL_LINK_FILE_ATTRIBUTES_OFFSET).ok()
 }
 
+/// Parses one `LinkInfo` structure beginning at `link_info_start`.
 fn parse_link_info(data: &[u8], link_info_start: usize) -> Option<LinkInfoSummary> {
     let link_info_size = read_u32(data, link_info_start).ok()? as usize;
     let link_info_header_size = read_u32(data, link_info_start + 4).ok()? as usize;
@@ -2117,6 +2151,7 @@ fn parse_link_info(data: &[u8], link_info_start: usize) -> Option<LinkInfoSummar
     })
 }
 
+/// Parses one `CommonNetworkRelativeLink` block within `LinkInfo`.
 fn parse_common_network_relative_link(
     data: &[u8],
     link_info_start: usize,
@@ -2145,6 +2180,7 @@ fn parse_common_network_relative_link(
     Some(NetworkLinkSummary { net_name })
 }
 
+/// Reads a NUL-terminated ANSI string bounded by one `LinkInfo` block.
 fn read_c_string_in_link_info(
     data: &[u8],
     link_info_start: usize,
@@ -2159,6 +2195,7 @@ fn read_c_string_in_link_info(
     read_c_string(data.get(..link_info_end)?, absolute_offset)
 }
 
+/// Reads a NUL-terminated UTF-16 string bounded by one `LinkInfo` block.
 fn read_utf16_z_string_in_link_info(
     data: &[u8],
     link_info_start: usize,
@@ -2173,6 +2210,7 @@ fn read_utf16_z_string_in_link_info(
     read_utf16_z_string(data.get(..link_info_end)?, absolute_offset)
 }
 
+/// Joins a LinkInfo base path and suffix, keeping absolute suffixes intact.
 fn join_windows_path(base: &str, suffix: &str) -> String {
     if looks_like_windows_path(suffix) || looks_like_unc_path(suffix) {
         return suffix.to_string();
@@ -2184,15 +2222,18 @@ fn join_windows_path(base: &str, suffix: &str) -> String {
     }
 }
 
+/// Checks for a drive-letter path such as `C:\...` or `C:/...`.
 fn looks_like_windows_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
+/// Checks for a UNC path beginning with `\\` or `//`.
 fn looks_like_unc_path(value: &str) -> bool {
     value.starts_with("\\\\") || value.starts_with("//")
 }
 
+/// Reads a Shell Link `StringData` entry using the header's Unicode flag.
 fn read_lnk_string(data: &[u8], offset: usize, flags: u32) -> (Option<String>, usize) {
     let Some(length_end) = offset.checked_add(2) else {
         return (None, offset);
@@ -2230,6 +2271,7 @@ fn read_lnk_string(data: &[u8], offset: usize, flags: u32) -> (Option<String>, u
     }
 }
 
+/// Reads a NUL-terminated ANSI string from `offset`.
 fn read_c_string(data: &[u8], offset: usize) -> Option<String> {
     if offset >= data.len() {
         return None;
@@ -2238,6 +2280,7 @@ fn read_c_string(data: &[u8], offset: usize) -> Option<String> {
     Some(decode_system_ansi(&data[offset..end]))
 }
 
+/// Reads a non-empty NUL-terminated UTF-16LE string from `offset`.
 fn read_utf16_z_string(data: &[u8], offset: usize) -> Option<String> {
     if offset + 1 >= data.len() {
         return None;
@@ -2258,6 +2301,7 @@ fn read_utf16_z_string(data: &[u8], offset: usize) -> Option<String> {
     Some(decode_utf16_lossy(&data[offset..end]))
 }
 
+/// Decodes the 16-byte hostname field using the observed ANSI/UTF-16 heuristics.
 fn decode_hostname(bytes: &[u8]) -> String {
     if looks_like_utf16_ascii_hostname(bytes) {
         return decode_utf16_lossy(bytes).trim_end_matches('\0').to_string();
@@ -2270,6 +2314,7 @@ fn decode_hostname(bytes: &[u8]) -> String {
     }
 }
 
+/// Detects UTF-16LE pairs that all fall in the ASCII range before a NUL unit.
 fn looks_like_utf16_ascii_hostname(bytes: &[u8]) -> bool {
     if bytes.len() < 4 || bytes.len() % 2 != 0 {
         return false;
@@ -2288,6 +2333,7 @@ fn looks_like_utf16_ascii_hostname(bytes: &[u8]) -> bool {
     saw_character
 }
 
+/// Decodes a NUL-terminated single-byte hostname with the system ANSI code page.
 fn decode_single_byte_nul_padded(bytes: &[u8]) -> String {
     let end = bytes
         .iter()
@@ -2296,6 +2342,7 @@ fn decode_single_byte_nul_padded(bytes: &[u8]) -> String {
     decode_system_ansi(&bytes[..end]).trim().to_string()
 }
 
+/// Formats a 16-byte little-endian GUID in lowercase hyphenated form.
 fn format_guid_from_le_bytes(bytes: &[u8]) -> String {
     if bytes.len() != 16 {
         return String::new();
@@ -2310,6 +2357,7 @@ fn format_guid_from_le_bytes(bytes: &[u8]) -> String {
     )
 }
 
+/// Formats the trailing six bytes of a `FileDroid` GUID as a colon MAC string.
 fn mac_from_droid_bytes(bytes: &[u8]) -> String {
     if bytes.len() != 16 {
         return String::new();
@@ -2391,16 +2439,16 @@ mod tests {
     fn parse_bytes_reads_true_header_and_entry_ids() {
         let parsed = parse_bytes(build_minimal_cfb_with_dest_list("C:\\Test\\file.txt"))
             .expect("minimal CFB should parse");
-        let dest = parsed.dest_list();
+        let dest_list = parsed.dest_list();
 
-        assert_eq!(dest.version(), 4);
-        assert_eq!(dest.header_counter_raw(), 0x3fc0_0000);
-        assert_eq!(dest.header_counter_f32(), 1.5);
-        assert_eq!(dest.last_entry_id(), 0x0000_0001_0000_002a);
-        assert_eq!(dest.last_entry_number(), 42);
-        assert_eq!(dest.add_delete_action_count(), 0x0000_0002_0000_0064);
+        assert_eq!(dest_list.version(), 4);
+        assert_eq!(dest_list.header_counter_raw(), 0x3fc0_0000);
+        assert_eq!(dest_list.header_counter_f32(), 1.5);
+        assert_eq!(dest_list.last_entry_id(), 0x0000_0001_0000_002a);
+        assert_eq!(dest_list.last_entry_number(), 42);
+        assert_eq!(dest_list.add_delete_action_count(), 0x0000_0002_0000_0064);
 
-        let entry = &dest.entries()[0];
+        let entry = &dest_list.entries()[0];
         assert_eq!(entry.entry_id(), 0x0000_0063_0000_002a);
         assert_eq!(entry.entry_id() as u32, 42);
         assert_eq!(entry.entry_id() >> 32, 99);
@@ -2422,7 +2470,7 @@ mod tests {
         .expect("zero-length Explorer DestList should parse");
 
         assert_eq!(parsed.kind(), DestListKind::RecentFiles);
-        assert!(parsed.dest_list().is_empty_stream());
+        assert!(parsed.dest_list().is_uninitialized());
         assert_eq!(parsed.dest_list().version(), 0);
         assert_eq!(parsed.dest_list().entries(), []);
         assert_eq!(parsed.dest_list().diagnostics().len(), 1);
@@ -2445,7 +2493,7 @@ mod tests {
         )
         .expect("stream-free CFB should parse as uninitialized");
 
-        assert!(parsed.dest_list().is_empty_stream());
+        assert!(parsed.dest_list().is_uninitialized());
         assert_eq!(parsed.dest_list().version(), 0);
         assert!(parsed.cfb_info().streams().is_empty());
         assert_eq!(parsed.dest_list().diagnostics().len(), 1);
@@ -2488,7 +2536,7 @@ mod tests {
             assert_eq!(parsed.dest_list().version(), version);
             assert_eq!(parsed.dest_list().declared_entry_count(), 0);
             assert!(parsed.dest_list().entries().is_empty());
-            assert!(!parsed.dest_list().is_empty_stream());
+            assert!(!parsed.dest_list().is_uninitialized());
         }
     }
 
@@ -2519,9 +2567,9 @@ mod tests {
             dest_list_entry_for_test("C:\\FrequentA", 5, 5, 2, 4, None),
             dest_list_entry_for_test("C:\\LowCount", 6, 6, 0, 1, None),
         ];
-        let dest = dest_list_for_test(4, entries);
+        let dest_list = dest_list_for_test(4, entries);
 
-        let visible: Vec<_> = visible_entries_for_kind(&dest, DestListKind::FrequentFolders)
+        let visible: Vec<_> = visible_entries_for_kind(&dest_list, DestListKind::FrequentFolders)
             .into_iter()
             .map(|entry| entry.path().to_string())
             .collect();
@@ -2536,13 +2584,13 @@ mod tests {
             dest_list_entry_for_test("C:\\Count2", 2, 2, 1, 2, None),
             dest_list_entry_for_test("C:\\Count3", 3, 3, 2, 3, None),
         ];
-        let dest = dest_list_for_test(4, entries);
+        let dest_list = dest_list_for_test(4, entries);
 
-        let frequent: Vec<_> = visible_entries_for_kind(&dest, DestListKind::FrequentFolders)
+        let frequent: Vec<_> = visible_entries_for_kind(&dest_list, DestListKind::FrequentFolders)
             .into_iter()
             .map(|entry| entry.path().to_string())
             .collect();
-        let recent: Vec<_> = visible_entries_for_kind(&dest, DestListKind::RecentFiles)
+        let recent: Vec<_> = visible_entries_for_kind(&dest_list, DestListKind::RecentFiles)
             .into_iter()
             .map(|entry| entry.path().to_string())
             .collect();
@@ -2764,9 +2812,9 @@ mod tests {
             dest_list_entry_for_test("c:\\folder\\i\u{307}tem.txt", 6, 6, 0, 4, None),
             dest_list_entry_for_test("C:\\Other.txt", 4, 4, 0, 1, None),
         ];
-        let dest = dest_list_for_test(4, entries);
+        let dest_list = dest_list_for_test(4, entries);
 
-        let visible: Vec<_> = visible_entries(&dest)
+        let visible: Vec<_> = visible_entries(&dest_list)
             .into_iter()
             .map(|entry| entry.path().to_string())
             .collect();
@@ -2804,7 +2852,10 @@ mod tests {
 
     #[test]
     fn entry_checksum_matches_recovered_crc64_vector() {
-        assert_eq!(entry_checksum(&[0; 0x70], 0), Some(0xA612_2109_D6C9_39F4));
+        assert_eq!(
+            entry_checksum_at(&[0; 0x70], 0),
+            Some(0xA612_2109_D6C9_39F4)
+        );
     }
 
     #[test]
@@ -3050,9 +3101,9 @@ mod tests {
             hidden,
             dest_list_entry_for_test("C:\\LowCount", 7, 7, 2, 1, None),
         ];
-        let dest = dest_list_for_test(6, entries);
+        let dest_list = dest_list_for_test(6, entries);
 
-        let visible: Vec<_> = visible_entries(&dest)
+        let visible: Vec<_> = visible_entries(&dest_list)
             .into_iter()
             .map(|entry| entry.path().to_string())
             .collect();
@@ -3066,9 +3117,9 @@ mod tests {
             dest_list_entry_for_test("C:\\Newest.txt", 2, 2, -1, 2, None),
             dest_list_entry_for_test("C:\\Older.txt", 1, 1, -1, 1, None),
         ];
-        let dest = dest_list_for_test(6, entries);
+        let dest_list = dest_list_for_test(6, entries);
 
-        let visible: Vec<_> = visible_entries_for_kind(&dest, DestListKind::RecentFiles)
+        let visible: Vec<_> = visible_entries_for_kind(&dest_list, DestListKind::RecentFiles)
             .into_iter()
             .map(|entry| entry.path().to_string())
             .collect();
@@ -3087,9 +3138,9 @@ mod tests {
             None,
         )];
         entries[0].checksum_valid = false;
-        let dest = dest_list_for_test(6, entries);
+        let dest_list = dest_list_for_test(6, entries);
 
-        assert!(visible_entries_for_kind(&dest, DestListKind::RecentFiles).is_empty());
+        assert!(visible_entries_for_kind(&dest_list, DestListKind::RecentFiles).is_empty());
     }
 
     #[test]

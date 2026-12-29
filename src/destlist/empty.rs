@@ -1,9 +1,9 @@
 //! Rebuild an empty, valid DestList CFB container.
 //!
 //! [`rewrite_empty_bytes`] is the byte-level staging operation behind
-//! `DestListEditSession::empty_items` and
-//! `DestListEditSession::empty_items_with_broad_link_cleanup` in
-//! `destlist/edit.rs`. It accepts the editor states permitted by
+//! [`crate::destlist::DestListEditSession::empty_items`] and
+//! [`crate::destlist::DestListEditSession::empty_items_with_broad_link_cleanup`]
+//! in `destlist/edit.rs`. It accepts the editor states permitted by
 //! `destlist::validation::validate_editor_input` (a persisted v4/v6 table or an
 //! uninitialized/stream-free container) and returns a newly created CFB with
 //! the same major version (V3 or V4) containing only the root directory entry.
@@ -24,6 +24,11 @@ use super::parser::{CfbInfo, DestListKind, parse_bytes_with_kind};
 /// CFB directory entry object type for the root storage.
 const CFB_ROOT_OBJECT_TYPE: u8 = 5;
 
+/// Rewrites a valid editor input image into an empty root-only CFB.
+///
+/// Returns `original` unchanged when it is already root-only, preserving
+/// byte-for-byte idempotency. Otherwise the replacement CFB keeps the original
+/// major version (V3 or V4) and is reparsed before being returned.
 pub(super) fn rewrite_empty_bytes(original: Vec<u8>, kind: DestListKind) -> WincentResult<Vec<u8>> {
     let parsed = parse_bytes_with_kind(original.clone(), kind)?;
     super::validation::validate_editor_input(&parsed, kind)?;
@@ -57,6 +62,7 @@ pub(super) fn rewrite_empty_bytes(original: Vec<u8>, kind: DestListKind) -> Winc
     Ok(rewritten)
 }
 
+/// Returns whether `info` describes a CFB containing only the root entry.
 fn is_root_only_cfb(info: &CfbInfo) -> bool {
     info.streams().is_empty()
         && matches!(
@@ -163,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn clears_v6_destlist_and_property_store() -> WincentResult<()> {
+    fn clears_v6_dest_list_and_property_store() -> WincentResult<()> {
         let mut cfb = create_cfb(::cfb::Version::V3)?;
         cfb.create_stream("/DestList")?
             .write_all(&empty_dest_list_header(6))?;

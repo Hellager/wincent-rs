@@ -1,4 +1,19 @@
 //! Direct DestList v4/v6 entry visibility, pin-state, and ordering updates.
+//!
+//! [`rewrite_update_entry_bytes`] selects one staged entry by normalized path
+//! and [`rewrite_update_entry_by_id_bytes`] selects it by DestList entry id.
+//! Both accept the editor states permitted by
+//! `destlist::validation::validate_editor_input`, apply the requested
+//! [`DestListItemUpdate`] fields, rebuild the `/DestList` stream, and reparse
+//! the result to confirm the changes persisted.
+//!
+//! Updates rewrite only score, pin status, rank, access count, the raw
+//! `reserved_78` field, and optional ordering. Last-access timestamps and
+//! numeric Shell Link streams are left untouched, while each entry CRC-64 and
+//! the header pinned-count/score-counter fields are recomputed. Position moves
+//! operate within one order group: the full list for Recent Files, pinned
+//! order for pinned Frequent Folders, and ranked/unranked slots for unpinned
+//! Frequent Folders without disturbing pinned or unrelated ranks.
 
 use crate::destlist::parser::{
     DestListEntry, DestListKind, dest_list_entry_checksum, parse_bytes_with_kind,
@@ -17,6 +32,7 @@ const RANK_OFFSET: usize = 0x70;
 const ACCESS_COUNT_OFFSET: usize = 0x74;
 const RESERVED_78_OFFSET: usize = 0x78;
 
+/// Mutable working copy of one DestList entry plus its raw byte range.
 #[derive(Clone)]
 struct MutableEntry {
     entry_id: u64,
@@ -26,10 +42,11 @@ struct MutableEntry {
     pin_status: i32,
     rank: i32,
     access_count: u32,
-    bytes: Vec<u8>,
+    raw_bytes: Vec<u8>,
 }
 
-pub(super) fn rewrite_cfb_bytes(
+/// Updates the staged entry selected by normalized path.
+pub(super) fn rewrite_update_entry_bytes(
     original: Vec<u8>,
     kind: DestListKind,
     qa_type: QuickAccess,
@@ -47,7 +64,8 @@ pub(super) fn rewrite_cfb_bytes(
     )
 }
 
-pub(super) fn rewrite_cfb_entry_id_bytes(
+/// Updates the staged entry selected by exact DestList entry id.
+pub(super) fn rewrite_update_entry_by_id_bytes(
     original: Vec<u8>,
     kind: DestListKind,
     entry_id: u64,
@@ -56,6 +74,7 @@ pub(super) fn rewrite_cfb_entry_id_bytes(
     rewrite_selected(original, kind, UpdateSelector::EntryId(entry_id), update)
 }
 
+/// Selector identifying the single DestList entry to update.
 #[derive(Clone, Copy)]
 enum UpdateSelector<'a> {
     Path {
@@ -65,6 +84,7 @@ enum UpdateSelector<'a> {
     EntryId(u64),
 }
 
+/// Applies one selector-driven update and validates the rewritten image.
 fn rewrite_selected(
     original: Vec<u8>,
     kind: DestListKind,
@@ -74,42 +94,42 @@ fn rewrite_selected(
     let parsed = parse_bytes_with_kind(original.clone(), kind)?;
     super::validation::validate_editor_input(&parsed, kind)?;
 
-    let old_dest = parsed
+    let old_dest_list = parsed
         .cfb_info()
         .stream("DestList")
         .ok_or_else(|| WincentError::DestListParse("missing DestList stream".to_string()))?
         .data();
-    let mut entries = mutable_entries(parsed.dest_list().entries(), old_dest)?;
-    let target_id = select_target(&entries, selector)?;
-    let target_index = entry_index(&entries, target_id)?;
-    if let Some(score) = update.score_value() {
+    let mut entries = mutable_entries(parsed.dest_list().entries(), old_dest_list)?;
+    let target_id = select_target_entry_id(&entries, selector)?;
+    let target_index = entry_index_by_id(&entries, target_id)?;
+    if let Some(score) = update.score() {
         entries[target_index].score = score;
     }
-    if let Some(pin_status) = update.pin_status_value() {
+    if let Some(pin_status) = update.pin_status() {
         entries[target_index].pin_status = pin_status;
     }
-    if let Some(rank) = update.rank_value() {
+    if let Some(rank) = update.rank() {
         entries[target_index].rank = rank;
     }
-    if let Some(access_count) = update.access_count_value() {
+    if let Some(access_count) = update.access_count() {
         entries[target_index].access_count = access_count;
     }
-    if let Some(reserved_78) = update.reserved_78_value() {
+    if let Some(reserved_78) = update.reserved_78() {
         write_u32(
-            &mut entries[target_index].bytes,
+            &mut entries[target_index].raw_bytes,
             RESERVED_78_OFFSET,
             reserved_78,
         )?;
     }
-    if let Some(position) = update.position_value() {
+    if let Some(position) = update.position() {
         set_position(&mut entries, target_id, kind, position)?;
     }
 
-    let dest_bytes = build_destlist(old_dest, &mut entries)?;
+    let dest_list_bytes = build_dest_list(old_dest_list, &mut entries)?;
     let rewritten = super::cfb::replace_stream(
         original,
         "/DestList",
-        &dest_bytes,
+        &dest_list_bytes,
         "failed to open writable CFB image",
         Some("failed to replace DestList stream"),
     )?;
@@ -123,7 +143,11 @@ fn rewrite_selected(
     Ok(rewritten)
 }
 
-fn select_target(entries: &[MutableEntry], selector: UpdateSelector<'_>) -> WincentResult<u64> {
+/// Resolves `selector` to one unique entry id or reports missing/ambiguous matches.
+fn select_target_entry_id(
+    entries: &[MutableEntry],
+    selector: UpdateSelector<'_>,
+) -> WincentResult<u64> {
     let matches: Vec<_> = match selector {
         UpdateSelector::Path {
             qa_type,
@@ -163,9 +187,10 @@ fn select_target(entries: &[MutableEntry], selector: UpdateSelector<'_>) -> Winc
     }
 }
 
+/// Copies parsed entries plus their raw bytes from `dest_list_bytes`.
 fn mutable_entries(
     entries: &[DestListEntry],
-    dest_bytes: &[u8],
+    dest_list_bytes: &[u8],
 ) -> WincentResult<Vec<MutableEntry>> {
     entries
         .iter()
@@ -176,7 +201,7 @@ fn mutable_entries(
                 .ok_or_else(|| {
                     WincentError::DestListParse("DestList entry range overflow".to_string())
                 })?;
-            let bytes = dest_bytes
+            let raw_bytes = dest_list_bytes
                 .get(entry.entry_offset()..end)
                 .ok_or_else(|| {
                     WincentError::DestListParse(format!(
@@ -193,12 +218,13 @@ fn mutable_entries(
                 pin_status: entry.pin_status(),
                 rank: entry.rank(),
                 access_count: entry.count(),
-                bytes,
+                raw_bytes,
             })
         })
         .collect()
 }
 
+/// Moves one entry using the list-kind-specific order group semantics.
 fn set_position(
     entries: &mut Vec<MutableEntry>,
     target_id: u64,
@@ -208,7 +234,7 @@ fn set_position(
     match kind {
         DestListKind::RecentFiles => move_recent_entry(entries, target_id, position),
         DestListKind::FrequentFolders => {
-            let target_index = entry_index(entries, target_id)?;
+            let target_index = entry_index_by_id(entries, target_id)?;
             if entries[target_index].pin_status >= 0 {
                 move_pinned_entry(entries, target_id, position)
             } else {
@@ -221,28 +247,31 @@ fn set_position(
     }
 }
 
+/// Moves a Recent Files entry within the full raw MRU list.
 fn move_recent_entry(
     entries: &mut Vec<MutableEntry>,
     target_id: u64,
     position: DestListPosition,
 ) -> WincentResult<()> {
-    let target_index = entry_index(entries, target_id)?;
+    let target_index = entry_index_by_id(entries, target_id)?;
     let destination = position_index(position, entries.len())?;
     let target = entries.remove(target_index);
     entries.insert(destination, target);
     Ok(())
 }
 
+/// Reorders pinned Frequent Folders and reassigns contiguous pin order.
 fn move_pinned_entry(
     entries: &mut [MutableEntry],
     target_id: u64,
     position: DestListPosition,
 ) -> WincentResult<()> {
-    let mut ids = pinned_ids(entries, None);
+    let mut ids = pinned_entry_ids(entries, None);
     move_id(&mut ids, target_id, position)?;
     assign_pin_order(entries, &ids)
 }
 
+/// Reorders ranked/unranked unpinned slots and reassigns contiguous ranks.
 fn move_unpinned_entry(
     entries: &mut [MutableEntry],
     target_id: u64,
@@ -283,7 +312,8 @@ fn move_unpinned_entry(
     Ok(())
 }
 
-fn pinned_ids(entries: &[MutableEntry], excluded: Option<u64>) -> Vec<u64> {
+/// Returns pinned entry ids ordered by pin status, skipping `excluded`.
+fn pinned_entry_ids(entries: &[MutableEntry], excluded: Option<u64>) -> Vec<u64> {
     let mut indexed: Vec<_> = entries
         .iter()
         .enumerate()
@@ -300,9 +330,10 @@ fn pinned_ids(entries: &[MutableEntry], excluded: Option<u64>) -> Vec<u64> {
         .collect()
 }
 
+/// Assigns zero-based pin order values to `ids` in sequence.
 fn assign_pin_order(entries: &mut [MutableEntry], ids: &[u64]) -> WincentResult<()> {
     for (order, entry_id) in ids.iter().copied().enumerate() {
-        let index = entry_index(entries, entry_id)?;
+        let index = entry_index_by_id(entries, entry_id)?;
         entries[index].pin_status = i32::try_from(order).map_err(|_| {
             WincentError::DestListParse("Frequent Folder pin order overflow".to_string())
         })?;
@@ -310,10 +341,12 @@ fn assign_pin_order(entries: &mut [MutableEntry], ids: &[u64]) -> WincentResult<
     Ok(())
 }
 
+/// Sorts unranked (`rank < 0`) entries after ranked ones.
 fn rank_sort_key(entry: &MutableEntry) -> i32 {
     if entry.rank < 0 { i32::MAX } else { entry.rank }
 }
 
+/// Moves `target_id` within an ordered id sequence to `position`.
 fn move_id(ids: &mut Vec<u64>, target_id: u64, position: DestListPosition) -> WincentResult<()> {
     let current = ids
         .iter()
@@ -327,6 +360,7 @@ fn move_id(ids: &mut Vec<u64>, target_id: u64, position: DestListPosition) -> Wi
     Ok(())
 }
 
+/// Converts `position` to a validated zero-based index within `len` entries.
 fn position_index(position: DestListPosition, len: usize) -> WincentResult<usize> {
     if len == 0 {
         return Err(WincentError::DestListParse(
@@ -343,7 +377,8 @@ fn position_index(position: DestListPosition, len: usize) -> WincentResult<usize
     }
 }
 
-fn entry_index(entries: &[MutableEntry], target_id: u64) -> WincentResult<usize> {
+/// Returns the index of the entry with `target_id`.
+fn entry_index_by_id(entries: &[MutableEntry], target_id: u64) -> WincentResult<usize> {
     entries
         .iter()
         .position(|entry| entry.entry_id == target_id)
@@ -352,21 +387,26 @@ fn entry_index(entries: &[MutableEntry], target_id: u64) -> WincentResult<usize>
         })
 }
 
-fn build_destlist(old_dest: &[u8], entries: &mut [MutableEntry]) -> WincentResult<Vec<u8>> {
-    if old_dest.len() < DEST_LIST_HEADER_LEN {
+/// Rebuilds the DestList stream with updated fields, checksums, and header counts.
+fn build_dest_list(old_dest_list: &[u8], entries: &mut [MutableEntry]) -> WincentResult<Vec<u8>> {
+    if old_dest_list.len() < DEST_LIST_HEADER_LEN {
         return Err(WincentError::DestListParse(
             "DestList stream is shorter than its header".to_string(),
         ));
     }
-    let mut result = old_dest[..DEST_LIST_HEADER_LEN].to_vec();
+    let mut result = old_dest_list[..DEST_LIST_HEADER_LEN].to_vec();
     for entry in entries.iter_mut() {
-        write_u32(&mut entry.bytes, SCORE_OFFSET, entry.score.to_bits())?;
-        write_i32(&mut entry.bytes, PIN_STATUS_OFFSET, entry.pin_status)?;
-        write_i32(&mut entry.bytes, RANK_OFFSET, entry.rank)?;
-        write_u32(&mut entry.bytes, ACCESS_COUNT_OFFSET, entry.access_count)?;
-        let checksum = crc64(&entry.bytes)?;
-        write_u64(&mut entry.bytes, 0, checksum)?;
-        result.extend_from_slice(&entry.bytes);
+        write_u32(&mut entry.raw_bytes, SCORE_OFFSET, entry.score.to_bits())?;
+        write_i32(&mut entry.raw_bytes, PIN_STATUS_OFFSET, entry.pin_status)?;
+        write_i32(&mut entry.raw_bytes, RANK_OFFSET, entry.rank)?;
+        write_u32(
+            &mut entry.raw_bytes,
+            ACCESS_COUNT_OFFSET,
+            entry.access_count,
+        )?;
+        let checksum = entry_crc64(&entry.raw_bytes)?;
+        write_u64(&mut entry.raw_bytes, 0, checksum)?;
+        result.extend_from_slice(&entry.raw_bytes);
     }
     let pinned_count = u32::try_from(entries.iter().filter(|entry| entry.pin_status >= 0).count())
         .map_err(|_| WincentError::DestListParse("pinned entry count overflow".to_string()))?;
@@ -376,6 +416,7 @@ fn build_destlist(old_dest: &[u8], entries: &mut [MutableEntry]) -> WincentResul
     Ok(result)
 }
 
+/// Reparses rewritten bytes and verifies the requested updates persisted.
 fn validate_rewritten(
     rewritten: &[u8],
     kind: DestListKind,
@@ -413,35 +454,35 @@ fn validate_rewritten(
         .ok_or_else(|| {
             WincentError::DestListParse("updated target entry is missing".to_string())
         })?;
-    if let Some(score) = update.score_value() {
+    if let Some(score) = update.score() {
         if target.score().to_bits() != score.to_bits() {
             return Err(WincentError::DestListParse(
                 "updated target score did not persist".to_string(),
             ));
         }
     }
-    if let Some(pin_status) = update.pin_status_value() {
+    if let Some(pin_status) = update.pin_status() {
         if target.pin_status() != pin_status {
             return Err(WincentError::DestListParse(
                 "updated target pin status did not persist".to_string(),
             ));
         }
     }
-    if let Some(rank) = update.rank_value() {
+    if let Some(rank) = update.rank() {
         if target.rank() != rank {
             return Err(WincentError::DestListParse(
                 "updated target rank did not persist".to_string(),
             ));
         }
     }
-    if let Some(access_count) = update.access_count_value() {
+    if let Some(access_count) = update.access_count() {
         if target.count() != access_count {
             return Err(WincentError::DestListParse(
                 "updated target access count did not persist".to_string(),
             ));
         }
     }
-    if let Some(reserved_78) = update.reserved_78_value() {
+    if let Some(reserved_78) = update.reserved_78() {
         if target.hide() != Some(reserved_78) {
             return Err(WincentError::DestListParse(
                 "updated target reserved_78 did not persist".to_string(),
@@ -451,24 +492,29 @@ fn validate_rewritten(
     Ok(())
 }
 
-fn crc64(entry: &[u8]) -> WincentResult<u64> {
+/// Computes an entry CRC-64 or reports an entry shorter than its CRC span.
+fn entry_crc64(entry: &[u8]) -> WincentResult<u64> {
     dest_list_entry_checksum(entry).ok_or_else(|| {
         WincentError::DestListParse("DestList entry is shorter than its CRC span".to_string())
     })
 }
 
+/// Writes a little-endian `i32` field into an entry byte slice.
 fn write_i32(data: &mut [u8], offset: usize, value: i32) -> WincentResult<()> {
     write_bytes(data, offset, &value.to_le_bytes(), "i32")
 }
 
+/// Writes a little-endian `u32` field into an entry byte slice.
 fn write_u32(data: &mut [u8], offset: usize, value: u32) -> WincentResult<()> {
     write_bytes(data, offset, &value.to_le_bytes(), "u32")
 }
 
+/// Writes a little-endian `u64` field into an entry byte slice.
 fn write_u64(data: &mut [u8], offset: usize, value: u64) -> WincentResult<()> {
     write_bytes(data, offset, &value.to_le_bytes(), "u64")
 }
 
+/// Writes `value` at `offset` with a checked range and field-name diagnostic.
 fn write_bytes(data: &mut [u8], offset: usize, value: &[u8], name: &str) -> WincentResult<()> {
     let end = offset
         .checked_add(value.len())
@@ -490,7 +536,7 @@ mod tests {
         id: u64,
         path: &'a str,
         score: f32,
-        time: u64,
+        last_access_filetime: u64,
         pin_status: i32,
         rank: i32,
         access_count: u32,
@@ -507,7 +553,7 @@ mod tests {
             .with_ordinary_candidate_hidden(true)
             .with_position(DestListPosition::First);
 
-        let rewritten = rewrite_cfb_bytes(
+        let rewritten = rewrite_update_entry_bytes(
             source,
             DestListKind::RecentFiles,
             QuickAccess::RecentFiles,
@@ -532,7 +578,7 @@ mod tests {
             test_entry(2, "C:\\Frequent", 3.0, 200, -1, 0, 3),
         ]);
 
-        let rewritten = rewrite_cfb_bytes(
+        let rewritten = rewrite_update_entry_bytes(
             source,
             DestListKind::FrequentFolders,
             QuickAccess::FrequentFolders,
@@ -557,7 +603,7 @@ mod tests {
             test_entry(2, "C:\\Frequent", 3.0, 200, -1, 0, 3),
         ]);
 
-        let rewritten = rewrite_cfb_bytes(
+        let rewritten = rewrite_update_entry_bytes(
             source,
             DestListKind::FrequentFolders,
             QuickAccess::FrequentFolders,
@@ -588,7 +634,7 @@ mod tests {
             test_entry(5, "C:\\Third", 3.0, 300, -1, 2, 3),
         ]);
 
-        let rewritten = rewrite_cfb_bytes(
+        let rewritten = rewrite_update_entry_bytes(
             source,
             DestListKind::FrequentFolders,
             QuickAccess::FrequentFolders,
@@ -615,7 +661,7 @@ mod tests {
             test_entry(4, "C:\\Second", 3.0, 200, -1, 1, 3),
         ]);
 
-        let rewritten = rewrite_cfb_bytes(
+        let rewritten = rewrite_update_entry_bytes(
             source,
             DestListKind::FrequentFolders,
             QuickAccess::FrequentFolders,
@@ -641,7 +687,7 @@ mod tests {
             test_entry(2, "C:\\Frequent", 3.0, 200, -1, 0, 3),
         ]);
 
-        let rewritten = rewrite_cfb_bytes(
+        let rewritten = rewrite_update_entry_bytes(
             source,
             DestListKind::FrequentFolders,
             QuickAccess::FrequentFolders,
@@ -662,7 +708,7 @@ mod tests {
             test_entry(2, "C:\\Frequent", 3.0, 200, -1, 0, 3),
         ]);
 
-        let rewritten = rewrite_cfb_bytes(
+        let rewritten = rewrite_update_entry_bytes(
             source,
             DestListKind::FrequentFolders,
             QuickAccess::FrequentFolders,
@@ -688,7 +734,7 @@ mod tests {
             test_entry(3, "C:\\Second", 3.0, 300, -1, 1, 3),
         ]);
 
-        let rewritten = rewrite_cfb_bytes(
+        let rewritten = rewrite_update_entry_bytes(
             source,
             DestListKind::FrequentFolders,
             QuickAccess::FrequentFolders,
@@ -717,7 +763,7 @@ mod tests {
             6,
         );
 
-        let rewritten = rewrite_cfb_bytes(
+        let rewritten = rewrite_update_entry_bytes(
             source,
             DestListKind::FrequentFolders,
             QuickAccess::FrequentFolders,
@@ -750,7 +796,7 @@ mod tests {
             test_entry(2, "c:/work/", 3.0, 200, -1, 1, 3),
         ]);
 
-        let error = rewrite_cfb_bytes(
+        let error = rewrite_update_entry_bytes(
             source,
             DestListKind::FrequentFolders,
             QuickAccess::FrequentFolders,
@@ -771,7 +817,7 @@ mod tests {
             test_entry(2, "c:/work/", 4.0, 200, -1, 1, 3),
         ]);
 
-        let rewritten = rewrite_cfb_entry_id_bytes(
+        let rewritten = rewrite_update_entry_by_id_bytes(
             source,
             DestListKind::FrequentFolders,
             2,
@@ -788,7 +834,7 @@ mod tests {
         id: u64,
         path: &'a str,
         score: f32,
-        time: u64,
+        last_access_filetime: u64,
         pin_status: i32,
         rank: i32,
         access_count: u32,
@@ -797,7 +843,7 @@ mod tests {
             id,
             path,
             score,
-            time,
+            last_access_filetime,
             pin_status,
             rank,
             access_count,
@@ -872,7 +918,7 @@ mod tests {
         let mut bytes = vec![0_u8; 0x82 + path_bytes.len() + 4];
         write_test_u64(&mut bytes, 0x58, entry.id);
         write_test_u32(&mut bytes, 0x60, entry.score.to_bits());
-        write_test_u64(&mut bytes, 0x64, entry.time);
+        write_test_u64(&mut bytes, 0x64, entry.last_access_filetime);
         write_test_u32(&mut bytes, PIN_STATUS_OFFSET, entry.pin_status as u32);
         write_test_u32(&mut bytes, RANK_OFFSET, entry.rank as u32);
         write_test_u32(&mut bytes, ACCESS_COUNT_OFFSET, entry.access_count);
@@ -881,7 +927,7 @@ mod tests {
             u16::try_from(entry.path.encode_utf16().count()).expect("test path should fit in u16");
         bytes[0x80..0x82].copy_from_slice(&path_chars.to_le_bytes());
         bytes[0x82..0x82 + path_bytes.len()].copy_from_slice(&path_bytes);
-        let checksum = crc64(&bytes).expect("test entry should have CRC span");
+        let checksum = entry_crc64(&bytes).expect("test entry should have CRC span");
         write_test_u64(&mut bytes, 0, checksum);
         bytes
     }

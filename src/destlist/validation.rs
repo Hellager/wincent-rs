@@ -12,7 +12,8 @@
 //! state (a stream-free CFB or a zero-length `DestList` stream without entries)
 //! so edit sessions can initialize a backing file from scratch. Writers in
 //! `super::{add, remove, update, empty}` and `super::edit` call these checks
-//! before and after rewriting bytes.
+//! before and after rewriting bytes. Both validators reject
+//! [`DestListKind::Unknown`] because an unknown list kind cannot be rewritten.
 
 use crate::WincentResult;
 use crate::destlist::parser::{AutomaticDestinations, DestListKind};
@@ -71,6 +72,10 @@ pub(super) fn validate_writer_input(
 }
 
 /// Accepts a persisted v4/v6 table, a zero-length DestList, or a stream-free CFB.
+///
+/// A version-0 result may have only an absent/zero-length `DestList` stream
+/// and no parsed entries; any other version-0 state is rejected so writers do
+/// not silently initialize a malformed container.
 pub(super) fn validate_editor_input(
     parsed: &AutomaticDestinations,
     kind: DestListKind,
@@ -136,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_zero_length_destlist_with_orphan_streams() -> WincentResult<()> {
+    fn accepts_zero_length_dest_list_with_orphan_streams() -> WincentResult<()> {
         let mut cfb =
             ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))?;
         cfb.create_stream("/DestList")?;
