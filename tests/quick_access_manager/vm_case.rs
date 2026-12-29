@@ -17,7 +17,7 @@ use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::destlist::{
     DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListItemUpdate, DestListKind,
@@ -2165,9 +2165,9 @@ fn fixture(
     let mut files = Vec::new();
     for index in 0..25 {
         if index == 1 || index == 2 {
-            // Native Frequent usage coalesces visits within roughly one minute.
+            // Native Frequent usage coalesces nearby visits within 30 seconds.
             // See EMPTY_ITEMS_VM_VALIDATION_20261029_CN.md: three distinct files,
-            // 66 seconds apart, create a visible unpinned parent without CFB edits.
+            // more than 30 seconds apart, create a visible unpinned parent without CFB edits.
             println!("fixture: waiting 66 seconds for native Frequent usage visit {index}");
             std::thread::sleep(Duration::from_secs(66));
         }
@@ -3000,6 +3000,73 @@ fn smoke_suite(checks: &mut Checks, root: &Path) -> TestResult {
     Ok(())
 }
 
+fn recent_remove_readd_semantics(
+    checks: &mut Checks,
+    manager: &QuickAccessManager,
+    root: &Path,
+) -> TestResult {
+    let path = root.join("targets").join("api-recent-remove-readd.txt");
+    fs::write(&path, b"native logical remove/readd probe")?;
+    let path_string = path.to_string_lossy().into_owned();
+    manager.add_item(&path)?;
+    let added = wait_for(|| {
+        Ok(manager
+            .recent_files()?
+            .iter()
+            .any(|item| normalized(item.path()) == normalized(&path)))
+    });
+    checks.require("recent_readd.added_visible", added.is_ok(), &added)?;
+    let added_fields = recent_entry_summary(&path_string)?;
+
+    manager.remove_item(&path)?;
+    let removed_ui = wait_for(|| {
+        Ok(!manager
+            .recent_files()?
+            .iter()
+            .any(|item| normalized(item.path()) == normalized(&path)))
+    });
+    checks.require(
+        "recent_readd.removed_from_ui",
+        removed_ui.is_ok(),
+        &removed_ui,
+    )?;
+    let tombstone = wait_until(
+        || {
+            Ok(recent_entry_summary(&path_string)?.is_some_and(|fields| {
+                fields.contains("count=0")
+                    && fields.contains("score=00000000")
+                    && fields.contains("hide=Some(1)")
+            }))
+        },
+        Duration::from_secs(WAIT.as_secs()),
+    )?;
+    let removed_fields = recent_entry_summary(&path_string)?;
+    checks.require(
+        "recent_readd.remove_is_logical_tombstone",
+        tombstone && removed_fields.is_some(),
+        &removed_fields,
+    )?;
+
+    manager.add_item(&path)?;
+    std::thread::sleep(Duration::from_secs(2));
+    let readded_fields = recent_entry_summary(&path_string)?;
+    let visible_after_readd = manager
+        .recent_files()?
+        .iter()
+        .any(|item| normalized(item.path()) == normalized(&path));
+    checks.check(
+        "recent_readd.readd_keeps_tombstone_and_hidden",
+        readded_fields == removed_fields && !visible_after_readd,
+        (
+            added_fields,
+            removed_fields,
+            readded_fields,
+            visible_after_readd,
+        ),
+    )?;
+    Ok(())
+}
+
 fn api_suite(checks: &mut Checks, root: &Path) -> TestResult {
     constructors(checks)?;
     let manager = QuickAccessManager::builder().try_timeout(WAIT)?.build();
@@ -3009,6 +3076,7 @@ fn api_suite(checks: &mut Checks, root: &Path) -> TestResult {
     fs::create_dir(&targets)?;
     invalid_inputs(checks, &manager, &targets)?;
     mutations_and_clear(checks, &manager, root)?;
+    recent_remove_readd_semantics(checks, &manager, root)?;
     Ok(())
 }
 
@@ -3131,6 +3199,2829 @@ fn lock_probe() -> TestResult {
         if !matches!(result, Err(WincentError::QuickAccessLocked { .. })) {
             return Err(format!("cross-process lock not enforced: {result:?}").into());
         }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct ExperimentEntrySnapshot {
+    normalized_path: String,
+    path: String,
+    raw_path: String,
+    entry_id: u64,
+    stream_name: String,
+    pin_status: i32,
+    pin_order: Option<i32>,
+    rank: i32,
+    count: u32,
+    score_bits: u32,
+    last_access_filetime: Option<u64>,
+    checksum_valid: bool,
+    hide: Option<u32>,
+    sps_size: Option<u32>,
+    stream_present: bool,
+    stream_len: Option<usize>,
+    stream_md5: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExperimentHeaderSnapshot {
+    version: u32,
+    declared_entry_count: usize,
+    pinned_entry_count: u32,
+    header_counter_raw: u32,
+    last_entry_id: u64,
+    last_entry_number: u32,
+    add_delete_action_count: u64,
+    diagnostic_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExperimentStreamSnapshot {
+    name: String,
+    len: usize,
+    md5: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExperimentUiSnapshot {
+    normalized_path: String,
+    pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExperimentLinkSnapshot {
+    relative: String,
+    len: u64,
+    md5: String,
+}
+
+#[derive(Debug, Clone)]
+struct ExperimentCategorySnapshot {
+    file_len: usize,
+    file_md5: String,
+    directory_types: Vec<u8>,
+    header: ExperimentHeaderSnapshot,
+    entries: Vec<ExperimentEntrySnapshot>,
+    streams: Vec<ExperimentStreamSnapshot>,
+    dlm_ui: Vec<ExperimentUiSnapshot>,
+    qam_ui: Vec<ExperimentUiSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct ExperimentStepSnapshot {
+    recent: ExperimentCategorySnapshot,
+    frequent: ExperimentCategorySnapshot,
+    links: Vec<ExperimentLinkSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct ExperimentOperationRecord {
+    step: String,
+    operation: String,
+    target: String,
+    ok: bool,
+    outcome: String,
+    detail: String,
+}
+
+struct ExperimentFiles {
+    snapshot_files: File,
+    snapshot_headers: File,
+    snapshot_entries: File,
+    snapshot_streams: File,
+    snapshot_ui: File,
+    snapshot_links: File,
+}
+
+fn write_tsv_row(file: &mut File, fields: &[String]) -> TestResult<()> {
+    let cleaned: Vec<String> = fields
+        .iter()
+        .map(|field| field.replace(['\t', '\r', '\n'], " "))
+        .collect();
+    writeln!(file, "{}", cleaned.join("\t"))?;
+    Ok(())
+}
+
+impl ExperimentFiles {
+    fn new(root: &Path) -> TestResult<Self> {
+        let directory = root.join("comparison");
+        fs::create_dir_all(&directory)?;
+        let mut snapshot_files = File::create(directory.join("snapshot-files.tsv"))?;
+        writeln!(
+            snapshot_files,
+            "manager\tstep\tcategory\tfile_len\tfile_md5\tstream_count\tdir_entries\tdir_types"
+        )?;
+        let mut snapshot_headers = File::create(directory.join("snapshot-headers.tsv"))?;
+        writeln!(
+            snapshot_headers,
+            "manager\tstep\tcategory\tversion\tdeclared\tpinned\tcounter_raw\tlast_entry_id\tlast_entry_number\taction_count\tdiagnostics"
+        )?;
+        let mut snapshot_entries = File::create(directory.join("snapshot-entries.tsv"))?;
+        writeln!(
+            snapshot_entries,
+            "manager\tstep\tcategory\tindex\tentry_id\tstream_name\tnormalized_path\tpath\traw_path\tpin_status\tpin_order\trank\tcount\tscore_bits\tlast_access_filetime\tchecksum_valid\thide\tsps_size\tstream_present\tstream_len\tstream_md5"
+        )?;
+        let mut snapshot_streams = File::create(directory.join("snapshot-streams.tsv"))?;
+        writeln!(
+            snapshot_streams,
+            "manager\tstep\tcategory\tstream_name\tstream_len\tstream_md5"
+        )?;
+        let mut snapshot_ui = File::create(directory.join("snapshot-ui.tsv"))?;
+        writeln!(
+            snapshot_ui,
+            "manager\tstep\tcategory\tsource\tindex\tnormalized_path\tpinned"
+        )?;
+        let mut snapshot_links = File::create(directory.join("snapshot-links.tsv"))?;
+        writeln!(snapshot_links, "manager\tstep\trelative_path\tlen\tmd5")?;
+        Ok(Self {
+            snapshot_files,
+            snapshot_headers,
+            snapshot_entries,
+            snapshot_streams,
+            snapshot_ui,
+            snapshot_links,
+        })
+    }
+}
+
+fn explorer_process_count() -> TestResult<usize> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-Process explorer -ErrorAction SilentlyContinue | Measure-Object).Count",
+        ])
+        .output()?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0))
+}
+
+fn stop_explorer_processes() -> TestResult<()> {
+    // Windows may auto-restart the shell immediately after a forced kill, so do
+    // not require the process count to remain zero; kill twice with a short
+    // dwell and let callers retry file operations if a new shell is starting.
+    for _ in 0..2 {
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", "explorer.exe"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    Ok(())
+}
+
+fn start_explorer_process() -> TestResult<()> {
+    let explorer = PathBuf::from(env::var("WINDIR")?).join("explorer.exe");
+    Command::new(explorer).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if explorer_process_count()? > 0
+            && shell::query(QuickAccess::RecentFiles).is_ok()
+            && shell::query(QuickAccess::FrequentFolders).is_ok()
+        {
+            std::thread::sleep(Duration::from_secs(1));
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("Explorer/Shell oracle did not become ready within 60s".into());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn copy_directory_contents(source: &Path, destination: &Path) -> TestResult<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "refusing to copy reparse point from baseline: {}",
+                entry.path().display()
+            )
+            .into());
+        }
+        let target = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_directory_contents(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn set_tree_writable(path: &Path) -> TestResult<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(format!("refusing to modify reparse point: {}", path.display()).into());
+    }
+    if file_type.is_dir() {
+        for entry in fs::read_dir(path)? {
+            set_tree_writable(&entry?.path())?;
+        }
+    }
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn remove_path_retry(path: &Path) -> TestResult<()> {
+    let mut last_error = None;
+    for attempt in 0..8 {
+        let result = if path.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            let _ = set_tree_writable(path);
+            fs::remove_file(path)
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "failed to remove {}: {}",
+        path.display(),
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    )
+    .into())
+}
+
+fn restore_recent_from_baseline(baseline: &Path) -> TestResult<()> {
+    stop_explorer_processes()?;
+    std::thread::sleep(Duration::from_millis(400));
+    let recent = PathBuf::from(env::var("APPDATA")?).join("Microsoft\\Windows\\Recent");
+    let expected = PathBuf::from(env::var("APPDATA")?).join("Microsoft\\Windows\\Recent");
+    if recent != expected {
+        return Err("Recent path mismatch".into());
+    }
+    if recent.exists() {
+        let _ = set_tree_writable(&recent);
+        let entries: Vec<_> = fs::read_dir(&recent)?.collect::<Result<Vec<_>, _>>()?;
+        for entry in entries {
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "refusing to delete reparse point from Recent: {}",
+                    entry.path().display()
+                )
+                .into());
+            }
+            remove_path_retry(&entry.path())?;
+        }
+    } else {
+        fs::create_dir_all(&recent)?;
+    }
+    copy_directory_contents(baseline, &recent)?;
+    start_explorer_process()?;
+    Ok(())
+}
+
+fn recent_links_manifest() -> TestResult<Vec<ExperimentLinkSnapshot>> {
+    fn collect(
+        base: &Path,
+        directory: &Path,
+        output: &mut Vec<ExperimentLinkSnapshot>,
+    ) -> TestResult<()> {
+        if !directory.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                collect(base, &path, output)?;
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+            {
+                let data = fs::read(&path)?;
+                let relative = path
+                    .strip_prefix(base)?
+                    .to_string_lossy()
+                    .replace('/', "\\");
+                output.push(ExperimentLinkSnapshot {
+                    relative,
+                    len: data.len() as u64,
+                    md5: format!("{:x}", md5::compute(&data)),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    let recent = PathBuf::from(env::var("APPDATA")?).join("Microsoft\\Windows\\Recent");
+    let mut links = Vec::new();
+    collect(&recent, &recent, &mut links)?;
+    links.sort_by(|left, right| left.relative.cmp(&right.relative));
+    Ok(links)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_category_snapshot(
+    root: &Path,
+    manager_label: &str,
+    step: &str,
+    category: QuickAccess,
+    category_label: &str,
+    direct: &DestListManager,
+    native: &QuickAccessManager,
+    files: &mut ExperimentFiles,
+) -> TestResult<ExperimentCategorySnapshot> {
+    let path = match category {
+        QuickAccess::RecentFiles => DestListManager::recent_files_dest_path()?,
+        QuickAccess::FrequentFolders => DestListManager::frequent_folders_dest_path()?,
+        QuickAccess::All => unreachable!(),
+    };
+    let bytes = fs::read(&path)?;
+    let md5 = format!("{:x}", md5::compute(&bytes));
+    let snapshot_dir = root
+        .join("comparison")
+        .join("snapshots")
+        .join(manager_label);
+    fs::create_dir_all(&snapshot_dir)?;
+    fs::write(
+        snapshot_dir.join(format!("{step}-{category_label}.cfb")),
+        &bytes,
+    )?;
+
+    let parsed = DestListManager::parse_file(&path)?;
+    metadata::verify(&path)?;
+    let cfb = parsed.cfb_info();
+    let directory_types: Vec<u8> = cfb
+        .directory_entries()
+        .iter()
+        .map(|entry| entry.object_type())
+        .collect();
+    write_tsv_row(
+        &mut files.snapshot_files,
+        &[
+            manager_label.to_string(),
+            step.to_string(),
+            category_label.to_string(),
+            bytes.len().to_string(),
+            md5.clone(),
+            cfb.streams().len().to_string(),
+            cfb.directory_entries().len().to_string(),
+            directory_types
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ],
+    )?;
+
+    let dest_list = parsed.dest_list();
+    let header = ExperimentHeaderSnapshot {
+        version: dest_list.version(),
+        declared_entry_count: dest_list.declared_entry_count(),
+        pinned_entry_count: dest_list.pinned_entry_count(),
+        header_counter_raw: dest_list.header_counter_raw(),
+        last_entry_id: dest_list.last_entry_id(),
+        last_entry_number: dest_list.last_entry_number(),
+        add_delete_action_count: dest_list.add_delete_action_count(),
+        diagnostic_count: dest_list.diagnostics().len(),
+    };
+    write_tsv_row(
+        &mut files.snapshot_headers,
+        &[
+            manager_label.to_string(),
+            step.to_string(),
+            category_label.to_string(),
+            header.version.to_string(),
+            header.declared_entry_count.to_string(),
+            header.pinned_entry_count.to_string(),
+            header.header_counter_raw.to_string(),
+            header.last_entry_id.to_string(),
+            header.last_entry_number.to_string(),
+            header.add_delete_action_count.to_string(),
+            header.diagnostic_count.to_string(),
+        ],
+    )?;
+
+    let mut entries = Vec::new();
+    for (index, entry) in parsed.cfb_entries().iter().enumerate() {
+        let stream = cfb.stream(entry.stream_name());
+        let stream_len = stream.map(|stream| stream.len());
+        let stream_md5 = stream.map(|stream| format!("{:x}", md5::compute(stream.data())));
+        let snapshot = ExperimentEntrySnapshot {
+            normalized_path: normalized(entry.path()),
+            path: entry.path().to_string(),
+            raw_path: entry.raw_path().to_string(),
+            entry_id: entry.entry_id(),
+            stream_name: entry.stream_name().to_string(),
+            pin_status: entry.pin_status(),
+            pin_order: entry.pin_order(),
+            rank: entry.rank(),
+            count: entry.count(),
+            score_bits: entry.score().to_bits(),
+            last_access_filetime: entry.last_access_filetime(),
+            checksum_valid: entry.checksum_valid(),
+            hide: entry.hide(),
+            sps_size: entry.sps_size(),
+            stream_present: stream.is_some(),
+            stream_len,
+            stream_md5: stream_md5.clone(),
+        };
+        write_tsv_row(
+            &mut files.snapshot_entries,
+            &[
+                manager_label.to_string(),
+                step.to_string(),
+                category_label.to_string(),
+                index.to_string(),
+                snapshot.entry_id.to_string(),
+                snapshot.stream_name.clone(),
+                snapshot.normalized_path.clone(),
+                snapshot.path.clone(),
+                snapshot.raw_path.clone(),
+                snapshot.pin_status.to_string(),
+                format!("{:?}", snapshot.pin_order),
+                snapshot.rank.to_string(),
+                snapshot.count.to_string(),
+                format!("{:08x}", snapshot.score_bits),
+                format!("{:?}", snapshot.last_access_filetime),
+                snapshot.checksum_valid.to_string(),
+                format!("{:?}", snapshot.hide),
+                format!("{:?}", snapshot.sps_size),
+                snapshot.stream_present.to_string(),
+                format!("{:?}", snapshot.stream_len),
+                format!("{:?}", snapshot.stream_md5),
+            ],
+        )?;
+        entries.push(snapshot);
+    }
+
+    let mut streams = Vec::new();
+    for stream in cfb.streams() {
+        let stream_md5 = format!("{:x}", md5::compute(stream.data()));
+        write_tsv_row(
+            &mut files.snapshot_streams,
+            &[
+                manager_label.to_string(),
+                step.to_string(),
+                category_label.to_string(),
+                stream.name().to_string(),
+                stream.len().to_string(),
+                stream_md5.clone(),
+            ],
+        )?;
+        streams.push(ExperimentStreamSnapshot {
+            name: stream.name().to_string(),
+            len: stream.len(),
+            md5: stream_md5,
+        });
+    }
+
+    let dlm_ui_entries = direct.ui_entries(category)?;
+    let mut dlm_ui = Vec::new();
+    for (index, entry) in dlm_ui_entries.iter().enumerate() {
+        let snapshot = ExperimentUiSnapshot {
+            normalized_path: normalized(entry.path()),
+            pinned: entry.is_pinned(),
+        };
+        write_tsv_row(
+            &mut files.snapshot_ui,
+            &[
+                manager_label.to_string(),
+                step.to_string(),
+                category_label.to_string(),
+                "dlm".to_string(),
+                index.to_string(),
+                snapshot.normalized_path.clone(),
+                snapshot.pinned.to_string(),
+            ],
+        )?;
+        dlm_ui.push(snapshot);
+    }
+
+    let qam_items = match category {
+        QuickAccess::RecentFiles => native.recent_files()?,
+        QuickAccess::FrequentFolders => native.frequent_folders()?,
+        QuickAccess::All => unreachable!(),
+    };
+    let mut qam_ui = Vec::new();
+    for (index, item) in qam_items.iter().enumerate() {
+        let snapshot = ExperimentUiSnapshot {
+            normalized_path: normalized(item.path()),
+            pinned: item.is_pinned(),
+        };
+        write_tsv_row(
+            &mut files.snapshot_ui,
+            &[
+                manager_label.to_string(),
+                step.to_string(),
+                category_label.to_string(),
+                "qam".to_string(),
+                index.to_string(),
+                snapshot.normalized_path.clone(),
+                snapshot.pinned.to_string(),
+            ],
+        )?;
+        qam_ui.push(snapshot);
+    }
+
+    Ok(ExperimentCategorySnapshot {
+        file_len: bytes.len(),
+        file_md5: md5,
+        directory_types,
+        header,
+        entries,
+        streams,
+        dlm_ui,
+        qam_ui,
+    })
+}
+
+fn capture_manager_snapshot(
+    root: &Path,
+    manager_label: &str,
+    step: &str,
+    direct: &DestListManager,
+    native: &QuickAccessManager,
+    files: &mut ExperimentFiles,
+) -> TestResult<ExperimentStepSnapshot> {
+    let recent = capture_category_snapshot(
+        root,
+        manager_label,
+        step,
+        QuickAccess::RecentFiles,
+        "recent",
+        direct,
+        native,
+        files,
+    )?;
+    let frequent = capture_category_snapshot(
+        root,
+        manager_label,
+        step,
+        QuickAccess::FrequentFolders,
+        "frequent",
+        direct,
+        native,
+        files,
+    )?;
+    let links = recent_links_manifest()?;
+    for link in &links {
+        write_tsv_row(
+            &mut files.snapshot_links,
+            &[
+                manager_label.to_string(),
+                step.to_string(),
+                link.relative.clone(),
+                link.len.to_string(),
+                link.md5.clone(),
+            ],
+        )?;
+    }
+    Ok(ExperimentStepSnapshot {
+        recent,
+        frequent,
+        links,
+    })
+}
+
+fn wait_backing_stable() -> TestResult<()> {
+    let recent = DestListManager::recent_files_dest_path()?;
+    let frequent = DestListManager::frequent_folders_dest_path()?;
+    let read = || -> TestResult<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            if recent.exists() {
+                fs::read(&recent)?
+            } else {
+                Vec::new()
+            },
+            if frequent.exists() {
+                fs::read(&frequent)?
+            } else {
+                Vec::new()
+            },
+        ))
+    };
+    let mut previous = read()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let current = read()?;
+        if current == previous {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        previous = current;
+    }
+}
+
+fn outcome_variant(error: &WincentError) -> String {
+    let debug = format!("{error:?}");
+    debug
+        .split(['(', '{', ' '])
+        .next()
+        .unwrap_or("Error")
+        .to_string()
+}
+
+fn wait_until(
+    mut predicate: impl FnMut() -> TestResult<bool>,
+    timeout: Duration,
+) -> TestResult<bool> {
+    let started = Instant::now();
+    loop {
+        if predicate()? {
+            return Ok(true);
+        }
+        if started.elapsed() >= timeout {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn current_filetime() -> u64 {
+    const EPOCH: u64 = 116_444_736_000_000_000;
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    EPOCH + duration.as_secs() * 10_000_000 + u64::from(duration.subsec_nanos() / 100)
+}
+
+fn wait_past_folder_usage_coalesce(target: &Path) -> TestResult<()> {
+    let parent = target.parent().ok_or("comparison target has no parent")?;
+    let direct = DestListManager::new();
+    let Some(last_access) = direct
+        .entries(QuickAccess::FrequentFolders)?
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(parent))
+        .and_then(DestListEntry::last_access_filetime)
+    else {
+        return Err(format!("missing comparison parent usage: {}", parent.display()).into());
+    };
+    const WAIT_TICKS: u64 = 31 * 10_000_000;
+    loop {
+        let elapsed = current_filetime().saturating_sub(last_access);
+        if elapsed >= WAIT_TICKS {
+            return Ok(());
+        }
+        let remaining = Duration::from_nanos((WAIT_TICKS - elapsed) / 10);
+        std::thread::sleep(remaining.min(Duration::from_millis(500)));
+    }
+}
+
+fn wait_native_operation(
+    step_action: &ComparisonAction,
+    native: &QuickAccessManager,
+) -> TestResult<()> {
+    let direct = DestListManager::new();
+    match step_action {
+        ComparisonAction::AddRecent(path) => {
+            let _ = wait_until(
+                || {
+                    Ok(native
+                        .recent_files()?
+                        .iter()
+                        .any(|item| normalized(item.path()) == normalized(path)))
+                },
+                Duration::from_secs(10),
+            )?;
+        }
+        ComparisonAction::AddPinned(path) => {
+            let _ = wait_until(
+                || {
+                    Ok(direct
+                        .entries(QuickAccess::FrequentFolders)?
+                        .iter()
+                        .any(|entry| {
+                            normalized(entry.path()) == normalized(path) && entry.is_pinned()
+                        }))
+                },
+                Duration::from_secs(10),
+            )?;
+        }
+        ComparisonAction::RemoveRecent(path) => {
+            let _ = wait_until(
+                || {
+                    Ok(!native
+                        .recent_files()?
+                        .iter()
+                        .any(|item| normalized(item.path()) == normalized(path)))
+                },
+                Duration::from_secs(10),
+            )?;
+        }
+        ComparisonAction::RemovePinned(path) => {
+            let _ = wait_until(
+                || {
+                    Ok(!native
+                        .frequent_folders()?
+                        .iter()
+                        .any(|item| normalized(item.path()) == normalized(path)))
+                },
+                Duration::from_secs(10),
+            )?;
+        }
+    }
+    wait_backing_stable()?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+enum ComparisonAction {
+    AddRecent(PathBuf),
+    AddPinned(PathBuf),
+    RemoveRecent(PathBuf),
+    RemovePinned(PathBuf),
+}
+
+impl ComparisonAction {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::AddRecent(_) => "add_recent",
+            Self::AddPinned(_) => "add_pinned",
+            Self::RemoveRecent(_) => "remove_recent",
+            Self::RemovePinned(_) => "remove_pinned",
+        }
+    }
+
+    fn target(&self) -> &Path {
+        match self {
+            Self::AddRecent(path)
+            | Self::AddPinned(path)
+            | Self::RemoveRecent(path)
+            | Self::RemovePinned(path) => path,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ComparisonTargets {
+    alpha_one: PathBuf,
+    alpha_two: PathBuf,
+    beta_three: PathBuf,
+    beta_four: PathBuf,
+    folder_a: PathBuf,
+    folder_b: PathBuf,
+}
+
+impl ComparisonTargets {
+    fn create(root: &Path) -> TestResult<Self> {
+        let base = root.join("targets").join("compare");
+        let alpha = base.join("work").join("alpha");
+        let beta = base.join("work").join("beta");
+        let pins = base.join("pins");
+        fs::create_dir_all(&alpha)?;
+        fs::create_dir_all(&beta)?;
+        fs::create_dir_all(&pins)?;
+        let alpha_one = alpha.join("one.txt");
+        let alpha_two = alpha.join("two.txt");
+        let beta_three = beta.join("three.txt");
+        let beta_four = beta.join("four.txt");
+        for file in [&alpha_one, &alpha_two, &beta_three, &beta_four] {
+            fs::write(file, b"manager comparison fixture")?;
+        }
+        let folder_a = pins.join("FolderA");
+        let folder_b = pins.join("FolderB");
+        fs::create_dir_all(&folder_a)?;
+        fs::create_dir_all(&folder_b)?;
+        Ok(Self {
+            alpha_one,
+            alpha_two,
+            beta_three,
+            beta_four,
+            folder_a,
+            folder_b,
+        })
+    }
+
+    fn actions(&self) -> Vec<(&'static str, ComparisonAction)> {
+        vec![
+            (
+                "01-add-recent-one",
+                ComparisonAction::AddRecent(self.alpha_one.clone()),
+            ),
+            (
+                "02-add-recent-two",
+                ComparisonAction::AddRecent(self.alpha_two.clone()),
+            ),
+            (
+                "03-add-recent-three",
+                ComparisonAction::AddRecent(self.beta_three.clone()),
+            ),
+            (
+                "04-add-recent-four",
+                ComparisonAction::AddRecent(self.beta_four.clone()),
+            ),
+            (
+                "05-add-pinned-a",
+                ComparisonAction::AddPinned(self.folder_a.clone()),
+            ),
+            (
+                "06-add-pinned-b",
+                ComparisonAction::AddPinned(self.folder_b.clone()),
+            ),
+            (
+                "07-duplicate-recent-one",
+                ComparisonAction::AddRecent(self.alpha_one.clone()),
+            ),
+            (
+                "08-duplicate-pinned-a",
+                ComparisonAction::AddPinned(self.folder_a.clone()),
+            ),
+            (
+                "09-remove-recent-two",
+                ComparisonAction::RemoveRecent(self.alpha_two.clone()),
+            ),
+            (
+                "10-readd-recent-two",
+                ComparisonAction::AddRecent(self.alpha_two.clone()),
+            ),
+            (
+                "11-remove-pinned-a",
+                ComparisonAction::RemovePinned(self.folder_a.clone()),
+            ),
+            (
+                "12-readd-pinned-a",
+                ComparisonAction::AddPinned(self.folder_a.clone()),
+            ),
+            (
+                "13-remove-recent-four",
+                ComparisonAction::RemoveRecent(self.beta_four.clone()),
+            ),
+            (
+                "14-readd-recent-four",
+                ComparisonAction::AddRecent(self.beta_four.clone()),
+            ),
+            (
+                "15-remove-pinned-b",
+                ComparisonAction::RemovePinned(self.folder_b.clone()),
+            ),
+        ]
+    }
+}
+
+fn execute_comparison_action(
+    native_run: bool,
+    step: &str,
+    action: &ComparisonAction,
+    native: &QuickAccessManager,
+    direct: &DestListManager,
+) -> ExperimentOperationRecord {
+    let target = action.target().to_string_lossy().into_owned();
+    let (ok, outcome, detail) = if native_run {
+        let result = match action {
+            ComparisonAction::AddRecent(path) | ComparisonAction::AddPinned(path) => {
+                native.add_item(path)
+            }
+            ComparisonAction::RemoveRecent(path) | ComparisonAction::RemovePinned(path) => {
+                native.remove_item(path)
+            }
+        };
+        match result {
+            Ok(()) => (true, "Ok".to_string(), "native Ok(())".to_string()),
+            Err(error) => {
+                let variant = outcome_variant(&error);
+                (false, variant, format!("{error}"))
+            }
+        }
+    } else {
+        let result = match action {
+            ComparisonAction::AddRecent(path) => direct.add_recent_file(path).map(|entry| {
+                format!(
+                    "id={} stream={} path={} count={} score={} rank={} pinned={}",
+                    entry.entry_id(),
+                    entry.stream_name(),
+                    entry.path(),
+                    entry.count(),
+                    entry.score(),
+                    entry.rank(),
+                    entry.is_pinned()
+                )
+            }),
+            ComparisonAction::AddPinned(path) => {
+                direct.add_pinned_frequent_folder(path).map(|entry| {
+                    format!(
+                        "id={} stream={} path={} count={} score={} rank={} pin={:?}",
+                        entry.entry_id(),
+                        entry.stream_name(),
+                        entry.path(),
+                        entry.count(),
+                        entry.score(),
+                        entry.rank(),
+                        entry.pin_order()
+                    )
+                })
+            }
+            ComparisonAction::RemoveRecent(path) => direct
+                .remove_entry(path, QuickAccess::RecentFiles)
+                .map(|entry| {
+                    format!(
+                        "id={} stream={} path={}",
+                        entry.entry_id(),
+                        entry.stream_name(),
+                        entry.path()
+                    )
+                }),
+            ComparisonAction::RemovePinned(path) => direct
+                .remove_entry(path, QuickAccess::FrequentFolders)
+                .map(|entry| {
+                    format!(
+                        "id={} stream={} path={} pin={:?}",
+                        entry.entry_id(),
+                        entry.stream_name(),
+                        entry.path(),
+                        entry.pin_order()
+                    )
+                }),
+        };
+        match result {
+            Ok(detail) => (true, "Ok".to_string(), detail),
+            Err(error) => {
+                let variant = outcome_variant(&error);
+                (false, variant, format!("{error}"))
+            }
+        }
+    };
+    ExperimentOperationRecord {
+        step: step.to_string(),
+        operation: action.operation().to_string(),
+        target,
+        ok,
+        outcome,
+        detail,
+    }
+}
+
+type ComparisonSnapshots = Vec<(String, ExperimentStepSnapshot)>;
+
+fn run_comparison_sequence(
+    root: &Path,
+    manager_label: &str,
+    native_run: bool,
+    native: &QuickAccessManager,
+    direct: &DestListManager,
+    targets: &ComparisonTargets,
+    files: &mut ExperimentFiles,
+) -> TestResult<(Vec<ExperimentOperationRecord>, ComparisonSnapshots)> {
+    let mut records = Vec::new();
+    let mut snapshots = Vec::new();
+    let baseline =
+        capture_manager_snapshot(root, manager_label, "00-baseline", direct, native, files)?;
+    snapshots.push(("00-baseline".to_string(), baseline));
+    for (step, action) in targets.actions() {
+        if step == "14-readd-recent-four" {
+            wait_past_folder_usage_coalesce(action.target())?;
+        }
+        let record = execute_comparison_action(native_run, step, &action, native, direct);
+        if native_run && record.ok {
+            wait_native_operation(&action, native)?;
+        }
+        if native_run && !record.ok {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        records.push(record);
+        let snapshot = capture_manager_snapshot(root, manager_label, step, direct, native, files)?;
+        snapshots.push((step.to_string(), snapshot));
+    }
+    Ok((records, snapshots))
+}
+
+fn run_destlist_manager_self_test(
+    checks: &mut Checks,
+    root: &Path,
+    baseline_recent: &Path,
+) -> TestResult<()> {
+    let direct = DestListManager::with_timeout(Duration::from_secs(60))?;
+    checks.check(
+        "dlm.constructor.with_timeout",
+        direct.timeout() == Duration::from_secs(60),
+        direct.timeout(),
+    )?;
+    checks.check(
+        "dlm.constructor.new",
+        DestListManager::new().timeout() == Duration::from_secs(10),
+        DestListManager::new().timeout(),
+    )?;
+    checks.check(
+        "dlm.constructor.default",
+        DestListManager::default().timeout() == Duration::from_secs(10),
+        DestListManager::default().timeout(),
+    )?;
+    let zero = DestListManager::with_timeout(Duration::ZERO);
+    checks.check(
+        "dlm.constructor.zero_rejected",
+        matches!(zero, Err(WincentError::InvalidArgument(_))),
+        zero,
+    )?;
+
+    restore_recent_from_baseline(baseline_recent)?;
+    let recent_path = DestListManager::recent_files_dest_path()?;
+    let frequent_path = DestListManager::frequent_folders_dest_path()?;
+    let baseline_recent_bytes = fs::read(&recent_path)?;
+    let baseline_frequent_bytes = fs::read(&frequent_path)?;
+    checks.check(
+        "dlm.paths.recent_exists",
+        recent_path.is_file(),
+        &recent_path,
+    )?;
+    checks.check(
+        "dlm.paths.frequent_exists",
+        frequent_path.is_file(),
+        &frequent_path,
+    )?;
+    let verify_recent = metadata::verify(&recent_path);
+    checks.check(
+        "dlm.baseline.integrity.recent",
+        verify_recent.is_ok(),
+        &verify_recent,
+    )?;
+    let verify_frequent = metadata::verify(&frequent_path);
+    checks.check(
+        "dlm.baseline.integrity.frequent",
+        verify_frequent.is_ok(),
+        &verify_frequent,
+    )?;
+
+    let raw_recent = direct.entries(QuickAccess::RecentFiles)?;
+    let raw_frequent = direct.entries(QuickAccess::FrequentFolders)?;
+    let raw_all = direct.entries(QuickAccess::All)?;
+    checks.check(
+        "dlm.query.entries_all_concat",
+        raw_all.len() == raw_recent.len() + raw_frequent.len()
+            && raw_all[..raw_recent.len()]
+                .iter()
+                .zip(&raw_recent)
+                .all(|(all, recent)| all.entry_id() == recent.entry_id())
+            && raw_all[raw_recent.len()..]
+                .iter()
+                .zip(&raw_frequent)
+                .all(|(all, frequent)| all.entry_id() == frequent.entry_id()),
+        (raw_recent.len(), raw_frequent.len(), raw_all.len()),
+    )?;
+    let checksum_valid = raw_recent
+        .iter()
+        .chain(&raw_frequent)
+        .all(DestListEntry::checksum_valid);
+    checks.check(
+        "dlm.query.raw_checksums_valid",
+        checksum_valid,
+        checksum_valid,
+    )?;
+    let ui_recent = direct.ui_entries(QuickAccess::RecentFiles)?;
+    let ui_frequent = direct.ui_entries(QuickAccess::FrequentFolders)?;
+    let ui_all = direct.ui_entries(QuickAccess::All)?;
+    let mut ui_all_paths = HashSet::new();
+    let ui_all_unique = ui_all
+        .iter()
+        .all(|entry| ui_all_paths.insert(normalized(entry.path())));
+    checks.check(
+        "dlm.query.ui_all_unique_paths",
+        ui_all_unique,
+        (ui_recent.len(), ui_frequent.len(), ui_all.len()),
+    )?;
+    checks.check(
+        "dlm.query.ui_checksums_valid",
+        ui_recent
+            .iter()
+            .chain(&ui_frequent)
+            .all(DestListEntry::checksum_valid),
+        (ui_recent.len(), ui_frequent.len()),
+    )?;
+    if let Some(first) = ui_frequent.first() {
+        let upper = first.path().to_uppercase();
+        checks.check(
+            "dlm.query.contains_path_case_variant",
+            direct.contains_path(&upper, QuickAccess::FrequentFolders)?,
+            (&upper, first.path()),
+        )?;
+    }
+    let unique_keyword = "wincent-dlm-self";
+    checks.check(
+        "dlm.query.find_empty_result",
+        direct
+            .find_entries_containing(unique_keyword, QuickAccess::All)?
+            .is_empty(),
+        unique_keyword,
+    )?;
+    checks.check(
+        "dlm.query.contains_keyword_absent",
+        !direct.contains_keyword(unique_keyword, QuickAccess::All)?,
+        unique_keyword,
+    )?;
+
+    let self_dir = root.join("targets").join("dlm-self");
+    fs::create_dir_all(&self_dir)?;
+    let file = self_dir.join(format!("recent-{unique_keyword}.txt"));
+    fs::write(&file, b"dlm self fixture")?;
+    let folder = self_dir.join("frequent-folder");
+    fs::create_dir(&folder)?;
+    let missing = self_dir.join("missing.txt");
+
+    checks.check(
+        "dlm.errors.contains_empty",
+        matches!(
+            direct.contains_path("", QuickAccess::RecentFiles),
+            Err(WincentError::InvalidPath(_))
+        ),
+        "empty path rejected",
+    )?;
+    checks.check(
+        "dlm.errors.add_recent_empty",
+        matches!(
+            direct.add_recent_file(""),
+            Err(WincentError::InvalidPath(_))
+        ),
+        "empty path rejected",
+    )?;
+    checks.check(
+        "dlm.errors.add_recent_missing",
+        matches!(
+            direct.add_recent_file(&missing),
+            Err(WincentError::InvalidPath(_))
+        ),
+        &missing,
+    )?;
+    checks.check(
+        "dlm.errors.add_recent_directory",
+        matches!(
+            direct.add_recent_file(&folder),
+            Err(WincentError::InvalidPath(_))
+        ),
+        &folder,
+    )?;
+    checks.check(
+        "dlm.errors.add_frequent_file",
+        matches!(
+            direct.add_frequent_folder(&file),
+            Err(WincentError::InvalidPath(_))
+        ),
+        &file,
+    )?;
+    checks.check(
+        "dlm.errors.add_pinned_file",
+        matches!(
+            direct.add_pinned_frequent_folder(&file),
+            Err(WincentError::InvalidPath(_))
+        ),
+        &file,
+    )?;
+    checks.check(
+        "dlm.errors.remove_missing",
+        matches!(
+            direct.remove_entry(&missing, QuickAccess::RecentFiles),
+            Err(WincentError::NotInQuickAccess { .. })
+        ),
+        &missing,
+    )?;
+
+    let preview_file = self_dir.join("staged-preview.txt");
+    fs::write(&preview_file, b"staged preview")?;
+    {
+        let mut edit = direct.edit(QuickAccess::RecentFiles)?;
+        edit.add_recent_file(&preview_file)?;
+        let preview_items = edit.items()?;
+        checks.check(
+            "dlm.edit.preview_contains_entry",
+            preview_items
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&preview_file)),
+            preview_items.len(),
+        )?;
+        checks.check(
+            "dlm.edit.preview_leaves_live_bytes_unchanged",
+            fs::read(&recent_path)? == baseline_recent_bytes,
+            "preview must not modify live CFB",
+        )?;
+        edit.discard();
+    }
+    checks.check(
+        "dlm.edit.discard_leaves_live_bytes_unchanged",
+        fs::read(&recent_path)? == baseline_recent_bytes,
+        "discard must not modify live CFB",
+    )?;
+
+    let added = direct.add_recent_file(&file)?;
+    let parsed_after_add = DestListManager::parse_file(&recent_path)?;
+    let added_raw = parsed_after_add
+        .cfb_entries()
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&file))
+        .cloned();
+    let parent = self_dir.to_string_lossy().into_owned();
+    let parent_entry = direct
+        .entries(QuickAccess::FrequentFolders)?
+        .into_iter()
+        .find(|entry| normalized(entry.path()) == normalized(&parent));
+    checks.check(
+        "dlm.add_recent.entry_fields",
+        added_raw.as_ref().is_some_and(|entry| {
+            entry.entry_id() == added.entry_id()
+                && entry.count() == 1
+                && entry.score() == 1.0
+                && entry.rank() == -1
+                && !entry.is_pinned()
+                && entry.checksum_valid()
+        }),
+        added_raw
+            .as_ref()
+            .map(|entry| (entry.entry_id(), entry.count(), entry.score(), entry.rank())),
+    )?;
+    checks.check(
+        "dlm.add_recent.numeric_stream",
+        parsed_after_add
+            .cfb_info()
+            .stream(added.stream_name())
+            .is_some(),
+        added.stream_name(),
+    )?;
+    checks.check(
+        "dlm.add_recent.parent_usage",
+        parent_entry
+            .as_ref()
+            .is_some_and(|entry| entry.count() == 1 && entry.score() == 1.0 && !entry.is_pinned()),
+        parent_entry
+            .as_ref()
+            .map(|entry| (entry.count(), entry.score())),
+    )?;
+    let added_links = find_windows_recent_links_for_target(&file.to_string_lossy())?;
+    checks.check(
+        "dlm.add_recent.recent_link_created",
+        !added_links.is_empty(),
+        &added_links,
+    )?;
+    let duplicate = direct.add_recent_file(&file);
+    checks.check(
+        "dlm.add_recent.duplicate_rejected",
+        matches!(duplicate, Err(WincentError::AlreadyExists { .. })),
+        duplicate,
+    )?;
+
+    let committed_file = self_dir.join("staged-commit.txt");
+    fs::write(&committed_file, b"staged commit")?;
+    let committed = {
+        let mut edit = direct.edit(QuickAccess::RecentFiles)?;
+        edit.add_recent_file(&committed_file)?;
+        edit.commit()?
+    };
+    checks.check(
+        "dlm.edit.commit_result",
+        committed.qa_type() == QuickAccess::RecentFiles
+            && committed
+                .items()
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&committed_file))
+            && committed
+                .ui_items()
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&committed_file)),
+        (committed.items().len(), committed.ui_items().len()),
+    )?;
+    checks.check(
+        "dlm.edit.commit_updates_live_file",
+        fs::read(&recent_path)? != baseline_recent_bytes
+            && direct
+                .entries(QuickAccess::RecentFiles)?
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&committed_file)),
+        "committed entry is persisted",
+    )?;
+
+    let added_frequent = direct.add_frequent_folder(&folder)?;
+    let parsed_frequent = DestListManager::parse_file(&frequent_path)?;
+    checks.check(
+        "dlm.add_frequent.entry_fields",
+        added_frequent.count() == 3
+            && added_frequent.score() == 3.0
+            && added_frequent.rank() == 0
+            && !added_frequent.is_pinned()
+            && added_frequent.checksum_valid()
+            && parsed_frequent
+                .cfb_info()
+                .stream(added_frequent.stream_name())
+                .is_some(),
+        (
+            added_frequent.count(),
+            added_frequent.score(),
+            added_frequent.rank(),
+        ),
+    )?;
+    checks.check(
+        "dlm.add_frequent.visible",
+        direct
+            .ui_entries(QuickAccess::FrequentFolders)?
+            .iter()
+            .any(|entry| normalized(entry.path()) == normalized(&folder)),
+        &folder,
+    )?;
+    let duplicate_folder = direct.add_frequent_folder(&folder);
+    checks.check(
+        "dlm.add_frequent.duplicate_rejected",
+        matches!(duplicate_folder, Err(WincentError::AlreadyExists { .. })),
+        duplicate_folder,
+    )?;
+
+    let updated = direct.update_item(
+        &folder,
+        QuickAccess::FrequentFolders,
+        DestListItemUpdate::new()
+            .with_score(7.0)
+            .with_access_count(5)
+            .with_rank(0),
+    )?;
+    checks.check(
+        "dlm.update_item.fields",
+        updated.score() == 7.0
+            && updated.count() == 5
+            && updated.rank() == 0
+            && updated.checksum_valid(),
+        (updated.score(), updated.count(), updated.rank()),
+    )?;
+    let hidden = direct.update_item(
+        &folder,
+        QuickAccess::FrequentFolders,
+        DestListItemUpdate::new().with_ordinary_candidate_hidden(true),
+    )?;
+    checks.check(
+        "dlm.update_item.hidden_state",
+        hidden.hide() == Some(1) && hidden.ordinary_candidate_hidden() == Some(true),
+        hidden.hide(),
+    )?;
+    checks.check(
+        "dlm.update_item.hidden_excluded_from_ui",
+        !direct
+            .ui_entries(QuickAccess::FrequentFolders)?
+            .iter()
+            .any(|entry| normalized(entry.path()) == normalized(&folder)),
+        "reserved_78 nonzero filters unpinned entry",
+    )?;
+    let shown = direct.update_item(
+        &folder,
+        QuickAccess::FrequentFolders,
+        DestListItemUpdate::new().with_ordinary_candidate_hidden(false),
+    )?;
+    checks.check(
+        "dlm.update_item.shown_state",
+        shown.hide() == Some(0) && shown.ordinary_candidate_hidden() == Some(false),
+        shown.hide(),
+    )?;
+    checks.check(
+        "dlm.update_item.shown_visible_in_ui",
+        direct
+            .ui_entries(QuickAccess::FrequentFolders)?
+            .iter()
+            .any(|entry| normalized(entry.path()) == normalized(&folder)),
+        &folder,
+    )?;
+    let moved = direct.update_item(
+        &folder,
+        QuickAccess::FrequentFolders,
+        DestListItemUpdate::new().with_position(DestListPosition::First),
+    )?;
+    checks.check(
+        "dlm.update_item.position",
+        moved.rank() == 0 && moved.score() == 7.0 && moved.count() == 5,
+        (moved.rank(), moved.score(), moved.count()),
+    )?;
+
+    let pinned_folder = self_dir.join("pinned-folder");
+    fs::create_dir(&pinned_folder)?;
+    let pinned_before = DestListManager::parse_file(&frequent_path)?
+        .dest_list()
+        .pinned_entry_count();
+    let pinned = direct.add_pinned_frequent_folder(&pinned_folder)?;
+    let pinned_after = DestListManager::parse_file(&frequent_path)?;
+    checks.check(
+        "dlm.add_pinned.entry_fields",
+        pinned.is_pinned()
+            && pinned.pin_order() == i32::try_from(pinned_before).ok()
+            && pinned.count() == 0
+            && pinned.score() == 0.0
+            && pinned.rank() == -1
+            && pinned.checksum_valid()
+            && pinned_after.dest_list().pinned_entry_count() == pinned_before + 1,
+        (
+            pinned.pin_order(),
+            pinned.count(),
+            pinned.score(),
+            pinned_before,
+            pinned_after.dest_list().pinned_entry_count(),
+        ),
+    )?;
+
+    let removed_recent = direct.remove_entry(&file, QuickAccess::RecentFiles)?;
+    let parsed_removed_recent = DestListManager::parse_file(&recent_path)?;
+    checks.check(
+        "dlm.remove_recent.entry_and_stream_removed",
+        removed_recent.entry_id() == added.entry_id()
+            && !parsed_removed_recent
+                .cfb_entries()
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&file))
+            && parsed_removed_recent
+                .cfb_info()
+                .stream(added.stream_name())
+                .is_none(),
+        added.stream_name(),
+    )?;
+    let file_links_after_remove = find_windows_recent_links_for_target(&file.to_string_lossy())?;
+    checks.check(
+        "dlm.remove_recent.link_cleanup",
+        file_links_after_remove.is_empty(),
+        &file_links_after_remove,
+    )?;
+    checks.check(
+        "dlm.remove_recent.repeat_rejected",
+        matches!(
+            direct.remove_entry(&file, QuickAccess::RecentFiles),
+            Err(WincentError::NotInQuickAccess { .. })
+        ),
+        &file,
+    )?;
+    let removed_frequent = direct.remove_entry(&folder, QuickAccess::FrequentFolders)?;
+    checks.check(
+        "dlm.remove_frequent.entry_and_stream_removed",
+        removed_frequent.entry_id() == added_frequent.entry_id()
+            && !direct
+                .entries(QuickAccess::FrequentFolders)?
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&folder)),
+        added_frequent.stream_name(),
+    )?;
+    let removed_pinned = direct.remove_entry(&pinned_folder, QuickAccess::FrequentFolders)?;
+    let pinned_count_after_remove = DestListManager::parse_file(&frequent_path)?
+        .dest_list()
+        .pinned_entry_count();
+    checks.check(
+        "dlm.remove_pinned.entry_and_count_removed",
+        removed_pinned.entry_id() == pinned.entry_id()
+            && pinned_count_after_remove == pinned_before,
+        pinned_count_after_remove,
+    )?;
+
+    let frequent_before_clear = direct.entries(QuickAccess::FrequentFolders)?.len();
+    let removed_list = direct.empty_entries(QuickAccess::RecentFiles)?;
+    let cleared_recent = DestListManager::parse_file(&recent_path)?;
+    checks.check(
+        "dlm.empty_recent.removes_all",
+        !removed_list.is_empty()
+            && cleared_recent.cfb_entries().is_empty()
+            && cleared_recent.cfb_info().streams().is_empty()
+            && cleared_recent.cfb_info().directory_entries().len() == 1
+            && cleared_recent.cfb_info().directory_entries()[0].object_type() == 5,
+        (
+            removed_list.len(),
+            cleared_recent.cfb_info().streams().len(),
+        ),
+    )?;
+    checks.check(
+        "dlm.empty_recent.keeps_frequent",
+        direct.entries(QuickAccess::FrequentFolders)?.len() == frequent_before_clear,
+        frequent_before_clear,
+    )?;
+    let frequent_removed =
+        direct.empty_entries_with_broad_link_cleanup(QuickAccess::FrequentFolders)?;
+    let cleared_frequent = DestListManager::parse_file(&frequent_path)?;
+    checks.check(
+        "dlm.empty_frequent.removes_all",
+        !frequent_removed.is_empty()
+            && cleared_frequent.cfb_entries().is_empty()
+            && cleared_frequent.cfb_info().streams().is_empty()
+            && cleared_frequent.cfb_info().directory_entries().len() == 1
+            && cleared_frequent.cfb_info().directory_entries()[0].object_type() == 5,
+        (
+            frequent_removed.len(),
+            cleared_frequent.cfb_info().streams().len(),
+        ),
+    )?;
+    checks.check(
+        "dlm.empty_all.visible_empty",
+        direct.ui_entries(QuickAccess::All)?.is_empty(),
+        direct.ui_entries(QuickAccess::All)?.len(),
+    )?;
+
+    restore_recent_from_baseline(baseline_recent)?;
+    checks.check(
+        "dlm.restore.after_self_test",
+        fs::read(&recent_path)? == baseline_recent_bytes
+            && fs::read(&frequent_path)? == baseline_frequent_bytes,
+        "live CFB bytes match pre-self-test baseline",
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct ExperimentMetricDiff {
+    metric: String,
+    native_value: String,
+    direct_value: String,
+    equal: bool,
+}
+
+fn header_signature(snapshot: &ExperimentCategorySnapshot) -> Vec<(String, String)> {
+    let h = &snapshot.header;
+    vec![
+        ("header.version".to_string(), h.version.to_string()),
+        (
+            "header.declared_entry_count".to_string(),
+            h.declared_entry_count.to_string(),
+        ),
+        (
+            "header.pinned_entry_count".to_string(),
+            h.pinned_entry_count.to_string(),
+        ),
+        (
+            "header.header_counter_raw".to_string(),
+            format!(
+                "{} ({:.6})",
+                h.header_counter_raw,
+                f32::from_bits(h.header_counter_raw)
+            ),
+        ),
+        (
+            "header.last_entry_id".to_string(),
+            format!("{} ({})", h.last_entry_id, h.last_entry_number),
+        ),
+        (
+            "header.add_delete_action_count".to_string(),
+            h.add_delete_action_count.to_string(),
+        ),
+        (
+            "header.diagnostics".to_string(),
+            h.diagnostic_count.to_string(),
+        ),
+    ]
+}
+
+fn entry_field_signature(entries: &[ExperimentEntrySnapshot]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}|pin={:?}/{}|order={:?}|rank={}|count={}|score={:08x}|hide={:?}|sps={:?}|crc={}|stream_present={}",
+                entry.normalized_path,
+                entry.pin_status,
+                entry.pin_order.unwrap_or(-99),
+                entry.pin_order,
+                entry.rank,
+                entry.count,
+                entry.score_bits,
+                entry.hide,
+                entry.sps_size,
+                entry.checksum_valid,
+                entry.stream_present
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn ui_signature(ui: &[ExperimentUiSnapshot]) -> String {
+    ui.iter()
+        .map(|item| format!("{}:{}", item.normalized_path, item.pinned))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn links_signature(links: &[ExperimentLinkSnapshot]) -> String {
+    links
+        .iter()
+        .map(|link| format!("{}|{}|{}", link.relative, link.len, link.md5))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn compare_category(
+    step: &str,
+    category: &str,
+    native: &ExperimentCategorySnapshot,
+    direct: &ExperimentCategorySnapshot,
+    metrics: &mut Vec<(String, String, ExperimentMetricDiff)>,
+) {
+    let mut push = |metric: &str, native_value: String, direct_value: String| {
+        let equal = native_value == direct_value;
+        metrics.push((
+            step.to_string(),
+            category.to_string(),
+            ExperimentMetricDiff {
+                metric: metric.to_string(),
+                native_value,
+                direct_value,
+                equal,
+            },
+        ));
+    };
+    push(
+        "file_bytes",
+        format!("len={} md5={}", native.file_len, native.file_md5),
+        format!("len={} md5={}", direct.file_len, direct.file_md5),
+    );
+    push(
+        "cfb_dir_types",
+        native
+            .directory_types
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        direct
+            .directory_types
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    let native_header = header_signature(native);
+    let direct_header = header_signature(direct);
+    for ((name, native_value), (_, direct_value)) in native_header.into_iter().zip(direct_header) {
+        push(&name, native_value, direct_value);
+    }
+    push(
+        "raw_entry_count",
+        native.entries.len().to_string(),
+        direct.entries.len().to_string(),
+    );
+    push(
+        "raw_entry_paths_order",
+        native
+            .entries
+            .iter()
+            .map(|entry| entry.normalized_path.clone())
+            .collect::<Vec<_>>()
+            .join("|"),
+        direct
+            .entries
+            .iter()
+            .map(|entry| entry.normalized_path.clone())
+            .collect::<Vec<_>>()
+            .join("|"),
+    );
+    push(
+        "raw_entry_fields",
+        entry_field_signature(&native.entries),
+        entry_field_signature(&direct.entries),
+    );
+    push(
+        "raw_entry_ids",
+        native
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.to_string())
+            .collect::<Vec<_>>()
+            .join("|"),
+        direct
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.to_string())
+            .collect::<Vec<_>>()
+            .join("|"),
+    );
+    push(
+        "raw_entry_stream_names",
+        native
+            .entries
+            .iter()
+            .map(|entry| entry.stream_name.clone())
+            .collect::<Vec<_>>()
+            .join("|"),
+        direct
+            .entries
+            .iter()
+            .map(|entry| entry.stream_name.clone())
+            .collect::<Vec<_>>()
+            .join("|"),
+    );
+    push(
+        "raw_entry_timestamps",
+        native
+            .entries
+            .iter()
+            .map(|entry| format!("{:?}", entry.last_access_filetime))
+            .collect::<Vec<_>>()
+            .join("|"),
+        direct
+            .entries
+            .iter()
+            .map(|entry| format!("{:?}", entry.last_access_filetime))
+            .collect::<Vec<_>>()
+            .join("|"),
+    );
+    push(
+        "numeric_stream_presence",
+        native
+            .entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}:{:?}:{:?}",
+                    entry.stream_name, entry.stream_present, entry.stream_len
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("|"),
+        direct
+            .entries
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}:{:?}:{:?}",
+                    entry.stream_name, entry.stream_present, entry.stream_len
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("|"),
+    );
+    push(
+        "stream_names_sorted",
+        {
+            let mut names: Vec<String> = native
+                .streams
+                .iter()
+                .map(|stream| stream.name.to_ascii_lowercase())
+                .collect();
+            names.sort();
+            names.join("|")
+        },
+        {
+            let mut names: Vec<String> = direct
+                .streams
+                .iter()
+                .map(|stream| stream.name.to_ascii_lowercase())
+                .collect();
+            names.sort();
+            names.join("|")
+        },
+    );
+    push(
+        "stream_contents",
+        {
+            let mut streams = native.streams.clone();
+            streams.sort_by(|left, right| left.name.cmp(&right.name));
+            streams
+                .iter()
+                .map(|stream| format!("{}:{}:{}", stream.name, stream.len, stream.md5))
+                .collect::<Vec<_>>()
+                .join("|")
+        },
+        {
+            let mut streams = direct.streams.clone();
+            streams.sort_by(|left, right| left.name.cmp(&right.name));
+            streams
+                .iter()
+                .map(|stream| format!("{}:{}:{}", stream.name, stream.len, stream.md5))
+                .collect::<Vec<_>>()
+                .join("|")
+        },
+    );
+    push(
+        "dlm_ui",
+        ui_signature(&native.dlm_ui),
+        ui_signature(&direct.dlm_ui),
+    );
+    push(
+        "qam_ui",
+        ui_signature(&native.qam_ui),
+        ui_signature(&direct.qam_ui),
+    );
+    let native_consistent = ui_signature(&native.dlm_ui) == ui_signature(&native.qam_ui);
+    let direct_consistent = ui_signature(&direct.dlm_ui) == ui_signature(&direct.qam_ui);
+    push(
+        "within_run_dlm_qam_ui_consistency",
+        native_consistent.to_string(),
+        direct_consistent.to_string(),
+    );
+}
+
+fn run_manager_comparison(
+    checks: &mut Checks,
+    root: &Path,
+    baseline_recent: &Path,
+) -> TestResult<()> {
+    restore_recent_from_baseline(baseline_recent)?;
+    let native = QuickAccessManager::builder()
+        .try_timeout(Duration::from_secs(60))?
+        .build();
+    let direct = DestListManager::with_timeout(Duration::from_secs(60))?;
+    let targets = ComparisonTargets::create(root)?;
+    let mut files = ExperimentFiles::new(root)?;
+
+    let (native_records, native_snapshots) =
+        run_comparison_sequence(root, "native", true, &native, &direct, &targets, &mut files)?;
+    restore_recent_from_baseline(baseline_recent)?;
+    let (direct_records, direct_snapshots) = run_comparison_sequence(
+        root, "direct", false, &native, &direct, &targets, &mut files,
+    )?;
+
+    checks.check(
+        "compare.sequence_completed",
+        native_records.len() == targets.actions().len()
+            && direct_records.len() == targets.actions().len()
+            && native_snapshots.len() == direct_snapshots.len(),
+        (
+            native_records.len(),
+            direct_records.len(),
+            native_snapshots.len(),
+            direct_snapshots.len(),
+        ),
+    )?;
+
+    let mut operations_file = File::create(root.join("comparison").join("operations.tsv"))?;
+    writeln!(
+        operations_file,
+        "manager\tstep\toperation\ttarget\tok\toutcome\tdetail"
+    )?;
+    for (manager, records) in [("native", &native_records), ("direct", &direct_records)] {
+        for record in records {
+            write_tsv_row(
+                &mut operations_file,
+                &[
+                    manager.to_string(),
+                    record.step.clone(),
+                    record.operation.clone(),
+                    record.target.clone(),
+                    record.ok.to_string(),
+                    record.outcome.clone(),
+                    record.detail.clone(),
+                ],
+            )?;
+        }
+    }
+    let mut comparison_ops =
+        File::create(root.join("comparison").join("comparison-operations.tsv"))?;
+    writeln!(
+        comparison_ops,
+        "step\toperation\ttarget\tnative_ok\tnative_outcome\tdirect_ok\tdirect_outcome\toutcome_equal"
+    )?;
+    let mut operation_mismatches = 0usize;
+    for (native_record, direct_record) in native_records.iter().zip(&direct_records) {
+        let outcome_equal =
+            native_record.ok == direct_record.ok && native_record.outcome == direct_record.outcome;
+        if !outcome_equal {
+            operation_mismatches += 1;
+        }
+        write_tsv_row(
+            &mut comparison_ops,
+            &[
+                native_record.step.clone(),
+                native_record.operation.clone(),
+                native_record.target.clone(),
+                native_record.ok.to_string(),
+                native_record.outcome.clone(),
+                direct_record.ok.to_string(),
+                direct_record.outcome.clone(),
+                outcome_equal.to_string(),
+            ],
+        )?;
+        checks.check(
+            &format!("compare.op.{}", native_record.step),
+            outcome_equal,
+            (
+                &native_record.ok,
+                &native_record.outcome,
+                &direct_record.ok,
+                &direct_record.outcome,
+                &native_record.detail,
+                &direct_record.detail,
+            ),
+        )?;
+    }
+
+    let mut metrics_file = File::create(root.join("comparison").join("comparison-metrics.tsv"))?;
+    writeln!(
+        metrics_file,
+        "step\tcategory\tmetric\tnative_value\tdirect_value\tequal"
+    )?;
+    let mut all_metrics = Vec::new();
+    for ((native_step, native_snapshot), (direct_step, direct_snapshot)) in
+        native_snapshots.iter().zip(&direct_snapshots)
+    {
+        if native_step != direct_step {
+            return Err(format!(
+                "snapshot step mismatch: native={native_step} direct={direct_step}"
+            )
+            .into());
+        }
+        compare_category(
+            native_step,
+            "recent",
+            &native_snapshot.recent,
+            &direct_snapshot.recent,
+            &mut all_metrics,
+        );
+        compare_category(
+            native_step,
+            "frequent",
+            &native_snapshot.frequent,
+            &direct_snapshot.frequent,
+            &mut all_metrics,
+        );
+        let native_links = links_signature(&native_snapshot.links);
+        let direct_links = links_signature(&direct_snapshot.links);
+        all_metrics.push((
+            native_step.clone(),
+            "links".to_string(),
+            ExperimentMetricDiff {
+                metric: "recent_links_manifest".to_string(),
+                native_value: native_links.clone(),
+                direct_value: direct_links.clone(),
+                equal: native_links == direct_links,
+            },
+        ));
+    }
+    for (step, category, diff) in &all_metrics {
+        write_tsv_row(
+            &mut metrics_file,
+            &[
+                step.clone(),
+                category.clone(),
+                diff.metric.clone(),
+                diff.native_value.clone(),
+                diff.direct_value.clone(),
+                diff.equal.to_string(),
+            ],
+        )?;
+    }
+
+    let mut summary: std::collections::BTreeMap<String, (usize, usize, String)> =
+        std::collections::BTreeMap::new();
+    for (step, category, diff) in &all_metrics {
+        let entry = summary
+            .entry(diff.metric.clone())
+            .or_insert_with(|| (0, 0, String::new()));
+        entry.1 += 1;
+        if diff.equal {
+            entry.0 += 1;
+        } else if entry.2.is_empty() {
+            entry.2 = format!("{step}/{category}");
+        }
+    }
+    let mut summary_file = File::create(root.join("comparison").join("comparison-summary.tsv"))?;
+    writeln!(
+        summary_file,
+        "metric\tequal_count\ttotal\tfirst_diff_step_category"
+    )?;
+    for (metric, (equal, total, first_diff)) in &summary {
+        write_tsv_row(
+            &mut summary_file,
+            &[
+                metric.clone(),
+                equal.to_string(),
+                total.to_string(),
+                first_diff.clone(),
+            ],
+        )?;
+    }
+    let summarize_metrics = |category: &str, names: &[&str]| {
+        let mut equal = 0usize;
+        let mut total = 0usize;
+        let mut diffs = Vec::new();
+        for (step, metric_category, diff) in &all_metrics {
+            if metric_category == category && names.contains(&diff.metric.as_str()) {
+                total += 1;
+                if diff.equal {
+                    equal += 1;
+                } else {
+                    diffs.push(format!("{step}/{}", diff.metric));
+                }
+            }
+        }
+        (equal, total, diffs)
+    };
+    checks.check(
+        "compare.operations_outcome_match",
+        operation_mismatches == 0,
+        operation_mismatches,
+    )?;
+    let frequent_entries = summarize_metrics(
+        "frequent",
+        &[
+            "raw_entry_fields",
+            "raw_entry_paths_order",
+            "raw_entry_ids",
+            "raw_entry_stream_names",
+            "numeric_stream_presence",
+        ],
+    );
+    checks.check(
+        "compare.frequent.entries_equal_all_steps",
+        frequent_entries.1 > 0 && frequent_entries.0 == frequent_entries.1,
+        &frequent_entries,
+    )?;
+    let frequent_header = summarize_metrics(
+        "frequent",
+        &[
+            "header.version",
+            "header.declared_entry_count",
+            "header.pinned_entry_count",
+            "header.header_counter_raw",
+            "header.last_entry_id",
+            "header.add_delete_action_count",
+            "header.diagnostics",
+        ],
+    );
+    checks.check(
+        "compare.frequent.header_equal_all_steps",
+        frequent_header.1 > 0 && frequent_header.0 == frequent_header.1,
+        &frequent_header,
+    )?;
+    let frequent_ui = summarize_metrics("frequent", &["dlm_ui", "qam_ui"]);
+    checks.check(
+        "compare.frequent.ui_equal_all_steps",
+        frequent_ui.1 > 0 && frequent_ui.0 == frequent_ui.1,
+        &frequent_ui,
+    )?;
+    let recent_remove_count_diffs: Vec<_> = all_metrics
+        .iter()
+        .filter(|(step, category, diff)| {
+            category == "recent"
+                && diff.metric == "raw_entry_count"
+                && (step.starts_with("09-") || step.starts_with("13-"))
+        })
+        .collect();
+    checks.check(
+        "compare.recent.remove_semantics_differ_as_expected",
+        recent_remove_count_diffs.len() == 2
+            && recent_remove_count_diffs
+                .iter()
+                .all(|(_, _, diff)| !diff.equal),
+        (
+            recent_remove_count_diffs.len(),
+            recent_remove_count_diffs
+                .iter()
+                .map(|(step, _, diff)| {
+                    format!(
+                        "{step}:native={}:direct={}",
+                        diff.native_value, diff.direct_value
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
+    )?;
+    checks.check(
+        "compare.observation.within_run_ui_consistency",
+        summary
+            .get("within_run_dlm_qam_ui_consistency")
+            .is_some_and(|(equal, total, _)| equal == total),
+        summary.get("within_run_dlm_qam_ui_consistency").cloned(),
+    )?;
+
+    restore_recent_from_baseline(baseline_recent)?;
+    let restored_recent = DestListManager::parse_file(DestListManager::recent_files_dest_path()?);
+    let restored_frequent =
+        DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?);
+    checks.check(
+        "compare.restore.final",
+        restored_recent.is_ok() && restored_frequent.is_ok(),
+        "restored baseline after comparison",
+    )?;
+    Ok(())
+}
+
+fn open_quick_access_view() -> TestResult<()> {
+    let explorer = PathBuf::from(env::var("WINDIR")?).join("explorer.exe");
+    Command::new(explorer)
+        .arg("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}")
+        .spawn()?;
+    std::thread::sleep(Duration::from_secs(3));
+    Ok(())
+}
+
+fn restart_explorer_with_quick_access_view() -> TestResult<()> {
+    stop_explorer_processes()?;
+    start_explorer_process()?;
+    open_quick_access_view()?;
+    std::thread::sleep(Duration::from_secs(2));
+    Ok(())
+}
+
+fn short_path_name(path: &str) -> String {
+    normalized(path)
+        .rsplit('\\')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn recent_entry_summary(target: &str) -> TestResult<Option<String>> {
+    let recent_path = DestListManager::recent_files_dest_path()?;
+    let parsed = DestListManager::parse_file(&recent_path)?;
+    let Some(entry) = parsed
+        .cfb_entries()
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(target))
+    else {
+        return Ok(None);
+    };
+    let stream = parsed.cfb_info().stream(entry.stream_name());
+    Ok(Some(format!(
+        "id={} stream={} count={} score={:08x} rank={} pin_status={} pin_order={:?} hide={:?} time={:?} checksum_valid={} sps_size={:?} stream_len={:?} stream_md5={:?}",
+        entry.entry_id(),
+        entry.stream_name(),
+        entry.count(),
+        entry.score().to_bits(),
+        entry.rank(),
+        entry.pin_status(),
+        entry.pin_order(),
+        entry.hide(),
+        entry.last_access_filetime(),
+        entry.checksum_valid(),
+        entry.sps_size(),
+        stream.map(|stream| stream.len()),
+        stream.map(|stream| format!("{:x}", md5::compute(stream.data()))),
+    )))
+}
+
+fn shell_has_path(category: QuickAccess, path: &str) -> TestResult<bool> {
+    Ok(shell::query(category)?
+        .iter()
+        .any(|item| normalized(item) == normalized(path)))
+}
+
+fn wait_for_shell_state(
+    category: QuickAccess,
+    path: &str,
+    expected: bool,
+    timeout: Duration,
+) -> TestResult<bool> {
+    let _ = wait_until(|| Ok(shell_has_path(category, path)? == expected), timeout)?;
+    shell_has_path(category, path)
+}
+
+#[test]
+#[ignore = "VM-only Recent remove/re-add visibility and Frequent parent-usage display regression"]
+fn visibility_verify_vm() -> TestResult {
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    let verify_dir = root.join("verify");
+    fs::create_dir_all(&verify_dir)?;
+    let baseline_recent = verify_dir.join("baseline-recent");
+    if baseline_recent.exists() {
+        fs::remove_dir_all(&baseline_recent)?;
+    }
+    let original_recent = root.join("original").join("Recent");
+    if !original_recent.exists() {
+        return Err(format!(
+            "missing guest baseline backup: {}",
+            original_recent.display()
+        )
+        .into());
+    }
+    copy_directory_contents(&original_recent, &baseline_recent)?;
+
+    let native = QuickAccessManager::builder()
+        .try_timeout(Duration::from_secs(60))?
+        .build();
+    let direct = DestListManager::with_timeout(Duration::from_secs(60))?;
+    let mut recent_report = File::create(verify_dir.join("recent-remove-readd.tsv"))?;
+    writeln!(
+        recent_report,
+        "manager\tstage\trecent_fields\tshell_visible\tshell_visible_after_delay\tui_visible\tlinks_count"
+    )?;
+
+    let recent_parent = root.join("targets").join("verify").join("recent");
+    fs::create_dir_all(&recent_parent)?;
+    let native_file = recent_parent.join("native-item.txt");
+    let direct_file = recent_parent.join("direct-item.txt");
+    fs::write(&native_file, b"verify recent native")?;
+    fs::write(&direct_file, b"verify recent direct")?;
+    let native_target = native_file.to_string_lossy().into_owned();
+    let direct_target = direct_file.to_string_lossy().into_owned();
+
+    // Native remove is a logical block. Re-adding the same path must not clear
+    // it. Shell enumeration and screenshots are taken after restarting Explorer
+    // so the visible UI is loaded from persisted state rather than waiting on a
+    // live view refresh.
+    restore_recent_from_baseline(&baseline_recent)?;
+    open_quick_access_view()?;
+    native.add_item(&native_file)?;
+    let native_added = wait_until(
+        || {
+            Ok(native
+                .recent_files()?
+                .iter()
+                .any(|item| normalized(item.path()) == normalized(&native_file)))
+        },
+        Duration::from_secs(10),
+    )?;
+    wait_backing_stable()?;
+    let added_fields = recent_entry_summary(&native_target)?;
+    let added_links = find_windows_recent_links_for_target(&native_target)?.len();
+    checks.check(
+        "verify.recent.native.added_visible",
+        native_added && added_fields.is_some() && added_links > 0,
+        (native_added, added_fields, added_links),
+    )?;
+
+    native.remove_item(&native_file)?;
+    let native_removed = wait_until(
+        || {
+            Ok(!native
+                .recent_files()?
+                .iter()
+                .any(|item| normalized(item.path()) == normalized(&native_file)))
+        },
+        Duration::from_secs(10),
+    )?;
+    wait_backing_stable()?;
+    restart_explorer_with_quick_access_view()?;
+    let shell_removed = wait_for_shell_state(
+        QuickAccess::RecentFiles,
+        &native_target,
+        false,
+        Duration::from_secs(5),
+    )?;
+    let removed_fields = recent_entry_summary(&native_target)?;
+    let removed_links = find_windows_recent_links_for_target(&native_target)?.len();
+    let removed_ui = direct
+        .ui_entries(QuickAccess::RecentFiles)?
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&native_file));
+    ui_capture(&root, "recent-native-removed")?;
+    write_tsv_row(
+        &mut recent_report,
+        &[
+            "native".to_string(),
+            "after-remove".to_string(),
+            removed_fields
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+            shell_removed.to_string(),
+            shell_removed.to_string(),
+            removed_ui.to_string(),
+            removed_links.to_string(),
+        ],
+    )?;
+    checks.check(
+        "verify.recent.native.remove_is_logical",
+        native_removed
+            && !shell_removed
+            && removed_fields.as_deref().is_some_and(|fields| {
+                fields.contains("count=0")
+                    && fields.contains("score=00000000")
+                    && fields.contains("hide=Some(1)")
+            })
+            && !removed_ui
+            && removed_links > 0,
+        (
+            removed_fields.clone(),
+            shell_removed,
+            removed_ui,
+            removed_links,
+        ),
+    )?;
+
+    native.add_item(&native_file)?;
+    let native_readd_visible = wait_until(
+        || {
+            Ok(native
+                .recent_files()?
+                .iter()
+                .any(|item| normalized(item.path()) == normalized(&native_file)))
+        },
+        Duration::from_secs(5),
+    )?;
+    wait_backing_stable()?;
+    restart_explorer_with_quick_access_view()?;
+    let shell_readded = wait_for_shell_state(
+        QuickAccess::RecentFiles,
+        &native_target,
+        true,
+        Duration::from_secs(3),
+    )?;
+    std::thread::sleep(Duration::from_secs(2));
+    let shell_readded_after_delay = wait_for_shell_state(
+        QuickAccess::RecentFiles,
+        &native_target,
+        true,
+        Duration::from_secs(3),
+    )?;
+    let readded_fields = recent_entry_summary(&native_target)?;
+    let readded_links = find_windows_recent_links_for_target(&native_target)?.len();
+    let readded_ui = direct
+        .ui_entries(QuickAccess::RecentFiles)?
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&native_file));
+    ui_capture(&root, "recent-native-readded")?;
+    write_tsv_row(
+        &mut recent_report,
+        &[
+            "native".to_string(),
+            "after-readd".to_string(),
+            readded_fields
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+            shell_readded.to_string(),
+            shell_readded_after_delay.to_string(),
+            readded_ui.to_string(),
+            readded_links.to_string(),
+        ],
+    )?;
+    checks.check(
+        "verify.recent.native.readd_keeps_parameters_and_hidden",
+        !native_readd_visible
+            && !shell_readded
+            && !shell_readded_after_delay
+            && !readded_ui
+            && readded_fields == removed_fields
+            && readded_links == removed_links,
+        (
+            removed_fields,
+            readded_fields,
+            native_readd_visible,
+            shell_readded,
+            shell_readded_after_delay,
+            readded_ui,
+            readded_links,
+        ),
+    )?;
+
+    // Direct remove is physical. Re-adding the same path creates a new entry id
+    // and stream, and the item is visible in Shell and UI again.
+    restore_recent_from_baseline(&baseline_recent)?;
+    open_quick_access_view()?;
+    direct.add_recent_file(&direct_file)?;
+    wait_backing_stable()?;
+    let direct_added_fields = recent_entry_summary(&direct_target)?;
+    let direct_added_links = find_windows_recent_links_for_target(&direct_target)?.len();
+    checks.check(
+        "verify.recent.direct.added",
+        direct_added_fields.is_some() && direct_added_links > 0,
+        (direct_added_fields.clone(), direct_added_links),
+    )?;
+
+    direct.remove_entry(&direct_file, QuickAccess::RecentFiles)?;
+    wait_backing_stable()?;
+    restart_explorer_with_quick_access_view()?;
+    let shell_direct_removed = wait_for_shell_state(
+        QuickAccess::RecentFiles,
+        &direct_target,
+        false,
+        Duration::from_secs(5),
+    )?;
+    let direct_removed_fields = recent_entry_summary(&direct_target)?;
+    let direct_removed_links = find_windows_recent_links_for_target(&direct_target)?.len();
+    ui_capture(&root, "recent-direct-removed")?;
+    write_tsv_row(
+        &mut recent_report,
+        &[
+            "direct".to_string(),
+            "after-remove".to_string(),
+            direct_removed_fields
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+            shell_direct_removed.to_string(),
+            shell_direct_removed.to_string(),
+            "false".to_string(),
+            direct_removed_links.to_string(),
+        ],
+    )?;
+    checks.check(
+        "verify.recent.direct.remove_is_physical",
+        direct_removed_fields.is_none() && !shell_direct_removed && direct_removed_links == 0,
+        (
+            direct_removed_fields,
+            shell_direct_removed,
+            direct_removed_links,
+        ),
+    )?;
+
+    direct.add_recent_file(&direct_file)?;
+    wait_backing_stable()?;
+    restart_explorer_with_quick_access_view()?;
+    let shell_direct_readded = wait_for_shell_state(
+        QuickAccess::RecentFiles,
+        &direct_target,
+        true,
+        Duration::from_secs(5),
+    )?;
+    let direct_readded_fields = recent_entry_summary(&direct_target)?;
+    let direct_readded_links = find_windows_recent_links_for_target(&direct_target)?.len();
+    let direct_readded_ui = direct
+        .ui_entries(QuickAccess::RecentFiles)?
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&direct_file));
+    ui_capture(&root, "recent-direct-readded")?;
+    write_tsv_row(
+        &mut recent_report,
+        &[
+            "direct".to_string(),
+            "after-readd".to_string(),
+            direct_readded_fields
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+            shell_direct_readded.to_string(),
+            shell_direct_readded.to_string(),
+            direct_readded_ui.to_string(),
+            direct_readded_links.to_string(),
+        ],
+    )?;
+    checks.check(
+        "verify.recent.direct.readd_is_new_visible_entry",
+        direct_readded_fields.is_some()
+            && shell_direct_readded
+            && direct_readded_ui
+            && direct_readded_links > 0
+            && direct_readded_fields != direct_added_fields,
+        (
+            direct_added_fields,
+            direct_readded_fields,
+            shell_direct_readded,
+            direct_readded_ui,
+            direct_readded_links,
+        ),
+    )?;
+
+    // Parent-folder usage from both paths on one baseline Frequent table. After
+    // both entries exist their ranks must differ only by insertion order, and
+    // the visible Shell/DLM orders must agree with the normalized rank order.
+    restore_recent_from_baseline(&baseline_recent)?;
+    open_quick_access_view()?;
+    let baseline_frequent =
+        DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
+    let baseline_unpinned = baseline_frequent
+        .cfb_entries()
+        .iter()
+        .filter(|entry| !entry.is_pinned())
+        .count();
+    let baseline_pinned = baseline_frequent
+        .cfb_entries()
+        .iter()
+        .filter(|entry| entry.is_pinned())
+        .count();
+    let display_dir = root.join("targets").join("verify").join("display");
+    let native_parent = display_dir.join("native-display-parent");
+    let direct_parent = display_dir.join("direct-display-parent");
+    fs::create_dir_all(&native_parent)?;
+    fs::create_dir_all(&direct_parent)?;
+    let native_display_file = native_parent.join("file.txt");
+    let direct_display_file = direct_parent.join("file.txt");
+    fs::write(&native_display_file, b"display native")?;
+    fs::write(&direct_display_file, b"display direct")?;
+    let native_parent_string = native_parent.to_string_lossy().into_owned();
+    let direct_parent_string = direct_parent.to_string_lossy().into_owned();
+
+    native.add_item(&native_display_file)?;
+    let native_parent_created = wait_until(
+        || {
+            Ok(direct
+                .entries(QuickAccess::FrequentFolders)?
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&native_parent_string)))
+        },
+        Duration::from_secs(10),
+    )?;
+    checks.require(
+        "verify.frequent.native_parent_created",
+        native_parent_created,
+        &native_parent,
+    )?;
+    wait_backing_stable()?;
+    let native_parent_entry = direct
+        .entries(QuickAccess::FrequentFolders)?
+        .into_iter()
+        .find(|entry| normalized(entry.path()) == normalized(&native_parent_string))
+        .ok_or("missing native display parent")?;
+    let native_parent_rank = native_parent_entry.rank();
+    let action_before_direct =
+        DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?
+            .dest_list()
+            .add_delete_action_count();
+
+    direct.add_recent_file(&direct_display_file)?;
+    wait_backing_stable()?;
+    let frequent_parsed =
+        DestListManager::parse_file(DestListManager::frequent_folders_dest_path()?)?;
+    let direct_parent_entry = frequent_parsed
+        .cfb_entries()
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&direct_parent_string))
+        .ok_or("missing direct display parent")?;
+    let direct_parent_rank = direct_parent_entry.rank();
+    let action_after_direct = frequent_parsed.dest_list().add_delete_action_count();
+    let mut pinned_ranks: Vec<i32> = frequent_parsed
+        .cfb_entries()
+        .iter()
+        .filter(|entry| entry.is_pinned())
+        .map(|entry| entry.rank())
+        .collect();
+    pinned_ranks.sort_unstable();
+    let expected_pinned_ranks: Vec<i32> = (0..baseline_pinned)
+        .map(|offset| i32::try_from(baseline_unpinned + 2 + offset).unwrap_or(i32::MAX))
+        .collect();
+    checks.check(
+        "verify.frequent.parent_usage_rank_and_action_match_native",
+        native_parent_rank == i32::try_from(baseline_unpinned).unwrap_or(i32::MAX)
+            && direct_parent_rank == i32::try_from(baseline_unpinned + 1).unwrap_or(i32::MAX)
+            && action_after_direct == action_before_direct + 2
+            && pinned_ranks == expected_pinned_ranks,
+        (
+            native_parent_rank,
+            direct_parent_rank,
+            action_before_direct,
+            action_after_direct,
+            pinned_ranks,
+            expected_pinned_ranks,
+        ),
+    )?;
+
+    for parent in [&native_parent, &direct_parent] {
+        direct.update_item(
+            parent.as_path(),
+            QuickAccess::FrequentFolders,
+            DestListItemUpdate::new()
+                .with_access_count(3)
+                .with_score(3.0),
+        )?;
+    }
+    wait_backing_stable()?;
+    restart_explorer_with_quick_access_view()?;
+    let shell_native_visible = wait_for_shell_state(
+        QuickAccess::FrequentFolders,
+        &native_parent_string,
+        true,
+        Duration::from_secs(15),
+    )?;
+    let shell_direct_visible = wait_for_shell_state(
+        QuickAccess::FrequentFolders,
+        &direct_parent_string,
+        true,
+        Duration::from_secs(15),
+    )?;
+    std::thread::sleep(Duration::from_secs(2));
+    let shell_frequent = shell::query(QuickAccess::FrequentFolders)?;
+    let dlm_ui = direct.ui_entries(QuickAccess::FrequentFolders)?;
+    let qam_items = native.frequent_folders()?;
+    let mut expected_baseline_unpinned: Vec<_> = baseline_frequent
+        .cfb_entries()
+        .iter()
+        .filter(|entry| !entry.is_pinned() && entry.score() > 0.0)
+        .collect();
+    expected_baseline_unpinned.sort_by_key(|entry| entry.rank() as u32);
+    let mut expected_unpinned: Vec<String> = expected_baseline_unpinned
+        .iter()
+        .map(|entry| short_path_name(entry.path()))
+        .collect();
+    expected_unpinned.push("native-display-parent".to_string());
+    expected_unpinned.push("direct-display-parent".to_string());
+    let visible_unpinned: Vec<String> = shell_frequent
+        .iter()
+        .map(|path| short_path_name(path))
+        .filter(|name| expected_unpinned.contains(name))
+        .collect();
+    let dlm_visible_unpinned: Vec<String> = dlm_ui
+        .iter()
+        .map(|entry| short_path_name(entry.path()))
+        .filter(|name| expected_unpinned.contains(name))
+        .collect();
+    let qam_order: Vec<String> = qam_items
+        .iter()
+        .map(|item| short_path_name(&item.path().to_string_lossy()))
+        .filter(|name| expected_unpinned.contains(name))
+        .collect();
+    let mut display_report = File::create(verify_dir.join("frequent-display-order.tsv"))?;
+    writeln!(
+        display_report,
+        "source\torder\tnative_parent_rank\tdirect_parent_rank"
+    )?;
+    for (source, order) in [
+        ("shell", &visible_unpinned),
+        ("dlm_ui", &dlm_visible_unpinned),
+        ("qam_ui", &qam_order),
+    ] {
+        write_tsv_row(
+            &mut display_report,
+            &[
+                source.to_string(),
+                order.join("|"),
+                native_parent_rank.to_string(),
+                direct_parent_rank.to_string(),
+            ],
+        )?;
+    }
+    checks.check(
+        "verify.frequent.visible_order",
+        shell_native_visible
+            && shell_direct_visible
+            && visible_unpinned == expected_unpinned
+            && dlm_visible_unpinned == expected_unpinned
+            && qam_order == expected_unpinned,
+        (
+            &visible_unpinned,
+            &dlm_visible_unpinned,
+            &qam_order,
+            &expected_unpinned,
+        ),
+    )?;
+    ui_capture(&root, "frequent-visible")?;
+    checks.check("suite.completed", true, "visibility verification complete")?;
+    if checks.failures != 0 {
+        return Err(format!("{} / {} checks failed", checks.failures, checks.count).into());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "VM-only existing folder usage coalescing and display parity regression"]
+fn existing_usage_display_vm() -> TestResult {
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    let verify_dir = root.join("verify");
+    fs::create_dir_all(&verify_dir)?;
+    let baseline_recent = verify_dir.join("baseline-recent");
+    if baseline_recent.exists() {
+        fs::remove_dir_all(&baseline_recent)?;
+    }
+    copy_directory_contents(&root.join("original").join("Recent"), &baseline_recent)?;
+    let native = QuickAccessManager::builder()
+        .try_timeout(Duration::from_secs(60))?
+        .build();
+    let direct = DestListManager::with_timeout(Duration::from_secs(60))?;
+    restore_recent_from_baseline(&baseline_recent)?;
+    open_quick_access_view()?;
+    wait_backing_stable()?;
+
+    let targets = verify_dir.join("targets");
+    let native_parent = targets.join("existing-native-parent");
+    let direct_parent = targets.join("existing-direct-parent");
+    fs::create_dir_all(&native_parent)?;
+    fs::create_dir_all(&direct_parent)?;
+    let native_first = native_parent.join("first.txt");
+    let native_second = native_parent.join("second.txt");
+    let direct_first = direct_parent.join("first.txt");
+    let direct_second = direct_parent.join("second.txt");
+    fs::write(&native_first, b"native first")?;
+    fs::write(&native_second, b"native second")?;
+    fs::write(&direct_first, b"direct first")?;
+    fs::write(&direct_second, b"direct second")?;
+    let native_parent_string = native_parent.to_string_lossy().into_owned();
+    let direct_parent_string = direct_parent.to_string_lossy().into_owned();
+
+    native.add_item(&native_first)?;
+    wait_until(
+        || {
+            Ok(direct
+                .entries(QuickAccess::FrequentFolders)?
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&native_parent_string)))
+        },
+        Duration::from_secs(10),
+    )?;
+    wait_backing_stable()?;
+    direct.add_recent_file(&direct_first)?;
+    wait_until(
+        || {
+            Ok(direct
+                .entries(QuickAccess::FrequentFolders)?
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&direct_parent_string)))
+        },
+        Duration::from_secs(10),
+    )?;
+    wait_backing_stable()?;
+    for parent in [&native_parent, &direct_parent] {
+        direct.update_item(
+            parent.as_path(),
+            QuickAccess::FrequentFolders,
+            DestListItemUpdate::new()
+                .with_access_count(2)
+                .with_score(2.0),
+        )?;
+    }
+    wait_backing_stable()?;
+    std::thread::sleep(Duration::from_secs(32));
+    native.add_item(&native_second)?;
+    let native_updated = wait_until(
+        || {
+            Ok(direct
+                .entries(QuickAccess::FrequentFolders)?
+                .iter()
+                .find(|entry| normalized(entry.path()) == normalized(&native_parent_string))
+                .is_some_and(|entry| entry.count() == 3 && entry.score() == 3.0))
+        },
+        Duration::from_secs(5),
+    )?;
+    wait_backing_stable()?;
+    direct.add_recent_file(&direct_second)?;
+    wait_backing_stable()?;
+    let entries = direct.entries(QuickAccess::FrequentFolders)?;
+    let native_entry = entries
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&native_parent_string));
+    let direct_entry = entries
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&direct_parent_string));
+    let native_summary = native_entry
+        .map(|entry| format!("count={} score={}", entry.count(), entry.score()))
+        .unwrap_or_else(|| "<missing>".to_string());
+    let direct_summary = direct_entry
+        .map(|entry| format!("count={} score={}", entry.count(), entry.score()))
+        .unwrap_or_else(|| "<missing>".to_string());
+    let direct_updated =
+        direct_entry.is_some_and(|entry| entry.count() == 3 && entry.score() == 3.0);
+    let raw_order = entries
+        .iter()
+        .map(|entry| short_path_name(entry.path()))
+        .collect::<Vec<_>>()
+        .join("|");
+    let ui = direct.ui_entries(QuickAccess::FrequentFolders)?;
+    let ui_native = ui
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&native_parent));
+    let ui_direct = ui
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&direct_parent));
+    restart_explorer_with_quick_access_view()?;
+    let shell_native = wait_for_shell_state(
+        QuickAccess::FrequentFolders,
+        &native_parent_string,
+        true,
+        Duration::from_secs(5),
+    )?;
+    let shell_direct = shell_has_path(QuickAccess::FrequentFolders, &direct_parent_string)?;
+    let report = format!(
+        "native_summary={native_summary}\ndirect_summary={direct_summary}\nraw_order={raw_order}\nui_native={ui_native}\nui_direct={ui_direct}\nshell_native={shell_native}\nshell_direct={shell_direct}\n"
+    );
+    fs::write(verify_dir.join("existing-usage-display.txt"), &report)?;
+    checks.check(
+        "existing_usage.update_and_display_parity",
+        native_updated && direct_updated && ui_native && ui_direct && shell_native && shell_direct,
+        (
+            &native_summary,
+            &direct_summary,
+            &raw_order,
+            ui_native,
+            ui_direct,
+            shell_native,
+            shell_direct,
+        ),
+    )?;
+    restore_recent_from_baseline(&baseline_recent)?;
+    checks.check("suite.completed", true, report)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "VM-only QuickAccessManager vs DestListManager self-test and replication experiment"]
+fn manager_comparison_vm() -> TestResult {
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    let baseline_recent = root.join("comparison").join("baseline-recent");
+    if baseline_recent.exists() {
+        fs::remove_dir_all(&baseline_recent)?;
+    }
+    let original_recent = root.join("original").join("Recent");
+    if !original_recent.exists() {
+        return Err(format!(
+            "missing guest baseline backup: {}",
+            original_recent.display()
+        )
+        .into());
+    }
+    copy_directory_contents(&original_recent, &baseline_recent)?;
+
+    run_destlist_manager_self_test(&mut checks, &root, &baseline_recent)?;
+    checks.check(
+        "dlm.self_test.completed",
+        true,
+        "DestListManager self checks complete",
+    )?;
+    run_manager_comparison(&mut checks, &root, &baseline_recent)?;
+    checks.check(
+        "suite.completed",
+        true,
+        "DestListManager self-test and manager comparison complete",
+    )?;
+    if checks.failures != 0 {
+        return Err(format!("{} / {} checks failed", checks.failures, checks.count).into());
     }
     Ok(())
 }

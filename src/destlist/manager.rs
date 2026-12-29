@@ -233,8 +233,20 @@ impl DestListManager {
     /// Adds a Recent file at the front of the Recent Files DestList.
     ///
     /// Also records parent-folder usage in Frequent Folders, coalescing visits
-    /// within one minute as observed for `SHAddToRecentDocs`. The two files cannot be
-    /// committed atomically; a failure in the second commit leaves Recent added.
+    /// within 30 seconds as observed for `SHAddToRecentDocs`. Existing parent
+    /// entries are moved to the front of the raw stream and ranks are rewritten
+    /// with Explorer's `ExplorerSwapBuffer` layout (the first four unpinned
+    /// entries by unsigned rank, then remaining entries by descending score);
+    /// missing parent entries are inserted after existing unpinned entries with
+    /// pinned entries in descending score order, and the Frequent action counter
+    /// advances by two. The two files cannot be committed atomically; a failure
+    /// in the second commit leaves Recent added.
+    ///
+    /// Unlike the Shell-backed
+    /// [`QuickAccessManager::add_item`](crate::QuickAccessManager::add_item),
+    /// this direct writer rejects a path that already has a raw DestList entry
+    /// with [`WincentError::AlreadyExists`] and never revives a blocked
+    /// tombstone left by Shell removal.
     ///
     /// # Errors
     ///
@@ -291,6 +303,13 @@ impl DestListManager {
     }
 
     /// Physically removes matching entries and streams, then deletes Recent links.
+    ///
+    /// This is deliberately different from the Shell-backed logical block used
+    /// by [`QuickAccessManager::remove_item`](crate::QuickAccessManager::remove_item)
+    /// for Recent Files on observed Windows 10 builds: the entry and numeric
+    /// stream are deleted here, while Shell removal keeps a hidden tombstone
+    /// entry, stream, and shortcut. Re-adding a directly removed path creates a
+    /// new entry id and stream and is immediately visible.
     ///
     /// # Errors
     ///

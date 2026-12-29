@@ -40,6 +40,18 @@
   Folders.
 
 ### Changed
+- Direct parent-folder usage now matches the observed Windows 10 v4
+  `SHAddToRecentDocs` layout: visits coalesce within 30 seconds, an existing
+  parent entry is moved to the front of the raw stream and ranks are rewritten
+  with Explorer's `ExplorerSwapBuffer` layout (up to four unpinned entries by
+  unsigned rank, then remaining entries by descending score), a new entry is
+  placed after existing unpinned entries, unpinned ranks are normalized with
+  legacy negative ranks last, pinned ranks are renumbered after them by
+  descending score, and the action counter advances by two.
+- Documented that Shell-backed Recent Files removal is a logical block whose
+  entry, numeric stream, and shortcut remain and whose re-add does not restore
+  visibility, while `DestListManager::remove_entry` performs a physical removal
+  whose re-add creates a new visible entry.
 - Quick Access queries now read the DestList directly instead of going through
   the Shell mutation backend; a missing backing file is treated as an empty
   category.

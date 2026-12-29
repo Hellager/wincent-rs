@@ -97,9 +97,9 @@ prerequisite aborts its dependent phases and records `suite.completed=false`;
 unavailable Recent tracking is **not silently skipped or counted as a pass**.
 Mutation timeouts are not retried. A guest watchdog terminates the run before
 restoration; the host snapshot is the final protection from delayed Shell work.
-The first three Recent files are added 66 seconds apart to create a native,
-visible unpinned parent folder. Rapid repeated visits coalesce into one usage
-point, so adding all 25 files immediately is insufficient for this fixture.
+The first three Recent files are added more than 30 seconds apart to create a
+native, visible unpinned parent folder. Rapid repeated visits coalesce into one
+usage point, so adding all 25 files immediately is insufficient for this fixture.
 These two waits prepare test data; they are not performance measurements.
 Allow several minutes for a complete run, including snapshot creation and rollback.
 Before the acceptance suite, the guest lists the library test binary, excludes

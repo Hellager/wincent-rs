@@ -392,6 +392,13 @@ impl QuickAccessManager {
     /// entries and Recent entries outside the result window may be updated
     /// through the Shell instead of returning [`WincentError::AlreadyExists`].
     ///
+    /// On observed Windows 10 builds, removing a Recent file through the Shell
+    /// leaves a blocked/tombstoned DestList entry (`reserved_78=1`, zero
+    /// count/score) and its numeric stream and Recent shortcut. Re-adding the
+    /// same path can return `Ok(())` without clearing that block, so the item
+    /// remains hidden from the Quick Access UI. Use a different path or clear
+    /// Recent history if a visible entry is required.
+    ///
     /// # Errors
     ///
     /// Returns [`WincentError::InvalidPath`] when `path` is empty, not
@@ -441,6 +448,14 @@ impl QuickAccessManager {
     /// A missing target path returns [`WincentError::InvalidPath`] even when a
     /// stale persisted entry exists; use a queried [`QuickAccessItem`] to
     /// remove stale entries.
+    ///
+    /// Recent Files removal uses Explorer's `remove` verb, which on observed
+    /// Windows 10 builds performs a logical block rather than deleting the
+    /// DestList entry: the entry, numeric stream, and Recent shortcut remain,
+    /// with `reserved_78=1` and zero count/score. Frequent Folders removal uses
+    /// the path's current pin state to choose the Shell verb. This differs from
+    /// the physical removal performed by
+    /// [`crate::destlist::DestListManager::remove_entry`].
     ///
     /// # Errors
     ///
