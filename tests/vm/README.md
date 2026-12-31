@@ -50,6 +50,7 @@ a snapshot-capable VM.
 | `smoke` | Construction, visibility read/write, read-only item queries, DestList reads, input errors | Fast sanity check |
 | `api` | Add/remove/item removal, repeated removal errors, scoped clear | Manager API acceptance |
 | `full` | Full QuickAccessManager suite, 25 Recent fixtures, locks, clear, Shell oracle | Release acceptance |
+| `parity` | Win10 v4 native vs direct writes, Shell visibility, existing parent usage | DestList write and parser regressions |
 | `bench` | `add_item` and `get_item` latency benchmarks | Separate benchmark runs |
 | `experiment` | Refresh synchronization experiment | Separate experiment runs |
 
@@ -74,6 +75,7 @@ Common commands from the repository root:
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite smoke -Profile win10-22h2
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite api -Profile win10-22h2
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite parity -Profile win10-22h2 -IncludeDestListUnitTests
 
 # Both benchmarks in one run, with per-benchmark evidence subdirectories.
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark all -Profile win10-22h2
@@ -86,7 +88,30 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite experiment -Profile win10-22h2 `
     -PhaseSleepMs 3000
 ```
 
-DestList specialty modes remain available on `full`:
+### Native vs direct writes (`parity`)
+
+Run the `parity` command above after changing `add.rs`, `update.rs`, `remove.rs`
+or `parser.rs` under `src/destlist/`. Use a snapshot-capable Win10 v4 profile with
+direct writes and native Recent tracking. Unit tests run once; add
+`-IncludeDestListUnitTests` to include DestList unit tests. The following cases
+then run serially, each restoring Recent from the same guest backup:
+
+| Case | Coverage | Reports in the evidence directory |
+| --- | --- | --- |
+| `manager_comparison_vm` | Direct self-checks, 15 operations per manager, headers, entries, streams, ordering and visibility | `comparison-operations.tsv`, `comparison-summary.tsv`, `comparison-metrics.tsv` |
+| `visibility_verify_vm` | Recent remove/re-add and parent display order, checked against Shell after restarting Explorer | `recent-remove-readd.tsv`, `frequent-display-order.tsv`, five `ui-*.png` screenshots |
+| `existing_usage_display_vm` | Counts, scores and display after revisiting existing parents beyond the coalescing window | `existing-usage-display.txt` |
+
+Native removal leaves a hidden record; direct removal deletes the entry and
+numeric stream. The suite checks the expected differences on re-add. Differences
+in timestamps and file bytes in `comparison-summary.tsv` are observations.
+See `host-result.json` for rollback and the final verdict, `result.json` for
+`cases`, and `checks.tsv` for individual checks prefixed with the case name.
+`evidence.zip` contains the original case checks under `parity/` and the CFBs
+under `comparison/snapshots/`. A failed or incomplete case stops the run.
+The host requires all three cases, five screenshots and six reports.
+
+`edit_boundaries_vm` and the other specialty modes remain separate on `full`:
 
 ```powershell
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
@@ -107,7 +132,7 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 
 | Parameter | Meaning |
 | --- | --- |
-| `-Suite` | `smoke`, `api`, `full`, `bench`, or `experiment` |
+| `-Suite` | `smoke`, `api`, `full`, `parity`, `bench`, or `experiment` |
 | `-Profile` | Profile name under `tests/vm/profiles` |
 | `-Platform` | Optional `win10`/`win11` override |
 | `-EvidenceDir` | New evidence directory; defaults under `WINCENT_EVIDENCE_ROOT` |
@@ -117,7 +142,7 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 | `-GetIterations` / `-GetWarmup` | get_item benchmark sample counts |
 | `-PhaseSleepMs` | Refresh experiment dwell time |
 | `-TimeoutSeconds` | Suite completion timeout |
-| `-IncludeDestListUnitTests` | Run DestList unit tests on `full` |
+| `-IncludeDestListUnitTests` | Include DestList unit tests on `full` or `parity` |
 | `-AddEntries`, `-RemoveItemsStress`, `-EmptyItemsStress` | DestList specialty modes on `full` |
 | `-EditBoundaries` | DestListEditSession preview/discard/commit, occupied backing file share modes, stale/concurrent sessions, and temp-file cleanup boundary experiment on `full` |
 | `-P0Boundaries` | Win10 v4 regression checks for equal shortcut names, path preflight, two-file progress, clear errors, overlapping removal and re-add, and missing/empty/corrupt backing files. Exclusive with other specialty modes on `full`. |

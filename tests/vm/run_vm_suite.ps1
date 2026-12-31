@@ -5,7 +5,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('smoke', 'api', 'full', 'bench', 'experiment')][string]$Suite = 'full',
+    [ValidateSet('smoke', 'api', 'full', 'parity', 'bench', 'experiment')][string]$Suite = 'full',
     [string]$Profile = '',
     [string]$EvidenceDir = '',
     [string]$EnvFile = '',
@@ -40,7 +40,10 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Import-Module (Join-Path $PSScriptRoot 'VmHarness.psm1') -Force -DisableNameChecking
 
-if ($Suite -ne 'full' -and ($IncludeDestListUnitTests -or $EmptyItemsStress -or
+if ($IncludeDestListUnitTests -and $Suite -notin @('full', 'parity')) {
+    throw '-IncludeDestListUnitTests requires -Suite full or parity'
+}
+if ($Suite -ne 'full' -and ($EmptyItemsStress -or
     $ClearStress -or $RemoveItemsStress -or $AddEntries -or $EditBoundaries -or
     $P0Boundaries)) {
     throw 'DestList specialty switches require -Suite full'
@@ -52,14 +55,6 @@ if (@($EmptyItemsStress, $ClearStress, $RemoveItemsStress, $AddEntries, $EditBou
 if ($Suite -ne 'bench' -and $Benchmark -ne 'all') {
     throw '-Benchmark requires -Suite bench'
 }
-if ($Suite -eq 'bench' -and ($IncludeDestListUnitTests -or $EmptyItemsStress -or
-    $ClearStress -or $RemoveItemsStress -or $AddEntries -or $EditBoundaries -or
-    $P0Boundaries)) {
-    throw 'DestList specialty switches cannot be combined with -Suite bench'
-}
-if ($Suite -eq 'experiment' -and $Benchmark -ne 'all') {
-    throw '-Benchmark is not valid with -Suite experiment'
-}
 $overrides = @{}
 if ($Vmx) { $overrides['WINCENT_VM_VMX'] = $Vmx }
 if ($Vmrun) { $overrides['WINCENT_VM_VMRUN'] = $Vmrun }
@@ -70,7 +65,11 @@ if ($Platform) { $overrides['WINCENT_VM_PLATFORM'] = $Platform }
 
 $Vm = Initialize-WincentVmHarness -RepoRoot $RepoRoot -Suite $Suite -EnvFile $EnvFile `
     -ProfileName $Profile -Overrides $overrides
-if (($ClearStress -or $EmptyItemsStress -or $RemoveItemsStress -or $AddEntries -or
+if ($Suite -eq 'parity' -and ($Vm.Profile.expected_destlist -ne 'v4' -or
+    -not $Vm.Profile.recent_tracking)) {
+    throw 'Parity requires a Windows 10 v4 profile with native Recent tracking'
+}
+if (($Suite -eq 'parity' -or $ClearStress -or $EmptyItemsStress -or $RemoveItemsStress -or $AddEntries -or
     $EditBoundaries -or $P0Boundaries) -and $Vm.Profile.direct_write -ne 'supported') {
     throw "DestList specialty modes require a profile with supported direct writes"
 }
@@ -109,7 +108,7 @@ function Read-EvidenceJson([string]$Path) {
 
 function Invoke-QamSuite {
     param(
-        [ValidateSet('smoke', 'api', 'full')][string]$SuiteName,
+        [ValidateSet('smoke', 'api', 'full', 'parity')][string]$SuiteName,
         [switch]$IncludeDestList,
         [switch]$StressEmpty,
         [switch]$StressClear,
@@ -153,6 +152,8 @@ function Invoke-QamSuite {
         p0_boundaries = [bool]$P0Boundary
         source_commit = $commit
         suite = $SuiteName
+        min_build = $Vm.Profile.min_build
+        max_build = $Vm.Profile.max_build
     }
     $configPath = Join-Path $Vm.EvidenceDir 'config.json'
     $config | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding UTF8
@@ -166,26 +167,35 @@ function Invoke-QamSuite {
 
     $deadline = (Get-Date).AddSeconds($Timeout)
     $captured = $false
-    $uiCaptured = @{}
+    $uiStages = @()
+    if ($DirectAdd) {
+        $uiStages = @('recent', 'frequent', 'pinned')
+    } elseif ($SuiteName -eq 'parity') {
+        $uiStages = @('recent-native-removed', 'recent-native-readded',
+            'recent-direct-removed', 'recent-direct-readded', 'frequent-visible')
+    }
+    $nextStage = 0
     while (-not (Test-WincentGuestPath "$guestRoot\finished.txt")) {
-        foreach ($failurePath in $failures) {
-            if (Test-WincentGuestPath $failurePath) {
-                throw "guest reported failure: $failurePath"
+        # Parity failures still need the guest's finally block to produce
+        # restoration evidence and the archive with the failing case's reports.
+        if ($SuiteName -ne 'parity') {
+            foreach ($failurePath in $failures) {
+                if (Test-WincentGuestPath $failurePath) {
+                    throw "guest reported failure: $failurePath"
+                }
             }
         }
-        if ($DirectAdd) {
-            foreach ($stage in @('recent', 'frequent', 'pinned')) {
-                if ($uiCaptured.ContainsKey($stage) -or
-                    -not (Test-WincentGuestPath "$guestRoot\ui-$stage.ready")) {
-                    continue
-                }
+        if ($nextStage -lt $uiStages.Count) {
+            $stage = $uiStages[$nextStage]
+            if (Test-WincentGuestPath "$guestRoot\ui-$stage.ready") {
                 $screenshot = Join-Path $Vm.EvidenceDir "ui-$stage.png"
                 Capture-WincentGuestScreen $screenshot
                 if (-not (Test-Path -LiteralPath $screenshot -PathType Leaf)) {
                     throw "UI screenshot was not captured for $stage"
                 }
                 Copy-WincentToGuest $commitPath "$guestRoot\ui-$stage.captured"
-                $uiCaptured[$stage] = $true
+                $nextStage++
+                Write-WincentLog "captured UI stage $stage"
             }
         }
         if (-not $captured -and (Test-WincentGuestPath "$guestRoot\backup-ready.txt")) {
@@ -206,6 +216,38 @@ function Invoke-QamSuite {
     $result = Read-EvidenceJson (Join-Path $Vm.EvidenceDir 'result.json')
     $final = Read-EvidenceJson (Join-Path $Vm.EvidenceDir 'final-state.json')
     $environment = Read-EvidenceJson (Join-Path $Vm.EvidenceDir 'environment.json')
+    if ($SuiteName -eq 'parity') {
+        if (-not $result.unit_passed) {
+            throw "Parity prerequisites failed; inspect $($Vm.EvidenceDir)\unit-tests.log and FAILURE.txt"
+        }
+        $reports = @('comparison/comparison-summary.tsv', 'comparison/comparison-operations.tsv',
+            'comparison/comparison-metrics.tsv', 'verify/recent-remove-readd.tsv',
+            'verify/frequent-display-order.tsv', 'verify/existing-usage-display.txt')
+        $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $Vm.EvidenceDir 'evidence.zip'))
+        try {
+            foreach ($entry in $archive.Entries) {
+                $name = $entry.FullName.Replace('\', '/')
+                if ($name -cin $reports -and $entry.Length -gt 0) {
+                    $path = Join-Path $Vm.EvidenceDir $entry.Name
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path)
+                }
+            }
+        } finally { $archive.Dispose() }
+        foreach ($case in $result.cases) {
+            Write-WincentLog "$($case.name): $($case.checks) checks, passed=$($case.passed)"
+        }
+        $expected = 'manager_comparison_vm,visibility_verify_vm,existing_usage_display_vm'
+        if ($result.suite -ne 'parity' -or ($result.cases.name -join ',') -cne $expected -or
+            @($result.cases | Where-Object { -not $_.passed }).Count -or
+            $nextStage -ne $uiStages.Count) {
+            throw "Incomplete or failed parity run; inspect $($Vm.EvidenceDir)\result.json and test.log"
+        }
+        foreach ($report in $reports) {
+            if (-not (Test-Path -LiteralPath (Join-Path $Vm.EvidenceDir (Split-Path $report -Leaf)))) {
+                throw "Missing parity evidence: $report"
+            }
+        }
+    }
     if ($result.run_id -ne $Vm.RunId -or $final.run_id -ne $Vm.RunId -or
         $environment.exe_sha256 -ne $exe.Hash -or
         $environment.unit_exe_sha256 -ne $exe.Hash -or
@@ -473,6 +515,10 @@ try {
         }
         'api' {
             Invoke-QamSuite -SuiteName 'api' -Timeout 1200
+        }
+        'parity' {
+            Invoke-QamSuite -SuiteName 'parity' -IncludeDestList:$IncludeDestListUnitTests `
+                -Timeout $(if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } else { 1800 })
         }
         'full' {
             Invoke-QamSuite -SuiteName 'full' -IncludeDestList:$IncludeDestListUnitTests `

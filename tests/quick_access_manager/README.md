@@ -28,7 +28,11 @@ must permit VMware guest operations and restarting that user's Explorer.
    pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2
    ```
 
-   The unified runner provides `-Suite smoke`, `-Suite api` and `-Suite full`.
+   The unified runner provides `-Suite smoke`, `-Suite api`, `-Suite full`
+   and [Win10 v4 `-Suite parity`](../vm/README.md). Parity runs
+   `manager_comparison_vm`, `visibility_verify_vm` and `existing_usage_display_vm`
+   in sequence, with one result per case in `result.json`. Use `full` for
+   `-EditBoundaries`.
    `-Profile win11-22h2` or `-Profile win11-24h2` selects a Windows 11 guest.
    `-EvidenceDir <new-directory>` selects the local evidence directory.
    Encrypted VMs can provide `WINCENT_VM_PASSWORD` or `-VmPassword`.

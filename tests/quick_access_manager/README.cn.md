@@ -17,9 +17,19 @@ Explorer，请只用专用 VM，不要在真实工作桌面手动执行 ignored 
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2
 ```
 
-统一 runner 提供 `-Suite smoke`、`-Suite api` 和 `-Suite full`。
+统一 runner 提供 `-Suite smoke`、`-Suite api`、`-Suite full` 和 `-Suite parity`。
 `-Profile win11-22h2` 或 `-Profile win11-24h2` 选择 Windows 11 guest。
 历史入口 `run_quick_access_manager_vm.ps1` 仍保留为兼容包装。
+
+修改 DestList 写入或解析逻辑后，运行 [Win10 v4 对比套件](../vm/README.cn.md)：
+
+```powershell
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite parity -Profile win10-22h2 -IncludeDestListUnitTests
+```
+
+套件依次运行 `manager_comparison_vm`、`visibility_verify_vm` 和
+`existing_usage_display_vm`。通过 `result.json` 的 `cases` 查看各阶段结果；
+`-EditBoundaries` 仍是独立的 `full` 专项。
 
 `DestListManager` 三种 direct add 的专项（该旧模式仍以 Win10 v4 为基线；
 Win11 v6 请使用 `tests/v6_destlist/` 的专用套件）：

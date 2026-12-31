@@ -114,7 +114,12 @@ cargo test
 
 # 真实 Windows / Explorer 测试只通过受保护的 VM runner 执行
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite smoke
+
+# 修改 DestList 写入或解析逻辑后，对比 Win10 原生操作和直接写入
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite parity -Profile win10-22h2 -IncludeDestListUnitTests
 ```
+
+对比用例、预期差异和证据文件见 [VM 测试说明](tests/vm/README.cn.md)。
 
 ## 免责声明
 

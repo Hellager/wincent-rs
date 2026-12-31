@@ -45,6 +45,7 @@ build 26200.9168 通过 42 项 v6 专项，可用于 direct v6 写入；需要�
 | `smoke` | 构造、可见性读写、只读 item 查询、DestList 读取、输入错误 | 快速健康检查 |
 | `api` | 添加/删除、item 删除、重复删除错误、分类清空 | manager API 验收 |
 | `full` | 完整 QuickAccessManager 套件、25 个 Recent fixture、锁、清空、Shell oracle | 发布验收 |
+| `parity` | Win10 v4 原生操作与直接写入对比、独立 Shell 可见性、父目录重访 | DestList 写入或解析变更后的回归 |
 | `bench` | `add_item` / `get_item` 延迟基准 | 独立 benchmark |
 | `experiment` | 刷新同步实验 | 独立 experiment |
 
@@ -67,6 +68,7 @@ guest 会备份并恢复整个 Recent 树，并用独立 Shell oracle 验证直�
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite smoke -Profile win10-22h2
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite api -Profile win10-22h2
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite parity -Profile win10-22h2 -IncludeDestListUnitTests
 
 # 一次运行两个 benchmark，证据分别放在 add/ 和 get/ 子目录
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite bench -Benchmark all -Profile win10-22h2
@@ -79,7 +81,27 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite experiment -Profile win10-22h2 `
     -PhaseSleepMs 3000
 ```
 
-DestList 专项模式仍通过 `full` 运行：
+### 原生与直接写入对比（`parity`）
+
+修改 `src/destlist/` 下的 `add.rs`、`update.rs`、`remove.rs` 或 `parser.rs` 后，
+在项目根目录执行上面的 `parity` 命令。需要支持快照、直接写入和原生 Recent 跟踪的
+Win10 v4 profile。`-IncludeDestListUnitTests` 可选；单元测试只跑一次，随后按顺序
+运行以下三个用例。每个用例都从本轮 guest 备份恢复 Recent 基线。
+
+| 用例 | 验证内容 | 证据目录中的报告 |
+| --- | --- | --- |
+| `manager_comparison_vm` | DLM 自检、Native/Direct 各 15 步、条目及流、表头、排序和可见性 | `comparison-operations.tsv`、`comparison-summary.tsv`、`comparison-metrics.tsv` |
+| `visibility_verify_vm` | Recent 移除与重加、父目录显示顺序、重启 Explorer 后独立 Shell 枚举 | `recent-remove-readd.tsv`、`frequent-display-order.tsv`、五张 `ui-*.png` |
+| `existing_usage_display_vm` | 超过访问合并窗口后，已有父目录的计数、分值和显示结果 | `existing-usage-display.txt` |
+
+原生移除保留隐藏记录，直接移除删除记录及数字流；重加后的差异有专门断言。
+`comparison-summary.tsv` 也记录时间戳、文件字节等观察项，差异数不等于失败数。
+先看 `host-result.json` 的整机回滚与最终状态，再看 `result.json` 的 `cases`，
+按用例名前缀在 `checks.tsv` 定位失败。`evidence.zip` 内有 `parity/` 下各用例的
+原始检查表及 `comparison/snapshots/` 的 CFB。任一用例失败或缺少完成标记即停止；
+宿主还要求三份用例结果、五次截图和六份报告齐全。
+
+`edit_boundaries_vm` 等写入边界专项继续通过 `full` 独立运行，不与 `parity` 混用：
 
 ```powershell
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
@@ -100,7 +122,7 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 
 | 参数 | 含义 |
 | --- | --- |
-| `-Suite` | `smoke`、`api`、`full`、`bench` 或 `experiment` |
+| `-Suite` | `smoke`、`api`、`full`、`parity`、`bench` 或 `experiment` |
 | `-Profile` | `tests/vm/profiles` 下的 profile 名称 |
 | `-Platform` | 可选 `win10` / `win11` 覆盖 |
 | `-EvidenceDir` | 新建证据目录；默认位于 `WINCENT_EVIDENCE_ROOT` |
@@ -110,7 +132,7 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 | `-GetIterations` / `-GetWarmup` | get_item benchmark 采样数 |
 | `-PhaseSleepMs` | refresh experiment 每阶段停留时间 |
 | `-TimeoutSeconds` | 套件完成超时 |
-| `-IncludeDestListUnitTests` | `full` 时运行 DestList 单元测试 |
+| `-IncludeDestListUnitTests` | `full` 或 `parity` 时同时运行 DestList 单元测试 |
 | `-AddEntries`、`-RemoveItemsStress`、`-EmptyItemsStress` | `full` 的 DestList 专项模式 |
 | `-EditBoundaries` | `full` 的 `DestListEditSession` preview/discard/commit、原 CFB 占用共享模式、stale/并发 session 与临时文件清理边界试验 |
 | `-P0Boundaries` | `full` 的 Win10 v4 写入回归（同名链接、路径预检、双表提交进度、清空分阶段错误、写锁交错、缺失/空/损坏容器）；与其他专项模式互斥 |

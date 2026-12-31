@@ -3385,7 +3385,12 @@ fn stop_explorer_processes() -> TestResult<()> {
 
 fn start_explorer_process() -> TestResult<()> {
     let explorer = PathBuf::from(env::var("WINDIR")?).join("explorer.exe");
-    Command::new(explorer).spawn()?;
+    // Explorer outlives this test. Do not let it keep the runner's log open.
+    Command::new(explorer)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if explorer_process_count()? > 0
@@ -3889,12 +3894,17 @@ fn wait_past_folder_usage_coalesce(target: &Path) -> TestResult<()> {
         return Err(format!("missing comparison parent usage: {}", parent.display()).into());
     };
     const WAIT_TICKS: u64 = 31 * 10_000_000;
+    let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         let elapsed = current_filetime().saturating_sub(last_access);
         if elapsed >= WAIT_TICKS {
             return Ok(());
         }
-        let remaining = Duration::from_nanos((WAIT_TICKS - elapsed) / 10);
+        if Instant::now() >= deadline {
+            return Err(format!("parent visit timestamp did not age: {}", parent.display()).into());
+        }
+        // FILETIME ticks are 100 ns. Bound the wait even if the wall clock moves back.
+        let remaining = Duration::from_nanos((WAIT_TICKS - elapsed) * 100);
         std::thread::sleep(remaining.min(Duration::from_millis(500)));
     }
 }
@@ -5021,6 +5031,70 @@ fn compare_category(
     );
 }
 
+fn check_recent_transitions(
+    checks: &mut Checks,
+    snapshots: &ComparisonSnapshots,
+    targets: &ComparisonTargets,
+    native: bool,
+) -> TestResult {
+    let manager = if native { "native" } else { "direct" };
+    for (index, path) in [(9, &targets.alpha_two), (13, &targets.beta_four)] {
+        // Snapshot zero is the baseline. Each removal is followed by a re-add.
+        let target = normalized(path);
+        let before = &snapshots[index - 1].1.recent;
+        let original = before
+            .entries
+            .iter()
+            .find(|entry| entry.normalized_path == target)
+            .ok_or_else(|| format!("{manager}: missing entry before removal: {target}"))?;
+        for (step, snapshot) in &snapshots[index..=index + 1] {
+            let recent = &snapshot.recent;
+            let entry = recent.entries.iter().find(|e| e.normalized_path == target);
+            let visible = recent
+                .dlm_ui
+                .iter()
+                .any(|item| item.normalized_path == target);
+            let old_stream = recent
+                .streams
+                .iter()
+                .any(|s| s.name == original.stream_name);
+            let ok = if native {
+                !visible
+                    && old_stream
+                    && entry.is_some_and(|e| {
+                        e.entry_id == original.entry_id
+                            && e.stream_name == original.stream_name
+                            && e.count == 0
+                            && e.score_bits == 0
+                            && e.hide == Some(1)
+                            && e.stream_present
+                            && e.checksum_valid
+                    })
+            } else if step.contains("-remove-") {
+                !visible && !old_stream && entry.is_none()
+            } else {
+                visible
+                    && !old_stream
+                    && entry.is_some_and(|e| {
+                        e.entry_id != original.entry_id
+                            && e.stream_name != original.stream_name
+                            && e.count == 1
+                            && e.score_bits == 1.0_f32.to_bits()
+                            && e.hide == Some(0)
+                            && e.stream_present
+                            && e.checksum_valid
+                    })
+            };
+            checks.check(
+                &format!("compare.recent.{manager}.{step}"),
+                ok,
+                (original.entry_id, entry, visible, old_stream),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn run_manager_comparison(
     checks: &mut Checks,
     root: &Path,
@@ -5041,10 +5115,11 @@ fn run_manager_comparison(
         root, "direct", false, &native, &direct, &targets, &mut files,
     )?;
 
-    checks.check(
+    checks.require(
         "compare.sequence_completed",
         native_records.len() == targets.actions().len()
             && direct_records.len() == targets.actions().len()
+            && native_snapshots.len() == native_records.len() + 1
             && native_snapshots.len() == direct_snapshots.len(),
         (
             native_records.len(),
@@ -5101,9 +5176,11 @@ fn run_manager_comparison(
                 outcome_equal.to_string(),
             ],
         )?;
+        let duplicate = native_record.step.contains("-duplicate-");
+        let expected = if duplicate { "AlreadyExists" } else { "Ok" };
         checks.check(
             &format!("compare.op.{}", native_record.step),
-            outcome_equal,
+            outcome_equal && native_record.ok != duplicate && native_record.outcome == expected,
             (
                 &native_record.ok,
                 &native_record.outcome,
@@ -5259,6 +5336,28 @@ fn run_manager_comparison(
         frequent_ui.1 > 0 && frequent_ui.0 == frequent_ui.1,
         &frequent_ui,
     )?;
+    // Before the first logical vs physical removal, only timestamps and
+    // serialization details are allowed to differ in the Recent model.
+    let early_diffs: Vec<_> = all_metrics
+        .iter()
+        .filter(|(step, category, diff)| {
+            category == "recent"
+                && step.as_str() < "09-"
+                && !diff.equal
+                && !matches!(
+                    diff.metric.as_str(),
+                    "file_bytes" | "stream_contents" | "raw_entry_timestamps"
+                )
+        })
+        .map(|(step, _, diff)| (step, &diff.metric))
+        .collect();
+    checks.check(
+        "compare.recent.before_remove",
+        early_diffs.is_empty(),
+        early_diffs,
+    )?;
+    check_recent_transitions(checks, &native_snapshots, &targets, true)?;
+    check_recent_transitions(checks, &direct_snapshots, &targets, false)?;
     let recent_remove_count_diffs: Vec<_> = all_metrics
         .iter()
         .filter(|(step, category, diff)| {
@@ -5310,6 +5409,9 @@ fn open_quick_access_view() -> TestResult<()> {
     let explorer = PathBuf::from(env::var("WINDIR")?).join("explorer.exe");
     Command::new(explorer)
         .arg("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()?;
     std::thread::sleep(Duration::from_secs(3));
     Ok(())
@@ -5869,7 +5971,7 @@ fn existing_usage_display_vm() -> TestResult {
     open_quick_access_view()?;
     wait_backing_stable()?;
 
-    let targets = verify_dir.join("targets");
+    let targets = root.join("targets").join("existing-usage");
     let native_parent = targets.join("existing-native-parent");
     let direct_parent = targets.join("existing-direct-parent");
     fs::create_dir_all(&native_parent)?;
@@ -5986,6 +6088,9 @@ fn existing_usage_display_vm() -> TestResult {
     )?;
     restore_recent_from_baseline(&baseline_recent)?;
     checks.check("suite.completed", true, report)?;
+    if checks.failures != 0 {
+        return Err(format!("{} / {} checks failed", checks.failures, checks.count).into());
+    }
     Ok(())
 }
 

@@ -111,6 +111,10 @@ try {
     $os = Get-CimInstance Win32_OperatingSystem
     $platform = if ([int]$os.BuildNumber -ge 22000) { 'win11' } else { 'win10' }
     if ($platform -ne $config.platform) { throw "Platform mismatch: $platform != $($config.platform)" }
+    if ($config.suite -eq 'parity' -and ($platform -ne 'win10' -or
+        [int]$os.BuildNumber -lt $config.min_build -or [int]$os.BuildNumber -gt $config.max_build)) {
+        throw "Unexpected parity guest build: $($os.BuildNumber)"
+    }
     $exeHash = (Get-FileHash -LiteralPath $Exe).Hash
     if ($exeHash -ne $config.exe_sha256) { throw 'Uploaded executable hash mismatch' }
     $unitHash = (Get-FileHash -LiteralPath $UnitExe).Hash
@@ -182,7 +186,7 @@ try {
         -PassThru -WindowStyle Hidden
     $testTimeoutMs = if ($config.remove_items_stress -or $config.clear_stress) {
         3600000
-    } else { 900000 }
+    } elseif ($config.suite -eq 'parity') { 1500000 } else { 900000 }
     if (-not $process.WaitForExit($testTimeoutMs)) {
         throw "Test executable exceeded $($testTimeoutMs / 1000) seconds"
     }
@@ -253,20 +257,28 @@ try {
                 })
         }
         $completed = @($checks | Where-Object { $_.id -eq 'suite.completed' -and $_.ok }).Count -eq 1
+        $cases = @()
+        if ($config.suite -eq 'parity' -and (Test-Path -LiteralPath "$Root\parity-cases.json")) {
+            $cases = @(Get-Content -LiteralPath "$Root\parity-cases.json" -Raw | ConvertFrom-Json |
+                ForEach-Object { $_ })
+        }
+        $failedChecks = @($checks | Where-Object { -not $_.ok }).Count
         $unitChecks = 0
         if (Test-Path -LiteralPath "$Root\unit-tests-count.txt") {
             $unitChecks = [int](Get-Content -LiteralPath "$Root\unit-tests-count.txt" -Raw)
         }
         Write-Json ([ordered]@{
             run_id = $config.run_id
+            suite = $config.suite
+            cases = $cases
             platform = $config.platform
             exit_code = $exitCode
             completed = $completed
             checks = $checks.Count
-            failures = @($checks | Where-Object { -not $_.ok }).Count
+            failures = $failedChecks
             unit_checks = $unitChecks
             unit_passed = $unitChecks -gt 0
-            passed = $completed -and $unitChecks -gt 0 -and $exitCode -eq 0 -and
+            passed = $completed -and $failedChecks -eq 0 -and $unitChecks -gt 0 -and $exitCode -eq 0 -and
                 $null -eq $failure -and $restored
             check_results = $checks
         }) 'result.json'

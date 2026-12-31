@@ -115,7 +115,12 @@ cargo test
 
 # Run real Windows/Explorer tests only through the guarded VM runner.
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite smoke
+
+# Compare native and direct writes after changing DestList writers or parsing.
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite parity -Profile win10-22h2 -IncludeDestListUnitTests
 ```
+
+See the [VM test guide](tests/vm/README.md) for cases, expected differences and evidence.
 
 ## Disclaimer
 

@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1. Invoked only by the guarded VM guest runner.
 param(
     [Parameter(Mandatory = $true)][string]$Root,
-    [ValidateSet('smoke', 'api', 'full')][string]$Suite = 'full',
+    [ValidateSet('smoke', 'api', 'full', 'parity')][string]$Suite = 'full',
     [switch]$IncludeDestListUnitTests,
     [switch]$EmptyItemsStress,
     [switch]$ClearStress,
@@ -18,6 +18,56 @@ $UnitLog = Join-Path $Root 'unit-tests.log'
 $UnitList = Join-Path $Root 'unit-tests-list.txt'
 $UnitCount = Join-Path $Root 'unit-tests-count.txt'
 $SuiteLog = Join-Path $Root 'test.log'
+
+function Invoke-ParityCases {
+    # Each Rust case creates checks.tsv from scratch and restores the same
+    # original Recent backup before exercising its own targets.
+    $names = @('manager_comparison_vm', 'visibility_verify_vm', 'existing_usage_display_vm')
+    $caseDir = Join-Path $Root 'parity'
+    New-Item -ItemType Directory -Path $caseDir -ErrorAction Stop | Out-Null
+    $reports = @()
+    $merged = @()
+    $checksPath = Join-Path $Root 'checks.tsv'
+    try {
+        foreach ($name in $names) {
+            $case = "quick_access_manager_diagnostics::$name"
+            if (-not $ignoredNames.ContainsKey($case)) { throw "Missing VM test: $case" }
+            [IO.File]::AppendAllText($SuiteLog, "=== $case ===`r`n")
+            $caseLog = Join-Path $caseDir "$name.log"
+            $command = "`"$SuiteExe`" --ignored --exact $case --nocapture > `"$caseLog`" 2>&1"
+            & cmd.exe /d /c $command
+            $code = $LASTEXITCODE
+            $output = Get-Content -LiteralPath $caseLog -Raw -Encoding UTF8
+            [IO.File]::AppendAllText($SuiteLog, "$output`r`n")
+            $rows = @()
+            if (Test-Path -LiteralPath $checksPath) {
+                $saved = Join-Path $caseDir "$name.tsv"
+                Move-Item -LiteralPath $checksPath -Destination $saved
+                $rows = @(Import-Csv -LiteralPath $saved -Delimiter "`t" -Encoding UTF8)
+            }
+            $done = @($rows | Where-Object { $_.id -eq 'suite.completed' -and $_.ok -eq 'true' })
+            $failed = @($rows | Where-Object { $_.ok -ne 'true' })
+            $passed = $code -eq 0 -and $done.Count -eq 1 -and $rows.Count -gt 1 -and $failed.Count -eq 0
+            $reports += [pscustomobject]@{
+                name = $name
+                exit_code = $code
+                checks = $rows.Count
+                failures = $failed.Count
+                completed = $done.Count -eq 1
+                passed = $passed
+            }
+            foreach ($row in $rows) {
+                $row.id = "$name.$($row.id)"
+                $merged += $row
+            }
+            if (-not $passed) { throw "Parity case failed or incomplete: $case (exit=$code)" }
+        }
+        $merged += [pscustomobject]@{ id = 'suite.completed'; ok = 'true'; detail = 'parity' }
+    } finally {
+        ConvertTo-Json -InputObject $reports | Set-Content "$Root\parity-cases.json" -Encoding UTF8
+        $merged | Export-Csv -LiteralPath $checksPath -Delimiter "`t" -Encoding UTF8 -NoTypeInformation
+    }
+}
 
 try {
     $listed = @(& $UnitExe '--list' 2>&1)
@@ -44,7 +94,9 @@ try {
 
     $passed = 0
     foreach ($test in $tests) {
-        "=== $test ===" | Add-Content -LiteralPath $UnitLog -Encoding UTF8
+        # PS 5.1 Add-Content tries to read the stream to detect its encoding
+        # and can fail when another process is collecting the log.
+        [IO.File]::AppendAllText($UnitLog, "=== $test ===`r`n")
         $command = "`"$UnitExe`" `"$test`" --exact --test-threads=1 --nocapture >> `"$UnitLog`" 2>&1"
         & cmd.exe /d /c $command
         if ($LASTEXITCODE -ne 0) { throw "Library test failed: $test" }
@@ -52,6 +104,10 @@ try {
     }
     Set-Content -LiteralPath $UnitCount -Value $passed -Encoding ASCII
 
+    if ($Suite -eq 'parity') {
+        Invoke-ParityCases
+        exit 0
+    }
     $case = if ($P0Boundaries) {
         'quick_access_manager_diagnostics::p0_boundaries_vm'
     } elseif ($EditBoundaries) {
@@ -75,6 +131,7 @@ try {
     & cmd.exe /d /c $command
     exit $LASTEXITCODE
 } catch {
-    $_ | Out-String | Add-Content -LiteralPath $UnitLog -Encoding UTF8
+    $log = if (Test-Path -LiteralPath $UnitCount) { $SuiteLog } else { $UnitLog }
+    [IO.File]::AppendAllText($log, ($_ | Out-String))
     exit 1
 }
