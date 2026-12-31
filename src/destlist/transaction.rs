@@ -3,7 +3,7 @@
 //! Direct DestList edits must coordinate with other Wincent processes and
 //! avoid overwriting an Explorer or external write that landed after a session
 //! opened. [`DirectWriteGuard`] holds a process-wide mutex plus a named Windows
-//! mutex derived from the canonical backing-file path, then cleans up stale
+//! mutex derived from the canonical backing-file directory, then cleans up stale
 //! temporary replacement files left by inactive writers.
 //!
 //! [`BackingFileSnapshot`] records file identity (volume serial plus file
@@ -113,8 +113,12 @@ impl DirectWriteGuard {
         let process_guard = DIRECT_DEST_LIST_LOCK.lock().map_err(|_| {
             WincentError::SystemError("direct DestList write lock was poisoned".to_string())
         })?;
-        let canonical_path = fs::canonicalize(path).map_err(WincentError::Io)?;
-        let mutex_name = mutex_name(&canonical_path);
+        let canonical_path = fs::canonicalize(path).map_err(|e| backing_open_error(path, e))?;
+        // Both categories share standalone Recent shortcuts. Serialize their
+        // replacements and shortcut effects across processes using one directory.
+        let mutex_name = mutex_name(canonical_path.parent().ok_or_else(|| {
+            WincentError::InvalidArgument("DestList has no backing directory".to_string())
+        })?);
         let wide_name: Vec<u16> = mutex_name.encode_utf16().chain(Some(0)).collect();
 
         // SAFETY: The name is a valid null-terminated UTF-16 buffer and remains alive for the
@@ -460,7 +464,7 @@ impl Drop for DirectWriteGuard {
     }
 }
 
-/// Derives the local named-mutex name from the normalized canonical path.
+/// Derives the local named-mutex name from the canonical backing directory.
 fn mutex_name(path: &Path) -> String {
     let normalized = path.as_os_str().to_string_lossy().to_lowercase();
     format!(
@@ -469,13 +473,21 @@ fn mutex_name(path: &Path) -> String {
     )
 }
 
+fn backing_open_error(path: &Path, error: std::io::Error) -> WincentError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        WincentError::DestListMissingBackingFile(path.to_path_buf())
+    } else {
+        WincentError::Io(error)
+    }
+}
+
 /// Reads file identity, bytes, and MD5 hash while keeping the file open.
 fn capture_snapshot(path: &Path) -> WincentResult<(BackingFileSnapshot, File)> {
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
         .open(path)
-        .map_err(WincentError::Io)?;
+        .map_err(|e| backing_open_error(path, e))?;
     let identity = file_identity(&file)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(WincentError::Io)?;
@@ -517,12 +529,14 @@ mod tests {
     const CHILD_ACQUIRED_ENV: &str = "WINCENT_DESTLIST_MUTEX_TEST_ACQUIRED";
 
     #[test]
-    fn named_mutex_serializes_another_process() -> WincentResult<()> {
+    fn named_mutex_serializes_another_category_in_another_process() -> WincentResult<()> {
         let temp_dir = tempfile::tempdir().map_err(WincentError::Io)?;
         let path = temp_dir.path().join("backing.bin");
+        let sibling = temp_dir.path().join("other-category.bin");
         let ready = temp_dir.path().join("child-ready");
         let acquired = temp_dir.path().join("child-acquired");
         fs::write(&path, b"stable").map_err(WincentError::Io)?;
+        fs::write(&sibling, b"stable").map_err(WincentError::Io)?;
         let guard = DirectWriteGuard::acquire(&path)?;
 
         let mut child = Command::new(std::env::current_exe().map_err(WincentError::Io)?)
@@ -531,7 +545,7 @@ mod tests {
                 "destlist::transaction::tests::named_mutex_child",
                 "--nocapture",
             ])
-            .env(CHILD_PATH_ENV, &path)
+            .env(CHILD_PATH_ENV, &sibling)
             .env(CHILD_READY_ENV, &ready)
             .env(CHILD_ACQUIRED_ENV, &acquired)
             .stdout(Stdio::null())

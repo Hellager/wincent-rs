@@ -19,6 +19,7 @@
 //!   [`WincentError::PartialClear`], [`WincentError::PostClearLinkCleanup`],
 //!   and [`WincentError::PostClearRefresh`].
 //! - `DestList` errors: [`WincentError::DestListParse`],
+//!   [`WincentError::DestListMissingBackingFile`],
 //!   [`WincentError::DestListConcurrentModification`],
 //!   [`WincentError::DestListPostCommit`], and
 //!   [`WincentError::DestListUnsupportedVersion`].
@@ -51,6 +52,47 @@
 use crate::{QuickAccess, QuickAccessLockTarget};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+/// Progress of one category in a direct DestList operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DestListWriteState {
+    /// No backing-file replacement completed for this category.
+    #[default]
+    NotCommitted,
+    /// The staged image was installed or already current, but verification or
+    /// shortcut effects failed.
+    ///
+    /// Another process may subsequently change the file. Inspect state before retrying.
+    Committed,
+    /// The category operation, including its shortcut effects, completed.
+    ///
+    /// This also includes an operation that required no persisted change.
+    Complete,
+}
+
+/// Per-category progress when a direct operation fails after committing data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DestListWriteProgress {
+    /// Progress of the Recent Files operation.
+    pub recent_files: DestListWriteState,
+    /// Progress of the Frequent Folders operation.
+    pub frequent_folders: DestListWriteState,
+}
+
+impl DestListWriteProgress {
+    pub(crate) fn committed(category: QuickAccess) -> Self {
+        let mut progress = Self::default();
+        match category {
+            QuickAccess::RecentFiles => progress.recent_files = DestListWriteState::Committed,
+            QuickAccess::FrequentFolders => {
+                progress.frequent_folders = DestListWriteState::Committed;
+            }
+            QuickAccess::All => unreachable!("a direct commit targets one category"),
+        }
+        progress
+    }
+}
 
 /// Structured details for [`WincentError::InvalidPath`].
 ///
@@ -227,16 +269,16 @@ pub enum WincentError {
     /// A multi-category clear did not complete.
     ///
     /// Both flags can be `false` when neither Shell clear succeeded. A flag is
-    /// also `true` when its Shell clear succeeded but matching shortcut cleanup
+    /// also `true` when its Shell or direct clear succeeded but shortcut cleanup
     /// failed; inspect `source` before assuming the category is fully clean.
     #[error(
         "Quick Access clear incomplete (recent_files_cleared: {recent_files_cleared}, frequent_folders_cleared: {frequent_folders_cleared}): {source}"
     )]
     #[non_exhaustive]
     PartialClear {
-        /// Whether the Recent Files Shell clear succeeded.
+        /// Whether the Recent Files Shell clear or direct CFB clear committed.
         recent_files_cleared: bool,
-        /// Whether the Frequent Folders Shell clear succeeded (pins are retained).
+        /// Whether the Frequent Folders Shell clear or direct CFB clear committed.
         frequent_folders_cleared: bool,
         /// The underlying error that prevented the full clear from completing.
         #[source]
@@ -300,12 +342,22 @@ pub enum WincentError {
     #[error("DestList backing file changed during direct mutation: {0}")]
     DestListConcurrentModification(PathBuf),
 
-    /// `DestList` bytes were committed, but a required side effect failed.
+    /// A direct edit requires an existing backing file.
     ///
-    /// The backing file remains committed even when this error is returned.
+    /// Queries treat this state as empty. Direct edits do not create the file
+    /// or ask Explorer to initialize it; existing empty CFBs remain editable.
+    #[error("DestList backing file is missing: {0}")]
+    DestListMissingBackingFile(PathBuf),
+
+    /// A direct write reached its commit point, but a subsequent step failed.
+    ///
+    /// No automatic rollback is attempted. Inspect `progress` and check the
+    /// live state before repeating a mutation.
     #[error("DestList commit succeeded but post-commit step `{step}` failed: {source}")]
     #[non_exhaustive]
     DestListPostCommit {
+        /// Structured progress of both categories. Inspect this before retrying.
+        progress: DestListWriteProgress,
         /// Post-commit step that failed.
         ///
         /// This is a diagnostic label. Do not rely on its exact value for
@@ -334,6 +386,35 @@ impl From<windows::core::Error> for WincentError {
 }
 
 impl WincentError {
+    pub(crate) fn destlist_post_commit(
+        category: QuickAccess,
+        step: &'static str,
+        source: Self,
+    ) -> Self {
+        Self::DestListPostCommit {
+            progress: DestListWriteProgress::committed(category),
+            step,
+            source: Box::new(source),
+        }
+    }
+
+    pub(crate) fn after_recent_commit(mut self) -> Self {
+        match &mut self {
+            Self::DestListPostCommit { progress, .. } => {
+                progress.recent_files = DestListWriteState::Complete;
+                self
+            }
+            _ => Self::DestListPostCommit {
+                progress: DestListWriteProgress {
+                    recent_files: DestListWriteState::Complete,
+                    frequent_folders: DestListWriteState::NotCommitted,
+                },
+                step: "record_parent_folder_usage",
+                source: Box::new(self),
+            },
+        }
+    }
+
     pub(crate) fn operation_context(
         context: impl Into<String>,
         source: impl Into<WincentError>,
@@ -386,6 +467,33 @@ mod tests {
     use super::*;
     use crate::WincentResult;
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn dual_write_reports_replacement_failure_and_post_commit_failure() {
+        let source = WincentError::Io(Error::from(ErrorKind::PermissionDenied));
+        let error = source.after_recent_commit();
+        assert!(matches!(
+            error,
+            WincentError::DestListPostCommit { progress, source, .. }
+                if progress.recent_files == DestListWriteState::Complete
+                    && progress.frequent_folders == DestListWriteState::NotCommitted
+                    && matches!(*source, WincentError::Io(_))
+        ));
+
+        let error = WincentError::destlist_post_commit(
+            QuickAccess::FrequentFolders,
+            "validate_live_destlist",
+            WincentError::DestListParse("changed externally".to_string()),
+        )
+        .after_recent_commit();
+        assert!(matches!(
+            error,
+            WincentError::DestListPostCommit { progress, step, .. }
+                if progress.recent_files == DestListWriteState::Complete
+                    && progress.frequent_folders == DestListWriteState::Committed
+                    && step == "validate_live_destlist"
+        ));
+    }
 
     fn assert_error<T: std::error::Error>() {}
 

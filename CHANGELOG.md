@@ -32,6 +32,9 @@
 
 ### Added
 
+- `WincentError::DestListPostCommit` exposes `DestListWriteProgress` with
+  separate Recent and Frequent states. Direct edits of missing backing files
+  return `DestListMissingBackingFile`; queries still treat them as empty.
 - `QuickAccessItem` with `path()`, `index()`, `is_pinned()`, and
   `remove(self)`; `QuickAccessManager::recent_files()` and
   `frequent_folders()` return category-specific item snapshots.
@@ -40,6 +43,12 @@
   Folders.
 
 ### Changed
+- Direct additions resolve relative paths and reject roots and files directly
+  under roots before replacement. Shortcut serialization now precedes commit.
+- Direct writers coordinate both categories through verification and shortcut
+  changes. A file and its parent with the same stem get distinct shortcuts.
+- Direct `All` clears report committed categories in `PartialClear` even if
+  shortcut cleanup fails.
 - Direct parent-folder usage now matches the observed Windows 10 v4
   `SHAddToRecentDocs` layout: visits coalesce within 30 seconds, an existing
   parent entry is moved to the front of the raw stream and ranks are rewritten

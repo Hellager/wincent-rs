@@ -7,7 +7,8 @@ param(
     [switch]$ClearStress,
     [switch]$RemoveItemsStress,
     [switch]$AddEntries,
-    [switch]$EditBoundaries
+    [switch]$EditBoundaries,
+    [switch]$P0Boundaries
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,7 +52,9 @@ try {
     }
     Set-Content -LiteralPath $UnitCount -Value $passed -Encoding ASCII
 
-    $case = if ($EditBoundaries) {
+    $case = if ($P0Boundaries) {
+        'quick_access_manager_diagnostics::p0_boundaries_vm'
+    } elseif ($EditBoundaries) {
         'quick_access_manager_diagnostics::edit_boundaries_vm'
     } elseif ($AddEntries) {
         'quick_access_manager_diagnostics::add_entries_vm'

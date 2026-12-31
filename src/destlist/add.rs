@@ -28,9 +28,8 @@
 //! Uninitialized files choose the platform default version: v6 on Windows 11
 //! build 22000 and later, v4 otherwise. V6 rewrites create the observed
 //! four-byte zero `DestListPropertyStore` stream when it is absent. Recent
-//! `.lnk` creation/deletion happens after commit through
-//! [`create_recent_links`] and the Recent-link cleanup helpers, not during
-//! byte staging.
+//! `.lnk` data is serialized in memory by [`prepare_recent_links`] before
+//! replacement. The committing thread applies link effects under the write guard.
 
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -41,7 +40,7 @@ use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, IPersistStream, IStream, STREAM_SEEK_SET,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistStream, IStream, STREAM_SEEK_SET,
 };
 use windows::Win32::System::Variant::VT_BOOL;
 use windows::Win32::UI::Shell::{IShellLinkDataList, IShellLinkW, SHChangeNotify, ShellLink};
@@ -54,7 +53,7 @@ use crate::destlist::parser::{
     dest_list_entry_checksum, parse_bytes_with_kind,
 };
 use crate::error::WincentError;
-use crate::platform::path::PathComparisonCache;
+use crate::platform::path::{PathComparisonCache, path_to_absolute_shell_string};
 use crate::platform::windows::get_windows_recent_folder;
 use crate::recent_links::resolve_lnk_target;
 use crate::shell::thread::run_on_sta_thread;
@@ -381,46 +380,100 @@ fn should_record_folder_usage(last_visit: Option<u64>, now: u64) -> bool {
 /// Recent Files additions also ensure a link to the parent directory, matching
 /// Explorer's paired frequent-folder record. Frequent Folders additions create
 /// a directory link; pinned entries skip link creation during commit.
+#[cfg(test)]
 pub(crate) fn create_recent_links(
     target_path: &str,
     kind: DestListKind,
     timeout: std::time::Duration,
 ) -> WincentResult<()> {
+    prepare_recent_links(target_path, kind, timeout)?.write()
+}
+
+/// Serialized shortcuts prepared before replacing a backing file.
+pub(super) struct RecentLinkPlan {
+    folder: PathBuf,
+    links: Vec<(String, String, Vec<u8>)>,
+}
+
+impl RecentLinkPlan {
+    /// Writes links under the caller's direct-write guard.
+    pub(super) fn write(self) -> WincentResult<()> {
+        for (stem, target, bytes) in self.links {
+            // Resolve names after each write, so equal stems receive (2), (3), etc.
+            let path = choose_link_path(&self.folder, &stem, &target)?;
+            std::fs::write(path, bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates and serializes all link effects without changing live shortcuts.
+///
+/// A timed-out STA worker can finish serialization later, but cannot write or
+/// overwrite a link after the committing caller releases its guard.
+pub(super) fn prepare_recent_links(
+    target_path: &str,
+    kind: DestListKind,
+    timeout: std::time::Duration,
+) -> WincentResult<RecentLinkPlan> {
+    let target_path = prepare_add_path(Path::new(target_path), kind)?;
+    let target_path = target_path.as_str();
     let target = Path::new(target_path);
-    let recent_folder = PathBuf::from(get_windows_recent_folder()?);
+    let mut plan = RecentLinkPlan {
+        folder: PathBuf::from(get_windows_recent_folder()?),
+        links: Vec::new(),
+    };
     if kind == DestListKind::RecentFiles {
         let file_name = target
             .file_stem()
             .ok_or_else(|| WincentError::InvalidArgument("target has no file stem".to_string()))?;
-        let file_link =
-            choose_link_path(&recent_folder, &file_name.to_string_lossy(), target_path)?;
         let parent = target.parent().ok_or_else(|| {
             WincentError::InvalidArgument("target has no parent directory".to_string())
         })?;
         let parent_name = parent.file_name().ok_or_else(|| {
             WincentError::InvalidArgument("target parent has no name".to_string())
         })?;
-        let parent_link = choose_link_path(
-            &recent_folder,
-            &parent_name.to_string_lossy(),
-            parent.to_string_lossy().as_ref(),
-        )?;
-        save_file_shell_link(
-            &file_link,
-            target_path,
-            parent.to_string_lossy().as_ref(),
-            timeout,
-        )?;
-        save_file_shell_link(&parent_link, parent.to_string_lossy().as_ref(), "", timeout)?;
+        plan.links.push((
+            file_name.to_string_lossy().into_owned(),
+            target_path.to_string(),
+            serialize_recent_link(target_path, parent.to_string_lossy().as_ref(), timeout)?,
+        ));
+        plan.links.push((
+            parent_name.to_string_lossy().into_owned(),
+            parent.to_string_lossy().into_owned(),
+            serialize_recent_link(parent.to_string_lossy().as_ref(), "", timeout)?,
+        ));
     } else {
         let folder_name = target.file_name().ok_or_else(|| {
             WincentError::InvalidArgument("target directory has no name".to_string())
         })?;
-        let folder_link =
-            choose_link_path(&recent_folder, &folder_name.to_string_lossy(), target_path)?;
-        save_file_shell_link(&folder_link, target_path, "", timeout)?;
+        plan.links.push((
+            folder_name.to_string_lossy().into_owned(),
+            target_path.to_string(),
+            serialize_recent_link(target_path, "", timeout)?,
+        ));
     }
-    Ok(())
+    Ok(plan)
+}
+
+/// Resolves a real add target and checks all names needed by its shortcut effects.
+pub(super) fn prepare_add_path(path: &Path, kind: DestListKind) -> WincentResult<String> {
+    let absolute = path_to_absolute_shell_string(path)?;
+    let target = Path::new(&absolute);
+    let valid_names = match kind {
+        DestListKind::RecentFiles => {
+            target.file_stem().is_some() && target.parent().and_then(Path::file_name).is_some()
+        }
+        DestListKind::FrequentFolders => target.file_name().is_some(),
+        DestListKind::Unknown => false,
+    };
+    if !valid_names {
+        return Err(WincentError::invalid_path(
+            target,
+            "Direct additions require a named target and a named parent for Recent files",
+        ));
+    }
+    Ok(absolute)
 }
 
 /// Notifies Shell clients that file associations/shortcut state changed.
@@ -901,58 +954,61 @@ fn create_dest_list_shell_link(
                 store.Commit().map_err(|error| {
                     WincentError::operation_context("IPropertyStore::Commit failed", error)
                 })?;
-                let stream: IStream =
-                    CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL::default(), true)
-                        .map_err(|error| {
-                            WincentError::operation_context("CreateStreamOnHGlobal failed", error)
-                        })?;
-                let persist: IPersistStream = link.cast().map_err(|error| {
-                    WincentError::operation_context("IPersistStream cast failed", error)
-                })?;
-                persist.Save(&stream, true).map_err(|error| {
-                    WincentError::operation_context("IPersistStream::Save failed", error)
-                })?;
-                stream.Seek(0, STREAM_SEEK_SET, None).map_err(|error| {
-                    WincentError::operation_context("IStream::Seek failed", error)
-                })?;
-                let mut stat = std::mem::zeroed();
-                stream
-                    .Stat(&mut stat, windows::Win32::System::Com::STATFLAG_NONAME)
-                    .map_err(|error| {
-                        WincentError::operation_context("IStream::Stat failed", error)
-                    })?;
-                let len = usize::try_from(stat.cbSize).map_err(|_| {
-                    WincentError::DestListParse("Shell Link stream too large".to_string())
-                })?;
-                let mut bytes = vec![0u8; len];
-                let mut read = 0u32;
-                let hr = stream.Read(
-                    bytes.as_mut_ptr().cast(),
-                    bytes.len() as u32,
-                    Some(&mut read),
-                );
-                hr.ok().map_err(|error| {
-                    WincentError::operation_context("IStream::Read failed", error)
-                })?;
-                bytes.truncate(read as usize);
-                Ok(bytes)
+                shell_link_bytes(&link)
             }
         },
         timeout,
     )
 }
 
-/// Saves a standalone Recent `.lnk` for `target` at `link_path`.
+/// Serializes a Shell Link in the current COM apartment without touching live files.
+fn shell_link_bytes(link: &IShellLinkW) -> WincentResult<Vec<u8>> {
+    // SAFETY: The caller owns a live Shell Link in the initialized current COM
+    // apartment. The stream owns its allocation and the read buffer has the
+    // checked size passed to Read. No COM interface escapes the apartment.
+    unsafe {
+        let stream: IStream =
+            CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL::default(), true).map_err(
+                |error| WincentError::operation_context("CreateStreamOnHGlobal failed", error),
+            )?;
+        let persist: IPersistStream = link.cast().map_err(|error| {
+            WincentError::operation_context("IPersistStream cast failed", error)
+        })?;
+        persist.Save(&stream, true).map_err(|error| {
+            WincentError::operation_context("IPersistStream::Save failed", error)
+        })?;
+        stream
+            .Seek(0, STREAM_SEEK_SET, None)
+            .map_err(|error| WincentError::operation_context("IStream::Seek failed", error))?;
+        let mut stat = std::mem::zeroed();
+        stream
+            .Stat(&mut stat, windows::Win32::System::Com::STATFLAG_NONAME)
+            .map_err(|error| WincentError::operation_context("IStream::Stat failed", error))?;
+        let len = u32::try_from(stat.cbSize)
+            .map_err(|_| WincentError::DestListParse("Shell Link stream too large".to_string()))?;
+        let mut bytes = vec![0u8; len as usize];
+        let mut read = 0u32;
+        let hr = stream.Read(bytes.as_mut_ptr().cast(), len, Some(&mut read));
+        hr.ok()
+            .map_err(|error| WincentError::operation_context("IStream::Read failed", error))?;
+        if read != len {
+            return Err(WincentError::DestListParse(
+                "Incomplete Shell Link stream".to_string(),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+/// Serializes a standalone Recent shortcut. The worker never writes a live link.
 ///
 /// `working_directory` is omitted when empty; otherwise it is stored in the
 /// link's working-directory field.
-fn save_file_shell_link(
-    link_path: &Path,
+fn serialize_recent_link(
     target: &str,
     working_directory: &str,
     timeout: std::time::Duration,
-) -> WincentResult<()> {
-    let link_path = link_path.to_path_buf();
+) -> WincentResult<Vec<u8>> {
     let target = target.to_string();
     let working_directory = working_directory.to_string();
     run_on_sta_thread(
@@ -988,16 +1044,7 @@ fn save_file_shell_link(
                 .map_err(|error| {
                     WincentError::operation_context("IShellLinkDataList::SetFlags failed", error)
                 })?;
-            let persist: IPersistFile = link.cast().map_err(|error| {
-                WincentError::operation_context("IPersistFile cast failed", error)
-            })?;
-            let path_wide = wide_null(&link_path.to_string_lossy());
-            persist
-                .Save(PCWSTR::from_raw(path_wide.as_ptr()), true)
-                .map_err(|error| {
-                    WincentError::operation_context("IPersistFile::Save failed", error)
-                })?;
-            Ok(())
+            shell_link_bytes(&link)
         },
         timeout,
     )
@@ -1102,6 +1149,72 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+    #[test]
+    fn shortcut_plan_keeps_equal_stems_and_reuses_matching_targets() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let file = "C:\\Work\\Report\\Report.txt";
+        let parent = "C:\\Work\\Report";
+        let plan = || RecentLinkPlan {
+            folder: directory.path().to_path_buf(),
+            links: vec![
+                ("Report".to_string(), file.to_string(), test_link(file)),
+                ("Report".to_string(), parent.to_string(), test_link(parent)),
+            ],
+        };
+        plan().write()?;
+        plan().write()?;
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 2);
+        assert_eq!(
+            resolve_lnk_target(&directory.path().join("Report.lnk"))?.as_deref(),
+            Some(file)
+        );
+        assert_eq!(
+            resolve_lnk_target(&directory.path().join("Report (2).lnk"))?.as_deref(),
+            Some(parent)
+        );
+        Ok(())
+    }
+
+    fn test_link(target: &str) -> Vec<u8> {
+        let mut bytes = vec![0; 0x4c];
+        bytes[..4].copy_from_slice(&0x4c_u32.to_le_bytes());
+        bytes[4..20].copy_from_slice(&[1, 0x14, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+        bytes[0x14..0x18].copy_from_slice(&0x88_u32.to_le_bytes());
+        let target: Vec<u16> = target.encode_utf16().collect();
+        bytes.extend_from_slice(
+            &u16::try_from(target.len())
+                .expect("short target")
+                .to_le_bytes(),
+        );
+        bytes.extend(target.into_iter().flat_map(u16::to_le_bytes));
+        bytes
+    }
+
+    #[test]
+    fn add_preflight_normalizes_relative_paths_and_rejects_roots() -> WincentResult<()> {
+        let relative = prepare_add_path(Path::new(".\\sub\\file.txt"), DestListKind::RecentFiles)?;
+        assert_eq!(
+            Path::new(&relative),
+            std::path::absolute(".\\sub\\file.txt")?
+        );
+        for (path, kind) in [
+            ("C:\\", DestListKind::FrequentFolders),
+            ("C:\\root.txt", DestListKind::RecentFiles),
+            ("\\\\server\\share\\", DestListKind::FrequentFolders),
+            ("\\\\server\\share\\file.txt", DestListKind::RecentFiles),
+            ("", DestListKind::RecentFiles),
+            ("C:\\work\\nul\0.txt", DestListKind::RecentFiles),
+        ] {
+            assert!(
+                matches!(
+                    prepare_add_path(Path::new(path), kind),
+                    Err(WincentError::InvalidPath(_))
+                ),
+                "{path:?}"
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn builds_recent_v4_entry_and_header() -> WincentResult<()> {
         let old = empty_dest_list(2.5, 7);

@@ -176,6 +176,7 @@ try {
     if ($config.remove_items_stress) { $runnerArgs += '-RemoveItemsStress' }
     if ($config.add_entries) { $runnerArgs += '-AddEntries' }
     if ($config.edit_boundaries) { $runnerArgs += '-EditBoundaries' }
+    if ($config.p0_boundaries) { $runnerArgs += '-P0Boundaries' }
     $process = Start-Process -FilePath 'powershell.exe' `
         -ArgumentList $runnerArgs `
         -PassThru -WindowStyle Hidden

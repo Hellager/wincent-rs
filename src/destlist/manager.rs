@@ -9,7 +9,7 @@
 //!
 //! Direct mutations stage one backing file at a time because Windows has no
 //! transaction spanning both files. [`DestListManager::empty_entries`] clears
-//! Recent Files before Frequent Folders and reports a second-category failure
+//! Recent Files before Frequent Folders and reports failures after progress
 //! as [`WincentError::PartialClear`]; [`DestListManager::add_recent_file`]
 //! commits Recent Files first and reports parent-folder usage failures as
 //! [`WincentError::DestListPostCommit`].
@@ -35,6 +35,13 @@ use super::parser::{
 };
 
 /// Direct reader and writer for Explorer's Quick Access DestList files.
+///
+/// Queries treat a missing backing file as empty. Writes require an existing
+/// container and return [`WincentError::DestListMissingBackingFile`] if absent.
+/// An empty root-only CFB or zero-length `DestList` stream can be initialized.
+/// Additions resolve relative paths against the current working directory.
+/// A root directory or a file directly beneath a root has no usable directory
+/// name for a Recent shortcut and is rejected before any replacement.
 #[derive(Debug, Clone, Copy)]
 pub struct DestListManager {
     timeout: Duration,
@@ -250,12 +257,13 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
-    /// validation, Shell Link serialization, concurrency, or I/O errors.
-    /// After the Recent Files commit succeeds, a Frequent Folders commit failure
-    /// is reported as [`WincentError::DestListPostCommit`].
+    /// Returns [`WincentError::InvalidPath`] for invalid paths, including files
+    /// without a named parent. Validation, serialization, concurrency and I/O
+    /// errors can also occur. After the Recent Files replacement, inspect
+    /// [`WincentError::DestListPostCommit`]'s `progress` before retrying:
+    /// the parent record may not have committed even if both links exist.
     pub fn add_recent_file<P: AsRef<Path>>(&self, path: P) -> WincentResult<DestListEntry> {
-        let path = path_to_shell_string(path.as_ref())?;
+        let path = super::add::prepare_add_path(path.as_ref(), DestListKind::RecentFiles)?;
         let mut edit = self.edit(QuickAccess::RecentFiles)?;
         let added = edit.add_recent_file(&path)?;
         let parent = Path::new(&path).parent().ok_or_else(|| {
@@ -266,10 +274,7 @@ impl DestListManager {
         edit.commit()?;
         frequent
             .commit()
-            .map_err(|source| WincentError::DestListPostCommit {
-                step: "record_parent_folder_usage",
-                source: Box::new(source),
-            })?;
+            .map_err(WincentError::after_recent_commit)?;
         Ok(added)
     }
 
@@ -277,7 +282,7 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
+    /// Returns [`WincentError::InvalidPath`] for an empty, non-Unicode or root path,
     /// or validation, serialization, concurrency, or I/O errors.
     pub fn add_frequent_folder<P: AsRef<Path>>(&self, path: P) -> WincentResult<DestListEntry> {
         let mut edit = self.edit(QuickAccess::FrequentFolders)?;
@@ -290,7 +295,7 @@ impl DestListManager {
     ///
     /// # Errors
     ///
-    /// Returns [`WincentError::InvalidPath`] for an empty or non-Unicode path,
+    /// Returns [`WincentError::InvalidPath`] for an empty, non-Unicode or root path,
     /// or validation, serialization, concurrency, or I/O errors.
     pub fn add_pinned_frequent_folder<P: AsRef<Path>>(
         &self,
@@ -352,13 +357,15 @@ impl DestListManager {
     /// Only Recent shortcuts whose targets match removed DestList entry paths are removed.
     /// Numeric stream Shell Link targets are not consulted.
     /// Orphan and unrelated shortcuts, including parent-directory links, are retained.
-    /// `All` clears Recent Files first, then Frequent Folders.
+    /// `All` clears Recent Files first and stops on the first failure.
     ///
     /// # Errors
     ///
     /// Returns validation, concurrency, link-cleanup, or I/O errors. A
     /// post-commit side effect or verification failure is reported as
-    /// [`WincentError::DestListPostCommit`].
+    /// [`WincentError::DestListPostCommit`]. For `All`, failures after progress
+    /// return [`WincentError::PartialClear`]; its flags describe the CFB clears
+    /// even if shortcut cleanup failed.
     pub fn empty_entries(&self, qa_type: QuickAccess) -> WincentResult<Vec<DestListEntry>> {
         self.empty_entries_with_cleanup(qa_type, false)
     }
@@ -375,7 +382,8 @@ impl DestListManager {
     ///
     /// Returns validation, concurrency, link-cleanup, or I/O errors. A
     /// post-commit side effect or verification failure is reported as
-    /// [`WincentError::DestListPostCommit`].
+    /// [`WincentError::DestListPostCommit`]. `All` reports progress through
+    /// [`WincentError::PartialClear`] as in [`Self::empty_entries`].
     pub fn empty_entries_with_broad_link_cleanup(
         &self,
         qa_type: QuickAccess,
@@ -401,16 +409,37 @@ impl DestListManager {
                 Ok(removed)
             }
             QuickAccess::All => {
-                let mut removed =
-                    self.empty_entries_with_cleanup(QuickAccess::RecentFiles, broad_link_cleanup)?;
+                let mut removed = self
+                    .empty_entries_with_cleanup(QuickAccess::RecentFiles, broad_link_cleanup)
+                    .map_err(|source| {
+                        if matches!(source, WincentError::DestListPostCommit { .. }) {
+                            WincentError::PartialClear {
+                                recent_files_cleared: true,
+                                frequent_folders_cleared: false,
+                                source: Box::new(source),
+                            }
+                        } else {
+                            source
+                        }
+                    })?;
                 match self
                     .empty_entries_with_cleanup(QuickAccess::FrequentFolders, broad_link_cleanup)
                 {
                     Ok(frequent) => removed.extend(frequent),
-                    Err(source) => {
+                    Err(mut source) => {
+                        let frequent_folders_cleared = if let WincentError::DestListPostCommit {
+                            progress,
+                            ..
+                        } = &mut source
+                        {
+                            progress.recent_files = crate::error::DestListWriteState::Complete;
+                            true
+                        } else {
+                            false
+                        };
                         return Err(WincentError::PartialClear {
                             recent_files_cleared: true,
-                            frequent_folders_cleared: false,
+                            frequent_folders_cleared,
                             source: Box::new(source),
                         });
                     }

@@ -13,7 +13,7 @@ mod shell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,7 +23,7 @@ use crate::destlist::{
     DEFAULT_RECENT_FILES_RESULT_LIMIT, DestListEntry, DestListItemUpdate, DestListKind,
     DestListManager, DestListPosition, create_recent_links,
 };
-use crate::recent_links::find_windows_recent_links_for_target;
+use crate::recent_links::{find_windows_recent_links_for_target, resolve_lnk_target};
 use wincent::prelude::*;
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
@@ -6020,6 +6020,1089 @@ fn manager_comparison_vm() -> TestResult {
         true,
         "DestListManager self-test and manager comparison complete",
     )?;
+    if checks.failures != 0 {
+        return Err(format!("{} / {} checks failed", checks.failures, checks.count).into());
+    }
+    Ok(())
+}
+
+fn p0_link_inventory() -> TestResult<Vec<(String, Option<String>)>> {
+    let recent = PathBuf::from(env::var("APPDATA")?).join("Microsoft\\Windows\\Recent");
+    let mut links = Vec::new();
+    if !recent.exists() {
+        return Ok(links);
+    }
+    for entry in fs::read_dir(&recent)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        if !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let target = resolve_lnk_target(&path)?;
+        links.push((name, target));
+    }
+    links.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(links)
+}
+
+fn p0_inventory_text(links: &[(String, Option<String>)]) -> String {
+    links
+        .iter()
+        .map(|(name, target)| format!("{name}->{}", target.as_deref().unwrap_or("<unresolved>")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn p0_write_inventory(
+    directory: &Path,
+    name: &str,
+    links: &[(String, Option<String>)],
+) -> TestResult<()> {
+    let mut text = String::from("name\ttarget\n");
+    for (link, target) in links {
+        text.push_str(link);
+        text.push('\t');
+        text.push_str(target.as_deref().unwrap_or("<unresolved>"));
+        text.push('\n');
+    }
+    fs::write(directory.join(name), text)?;
+    Ok(())
+}
+
+fn p0_record(
+    report: &mut File,
+    text: &mut File,
+    case: &str,
+    stage: &str,
+    result: &str,
+    variant: &str,
+    detail: &str,
+) -> TestResult<()> {
+    write_tsv_row(
+        report,
+        &[
+            case.to_string(),
+            stage.to_string(),
+            result.to_string(),
+            variant.to_string(),
+            detail.to_string(),
+        ],
+    )?;
+    writeln!(
+        text,
+        "[{case}/{stage}] result={result} variant={variant} {detail}"
+    )?;
+    report.flush()?;
+    text.flush()?;
+    Ok(())
+}
+
+fn p0_error_variant<T>(result: &WincentResult<T>) -> String {
+    match result {
+        Ok(_) => "Ok".to_string(),
+        Err(error) => outcome_variant(error),
+    }
+}
+
+#[test]
+#[ignore = "VM-only P0 write correctness and data consistency boundary experiment"]
+fn p0_boundaries_vm() -> TestResult {
+    let root = guarded_root()?;
+    let mut checks = Checks::new(&root)?;
+    let p0 = root.join("p0");
+    fs::create_dir_all(&p0)?;
+    let baseline_recent = p0.join("baseline-recent");
+    if baseline_recent.exists() {
+        fs::remove_dir_all(&baseline_recent)?;
+    }
+    copy_directory_contents(&root.join("original").join("Recent"), &baseline_recent)?;
+
+    let recent_path = DestListManager::recent_files_dest_path()?;
+    let frequent_path = DestListManager::frequent_folders_dest_path()?;
+    let direct = DestListManager::with_timeout(Duration::from_secs(60))?;
+    let native = QuickAccessManager::builder()
+        .try_timeout(Duration::from_secs(60))?
+        .build();
+    let mut report = File::create(root.join("p0-boundaries.tsv"))?;
+    writeln!(report, "case\tstage\tresult\tvariant\tdetail")?;
+    let mut story = File::create(root.join("p0-boundaries.txt"))?;
+    writeln!(
+        story,
+        "P0 write correctness and data consistency VM experiment"
+    )?;
+
+    let targets = p0.join("targets");
+    fs::create_dir_all(&targets)?;
+
+    // 1. File and parent directory share the same shortcut candidate name.
+    let same_parent = targets.join("same").join("Report");
+    fs::create_dir_all(&same_parent)?;
+    let same_file = same_parent.join("Report.txt");
+    fs::write(&same_file, b"p0 same name fixture")?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    let native_same_result = native.add_item(&same_file);
+    let native_same_seen = wait_until(
+        || Ok(direct.contains_path(&same_file, QuickAccess::RecentFiles)?),
+        Duration::from_secs(10),
+    )?;
+    wait_backing_stable()?;
+    let native_same_links = p0_link_inventory()?;
+    p0_write_inventory(&p0, "same-native-links.tsv", &native_same_links)?;
+    fs::write(p0.join("same-native-recent.cfb"), fs::read(&recent_path)?)?;
+    fs::write(
+        p0.join("same-native-frequent.cfb"),
+        fs::read(&frequent_path)?,
+    )?;
+    let native_file_links = find_windows_recent_links_for_target(&same_file.to_string_lossy())?;
+    let native_parent_links = find_windows_recent_links_for_target(&same_parent.to_string_lossy())?;
+    p0_record(
+        &mut report,
+        &mut story,
+        "same-name",
+        "native",
+        if native_same_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&native_same_result),
+        &format!(
+            "seen={native_same_seen} file_links={:?} parent_links={:?} inventory={}",
+            native_file_links,
+            native_parent_links,
+            p0_inventory_text(&native_same_links)
+        ),
+    )?;
+    checks.require(
+        "p0.same_name.native_creates_both_links",
+        native_same_seen
+            && !native_file_links.is_empty()
+            && !native_parent_links.is_empty()
+            && native_file_links
+                .iter()
+                .all(|link| native_parent_links.iter().all(|parent| parent != link)),
+        (&native_file_links, &native_parent_links, &native_same_links),
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    let direct_same_result = direct.add_recent_file(&same_file);
+    wait_backing_stable()?;
+    let direct_same_links = p0_link_inventory()?;
+    p0_write_inventory(&p0, "same-direct-links.tsv", &direct_same_links)?;
+    fs::write(p0.join("same-direct-recent.cfb"), fs::read(&recent_path)?)?;
+    fs::write(
+        p0.join("same-direct-frequent.cfb"),
+        fs::read(&frequent_path)?,
+    )?;
+    let direct_file_links = find_windows_recent_links_for_target(&same_file.to_string_lossy())?;
+    let direct_parent_links = find_windows_recent_links_for_target(&same_parent.to_string_lossy())?;
+    let direct_same_recent_entries = direct.entries(QuickAccess::RecentFiles)?;
+    let direct_same_frequent_entries = direct.entries(QuickAccess::FrequentFolders)?;
+    let direct_same_file_entry = direct_same_recent_entries.iter().any(|entry| {
+        entry.path() == same_file.to_string_lossy()
+            || entry.raw_path() == same_file.to_string_lossy()
+    });
+    let direct_same_parent_entry = direct_same_frequent_entries.iter().any(|entry| {
+        entry.path() == same_parent.to_string_lossy()
+            || entry.raw_path() == same_parent.to_string_lossy()
+    });
+    let direct_report_name_count = direct_same_links
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("Report.lnk"))
+        .count();
+    p0_record(
+        &mut report,
+        &mut story,
+        "same-name",
+        "direct",
+        if direct_same_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&direct_same_result),
+        &format!(
+            "file_links={:?} parent_links={:?} report_lnk_count={} file_entry={} parent_entry={} inventory={}",
+            direct_file_links,
+            direct_parent_links,
+            direct_report_name_count,
+            direct_same_file_entry,
+            direct_same_parent_entry,
+            p0_inventory_text(&direct_same_links)
+        ),
+    )?;
+    checks.check(
+        "p0.same_name.direct_preserves_file_and_parent_links",
+        direct_same_result.is_ok()
+            && direct_same_file_entry
+            && direct_same_parent_entry
+            && direct_file_links.len() == 1
+            && direct_parent_links.len() == 1
+            && direct_file_links[0] != direct_parent_links[0]
+            && direct_report_name_count == 1,
+        (
+            &direct_same_result,
+            &direct_file_links,
+            &direct_parent_links,
+            direct_report_name_count,
+            &direct_same_links,
+        ),
+    )?;
+
+    // 2. Relative paths are absolute on disk; unsupported roots fail before commit.
+    let rel_cwd = targets.join("relative").join("cwd");
+    let rel_sub = rel_cwd.join("sub");
+    fs::create_dir_all(&rel_sub)?;
+    let rel_dot_file = rel_cwd.join("rel-file.txt");
+    let rel_file = rel_sub.join("rel-file.txt");
+    fs::write(&rel_dot_file, b"p0 relative dot fixture")?;
+    fs::write(&rel_file, b"p0 relative subdir fixture")?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    let rel_dot_recent_before = fs::read(&recent_path)?;
+    let rel_dot_frequent_before = fs::read(&frequent_path)?;
+    let saved_cwd = env::current_dir()?;
+    env::set_current_dir(&rel_cwd)?;
+    let rel_dot_result = direct.add_recent_file(Path::new(".\\rel-file.txt"));
+    env::set_current_dir(&saved_cwd)?;
+    wait_backing_stable()?;
+    let rel_dot_recent_after = fs::read(&recent_path)?;
+    let rel_dot_frequent_after = fs::read(&frequent_path)?;
+    let rel_dot_entries = direct.entries(QuickAccess::RecentFiles)?;
+    let rel_dot_entry = rel_dot_entries
+        .iter()
+        .find(|entry| entry.raw_path().contains("rel-file.txt"))
+        .map(|entry| format!("raw_path={} path={}", entry.raw_path(), entry.path()));
+    let rel_dot_links = find_windows_recent_links_for_target(&rel_dot_file.to_string_lossy())?;
+    let (rel_dot_step, rel_dot_source) = match &rel_dot_result {
+        Err(WincentError::DestListPostCommit { step, source, .. }) => {
+            (*step, outcome_variant(source))
+        }
+        _ => ("", p0_error_variant(&rel_dot_result)),
+    };
+    p0_record(
+        &mut report,
+        &mut story,
+        "relative-path",
+        "direct-dot",
+        if rel_dot_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&rel_dot_result),
+        &format!(
+            "step={rel_dot_step} source={rel_dot_source} recent_changed={} frequent_changed={} entry={rel_dot_entry:?} file_links={:?}",
+            rel_dot_recent_after != rel_dot_recent_before,
+            rel_dot_frequent_after != rel_dot_frequent_before,
+            rel_dot_links
+        ),
+    )?;
+    checks.check(
+        "p0.relative_path.dot_is_absolute_and_has_links",
+        rel_dot_result.is_ok()
+            && rel_dot_recent_after != rel_dot_recent_before
+            && rel_dot_frequent_after != rel_dot_frequent_before
+            && rel_dot_entries.iter().any(|entry| {
+                entry.raw_path() == rel_dot_file.to_string_lossy()
+                    && Path::new(entry.raw_path()).is_absolute()
+            })
+            && rel_dot_links.len() == 1,
+        (
+            &rel_dot_result,
+            &rel_dot_entry,
+            &rel_dot_links,
+            rel_dot_recent_after == rel_dot_recent_before,
+            rel_dot_frequent_after == rel_dot_frequent_before,
+        ),
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    let rel_sub_recent_before = fs::read(&recent_path)?;
+    let rel_sub_frequent_before = fs::read(&frequent_path)?;
+    let saved_cwd = env::current_dir()?;
+    env::set_current_dir(&rel_cwd)?;
+    let rel_sub_result = direct.add_recent_file(Path::new("sub\\rel-file.txt"));
+    env::set_current_dir(&saved_cwd)?;
+    wait_backing_stable()?;
+    let rel_sub_recent_after = fs::read(&recent_path)?;
+    let rel_sub_frequent_after = fs::read(&frequent_path)?;
+    let rel_sub_entries = direct.entries(QuickAccess::RecentFiles)?;
+    let rel_sub_entry = rel_sub_entries
+        .iter()
+        .find(|entry| entry.raw_path().contains("rel-file.txt"))
+        .map(|entry| (entry.raw_path().to_string(), entry.path().to_string()));
+    let rel_sub_links = p0_link_inventory()?;
+    p0_write_inventory(&p0, "relative-direct-links.tsv", &rel_sub_links)?;
+    fs::write(
+        p0.join("relative-direct-recent.cfb"),
+        fs::read(&recent_path)?,
+    )?;
+    p0_record(
+        &mut report,
+        &mut story,
+        "relative-path",
+        "direct-subdir",
+        if rel_sub_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&rel_sub_result),
+        &format!(
+            "entry={rel_sub_entry:?} relative_raw_persisted={} inventory={}",
+            rel_sub_entry
+                .as_ref()
+                .is_some_and(|(raw, _)| !Path::new(raw).is_absolute()),
+            p0_inventory_text(&rel_sub_links)
+        ),
+    )?;
+    let rel_sub_consistent = rel_sub_result.is_ok()
+        && rel_sub_entry.as_ref().is_some_and(|(raw, _)| {
+            raw == rel_file.to_string_lossy().as_ref() && Path::new(raw).is_absolute()
+        })
+        && find_windows_recent_links_for_target(&rel_file.to_string_lossy())?.len() == 1;
+    checks.check(
+        "p0.relative_path.subdir_result_consistent",
+        rel_sub_consistent,
+        (
+            &rel_sub_result,
+            &rel_sub_entry,
+            &rel_sub_links,
+            rel_sub_recent_after == rel_sub_recent_before,
+            rel_sub_frequent_after == rel_sub_frequent_before,
+        ),
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    let saved_cwd = env::current_dir()?;
+    env::set_current_dir(&rel_cwd)?;
+    let native_rel_result = native.add_item(Path::new(".\\rel-file.txt"));
+    env::set_current_dir(&saved_cwd)?;
+    let native_rel_seen = wait_until(
+        || Ok(direct.contains_path(&rel_dot_file, QuickAccess::RecentFiles)?),
+        Duration::from_secs(10),
+    )?;
+    wait_backing_stable()?;
+    let native_rel_entries = direct.entries(QuickAccess::RecentFiles)?;
+    let native_rel_entry = native_rel_entries
+        .iter()
+        .find(|entry| normalized(entry.path()) == normalized(&rel_dot_file))
+        .map(|entry| (entry.raw_path().to_string(), entry.path().to_string()));
+    let native_rel_links = p0_link_inventory()?;
+    p0_write_inventory(&p0, "relative-native-links.tsv", &native_rel_links)?;
+    p0_record(
+        &mut report,
+        &mut story,
+        "relative-path",
+        "native",
+        if native_rel_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&native_rel_result),
+        &format!(
+            "seen={native_rel_seen} entry={native_rel_entry:?} absolute_raw={} inventory={}",
+            native_rel_entry
+                .as_ref()
+                .is_some_and(|(raw, _)| Path::new(raw).is_absolute()),
+            p0_inventory_text(&native_rel_links)
+        ),
+    )?;
+    checks.check(
+        "p0.relative_path.native_resolves_value_to_absolute",
+        native_rel_result.is_ok()
+            && native_rel_seen
+            && native_rel_entry
+                .as_ref()
+                .is_some_and(|(raw, _)| Path::new(raw).is_absolute())
+            && !find_windows_recent_links_for_target(&rel_dot_file.to_string_lossy())?.is_empty(),
+        (&native_rel_result, &native_rel_entry),
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    let root_folder_frequent_before = fs::read(&frequent_path)?;
+    let root_folder_result = direct.add_frequent_folder(Path::new("C:\\"));
+    wait_backing_stable()?;
+    let root_folder_frequent_after = fs::read(&frequent_path)?;
+    let root_folder_entries = direct.entries(QuickAccess::FrequentFolders)?;
+    let root_folder_entry = root_folder_entries
+        .iter()
+        .find(|entry| entry.raw_path() == "C:\\" || entry.path() == "C:\\")
+        .map(|entry| format!("raw_path={} path={}", entry.raw_path(), entry.path()));
+    p0_record(
+        &mut report,
+        &mut story,
+        "drive-root",
+        "direct-folder",
+        if root_folder_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&root_folder_result),
+        &format!(
+            "frequent_changed={} entry={root_folder_entry:?}",
+            root_folder_frequent_after != root_folder_frequent_before
+        ),
+    )?;
+    checks.check(
+        "p0.drive_root.folder_rejected_before_commit",
+        matches!(&root_folder_result, Err(WincentError::InvalidPath(_)))
+            && root_folder_frequent_after == root_folder_frequent_before
+            && root_folder_entry.is_none(),
+        (&root_folder_result, &root_folder_entry),
+    )?;
+
+    let root_file = fs::read_dir("C:\\")?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_file())
+        .ok_or("no existing drive-root file available for the P0 experiment")?;
+    restore_recent_from_baseline(&baseline_recent)?;
+    let root_file_recent_before = fs::read(&recent_path)?;
+    let root_file_frequent_before = fs::read(&frequent_path)?;
+    let root_file_result = direct.add_recent_file(&root_file);
+    wait_backing_stable()?;
+    let root_file_recent_after = fs::read(&recent_path)?;
+    let root_file_frequent_after = fs::read(&frequent_path)?;
+    let root_file_links = find_windows_recent_links_for_target(&root_file.to_string_lossy())?;
+    let root_file_entry = direct
+        .entries(QuickAccess::RecentFiles)?
+        .iter()
+        .find(|entry| entry.raw_path() == root_file.to_string_lossy())
+        .map(|entry| format!("raw_path={} path={}", entry.raw_path(), entry.path()));
+    p0_record(
+        &mut report,
+        &mut story,
+        "drive-root",
+        "direct-file",
+        if root_file_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&root_file_result),
+        &format!(
+            "recent_changed={} frequent_changed={} entry={root_file_entry:?} links={:?}",
+            root_file_recent_after != root_file_recent_before,
+            root_file_frequent_after != root_file_frequent_before,
+            root_file_links
+        ),
+    )?;
+    checks.check(
+        "p0.drive_root.file_rejected_without_cfb_change_or_partial_links",
+        matches!(&root_file_result, Err(WincentError::InvalidPath(_)))
+            && root_file_recent_after == root_file_recent_before
+            && root_file_frequent_after == root_file_frequent_before
+            && root_file_entry.is_none()
+            && root_file_links.is_empty(),
+        (
+            &root_file_result,
+            &root_file_entry,
+            &root_file_links,
+            root_file_recent_after == root_file_recent_before,
+            root_file_frequent_after == root_file_frequent_before,
+        ),
+    )?;
+
+    // 3. Dual-table add: Recent commit succeeds, Frequent commit fails.
+    let dual_parent = targets.join("dual").join("dual-parent");
+    fs::create_dir_all(&dual_parent)?;
+    let dual_file = dual_parent.join("dual-file.txt");
+    fs::write(&dual_file, b"p0 dual table fixture")?;
+    restore_recent_from_baseline(&baseline_recent)?;
+    let dual_recent_before = fs::read(&recent_path)?;
+    let dual_frequent_before = fs::read(&frequent_path)?;
+    let hold = HeldFile::start(&p0, &frequent_path, "read_no_delete", "p0-dual-frequent")?;
+    let dual_result = direct.add_recent_file(&dual_file);
+    hold.release()?;
+    wait_backing_stable()?;
+    let dual_recent_after = fs::read(&recent_path)?;
+    let dual_frequent_after = fs::read(&frequent_path)?;
+    let dual_recent_present = direct
+        .entries(QuickAccess::RecentFiles)?
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&dual_file));
+    let dual_frequent_present = direct
+        .entries(QuickAccess::FrequentFolders)?
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&dual_parent));
+    let dual_file_links = find_windows_recent_links_for_target(&dual_file.to_string_lossy())?;
+    let dual_step = match &dual_result {
+        Err(WincentError::DestListPostCommit { step, .. }) => *step,
+        _ => "",
+    };
+    p0_record(
+        &mut report,
+        &mut story,
+        "dual-table",
+        "direct",
+        if dual_result.is_ok() { "ok" } else { "error" },
+        &p0_error_variant(&dual_result),
+        &format!(
+            "step={dual_step} recent_changed={} recent_committed={dual_recent_present} recent_links={} frequent_changed={} frequent_committed={dual_frequent_present}",
+            dual_recent_after != dual_recent_before,
+            dual_file_links.len(),
+            dual_frequent_after != dual_frequent_before
+        ),
+    )?;
+    fs::write(p0.join("dual-frequent-unchanged.cfb"), &dual_frequent_after)?;
+    checks.check(
+        "p0.dual_table.recent_committed_frequent_not_updated",
+        matches!(&dual_result, Err(WincentError::DestListPostCommit { progress, .. })
+            if progress.recent_files == crate::error::DestListWriteState::Complete
+                && progress.frequent_folders == crate::error::DestListWriteState::NotCommitted)
+            && dual_recent_after != dual_recent_before
+            && dual_recent_present
+            && !dual_file_links.is_empty()
+            && dual_frequent_after == dual_frequent_before
+            && !dual_frequent_present,
+        (
+            &dual_result,
+            dual_step,
+            dual_recent_present,
+            !dual_file_links.is_empty(),
+            dual_frequent_present,
+            dual_frequent_after == dual_frequent_before,
+        ),
+    )?;
+
+    // 4. Clear commits bytes, then link cleanup failure misreports state.
+    let clear_dir = targets.join("clear");
+    fs::create_dir_all(&clear_dir)?;
+    let clear_file = clear_dir.join("recent-clear.txt");
+    fs::write(&clear_file, b"p0 clear recent fixture")?;
+    restore_recent_from_baseline(&baseline_recent)?;
+    direct.add_recent_file(&clear_file)?;
+    wait_backing_stable()?;
+    let clear_file_links = find_windows_recent_links_for_target(&clear_file.to_string_lossy())?;
+    let held_clear_link = clear_file_links
+        .first()
+        .ok_or("direct recent add did not create a shortcut for clear fixture")?
+        .clone();
+    let hold = HeldFile::start(
+        &p0,
+        &held_clear_link,
+        "read_no_delete",
+        "p0-clear-recent-link",
+    )?;
+    let clear_recent_result = direct.empty_entries(QuickAccess::RecentFiles);
+    hold.release()?;
+    let clear_recent_parsed = DestListManager::parse_file(&recent_path)?;
+    let clear_recent_empty = clear_recent_parsed.cfb_entries().is_empty()
+        && clear_recent_parsed.cfb_info().streams().is_empty();
+    let clear_recent_step = match &clear_recent_result {
+        Err(WincentError::DestListPostCommit { step, .. }) => *step,
+        _ => "",
+    };
+    p0_record(
+        &mut report,
+        &mut story,
+        "clear",
+        "direct-recent-link-failure",
+        if clear_recent_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&clear_recent_result),
+        &format!(
+            "step={clear_recent_step} cfb_empty={clear_recent_empty} held_link_exists_after={}",
+            held_clear_link.exists()
+        ),
+    )?;
+    checks.check(
+        "p0.clear.recent_reports_postcommit_with_cfb_cleared",
+        matches!(&clear_recent_result, Err(WincentError::DestListPostCommit { progress, .. })
+            if progress.recent_files == crate::error::DestListWriteState::Committed
+                && progress.frequent_folders == crate::error::DestListWriteState::NotCommitted)
+            && clear_recent_empty
+            && held_clear_link.exists(),
+        (&clear_recent_result, clear_recent_empty, &held_clear_link),
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    let all_file = clear_dir.join("all-clear.txt");
+    let all_folder = clear_dir.join("all-clear-folder");
+    fs::write(&all_file, b"p0 clear all recent fixture")?;
+    fs::create_dir_all(&all_folder)?;
+    direct.add_recent_file(&all_file)?;
+    direct.add_frequent_folder(&all_folder)?;
+    wait_backing_stable()?;
+    let all_folder_links = find_windows_recent_links_for_target(&all_folder.to_string_lossy())?;
+    let held_all_folder_link = all_folder_links
+        .first()
+        .ok_or("direct frequent add did not create a shortcut for clear-all fixture")?
+        .clone();
+    let hold = HeldFile::start(
+        &p0,
+        &held_all_folder_link,
+        "read_no_delete",
+        "p0-clear-all-folder-link",
+    )?;
+    let clear_all_result = direct.empty_entries(QuickAccess::All);
+    hold.release()?;
+    let clear_all_recent = DestListManager::parse_file(&recent_path)?;
+    let clear_all_frequent = DestListManager::parse_file(&frequent_path)?;
+    let clear_all_recent_empty = clear_all_recent.cfb_entries().is_empty()
+        && clear_all_recent.cfb_info().streams().is_empty();
+    let clear_all_frequent_empty = clear_all_frequent.cfb_entries().is_empty()
+        && clear_all_frequent.cfb_info().streams().is_empty();
+    let (clear_all_recent_flag, clear_all_frequent_flag, clear_all_source) = match &clear_all_result
+    {
+        Err(WincentError::PartialClear {
+            recent_files_cleared,
+            frequent_folders_cleared,
+            source,
+        }) => (
+            Some(*recent_files_cleared),
+            Some(*frequent_folders_cleared),
+            outcome_variant(source),
+        ),
+        _ => (None, None, p0_error_variant(&clear_all_result)),
+    };
+    let clear_all_source_step = match &clear_all_result {
+        Err(WincentError::PartialClear { source, .. }) => match source.as_ref() {
+            WincentError::DestListPostCommit { step, .. } => *step,
+            _ => "",
+        },
+        _ => "",
+    };
+    p0_record(
+        &mut report,
+        &mut story,
+        "clear",
+        "direct-all-frequent-link-failure",
+        if clear_all_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&clear_all_result),
+        &format!(
+            "recent_flag={clear_all_recent_flag:?} frequent_flag={clear_all_frequent_flag:?} source={clear_all_source} source_step={clear_all_source_step} recent_cfb_empty={clear_all_recent_empty} frequent_cfb_empty={clear_all_frequent_empty} held_link_exists={}",
+            held_all_folder_link.exists()
+        ),
+    )?;
+    fs::write(
+        p0.join("clear-all-frequent-cleared.cfb"),
+        fs::read(&frequent_path)?,
+    )?;
+    checks.check(
+        "p0.clear.all_reports_both_committed_after_link_failure",
+        matches!(
+            &clear_all_result,
+            Err(WincentError::PartialClear {
+                recent_files_cleared: true,
+                frequent_folders_cleared: true,
+                source,
+            }) if matches!(source.as_ref(), WincentError::DestListPostCommit { progress, .. }
+                if progress.recent_files == crate::error::DestListWriteState::Complete
+                    && progress.frequent_folders == crate::error::DestListWriteState::Committed)
+        ) && clear_all_recent_empty
+            && clear_all_frequent_empty
+            && held_all_folder_link.exists(),
+        (
+            &clear_all_result,
+            clear_all_recent_empty,
+            clear_all_frequent_empty,
+        ),
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    let qam_folder = clear_dir.join("qam-clear-folder");
+    fs::create_dir_all(&qam_folder)?;
+    let qam_file = qam_folder.join("qam-clear.txt");
+    fs::write(&qam_file, b"p0 qam clear fixture")?;
+    native.add_item(&qam_file)?;
+    wait_until(
+        || {
+            Ok(direct
+                .entries(QuickAccess::FrequentFolders)?
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&qam_folder)))
+        },
+        Duration::from_secs(10),
+    )?;
+    wait_backing_stable()?;
+    let qam_folder_links = find_windows_recent_links_for_target(&qam_folder.to_string_lossy())?;
+    let held_qam_folder_link = qam_folder_links
+        .first()
+        .ok_or("direct frequent add did not create a shortcut for QAM clear fixture")?
+        .clone();
+    let hold = HeldFile::start(
+        &p0,
+        &held_qam_folder_link,
+        "read_no_delete",
+        "p0-qam-clear-folder-link",
+    )?;
+    let qam_clear_result = native.clear(QuickAccess::All);
+    hold.release()?;
+    let _ = wait_until(
+        || {
+            Ok(!direct
+                .entries(QuickAccess::RecentFiles)?
+                .iter()
+                .any(|entry| normalized(entry.path()) == normalized(&qam_file)))
+        },
+        Duration::from_secs(2),
+    )?;
+    let qam_frequent_present = direct
+        .entries(QuickAccess::FrequentFolders)?
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&qam_folder));
+    let qam_recent_present = direct
+        .entries(QuickAccess::RecentFiles)?
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&qam_file));
+    let (qam_recent_flag, qam_frequent_flag, qam_source) = match &qam_clear_result {
+        Err(WincentError::PartialClear {
+            recent_files_cleared,
+            frequent_folders_cleared,
+            source,
+        }) => (
+            Some(*recent_files_cleared),
+            Some(*frequent_folders_cleared),
+            outcome_variant(source),
+        ),
+        _ => (None, None, p0_error_variant(&qam_clear_result)),
+    };
+    p0_record(
+        &mut report,
+        &mut story,
+        "clear",
+        "qam-all-reference",
+        if qam_clear_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&qam_clear_result),
+        &format!(
+            "recent_flag={qam_recent_flag:?} frequent_flag={qam_frequent_flag:?} source={qam_source} recent_present={qam_recent_present} frequent_present={qam_frequent_present} held_link_exists={}",
+            held_qam_folder_link.exists()
+        ),
+    )?;
+    checks.check(
+        "p0.clear.qam_reports_cleared_category_true_on_link_failure",
+        matches!(
+            &qam_clear_result,
+            Err(WincentError::PartialClear {
+                recent_files_cleared: true,
+                frequent_folders_cleared: true,
+                source,
+            }) if matches!(source.as_ref(), WincentError::PostClearLinkCleanup { .. })
+        ) && !qam_frequent_present,
+        (&qam_clear_result, qam_recent_present, qam_frequent_present),
+    )?;
+
+    // 5. Write serialization covers post-commit link side effects.
+    let race_parent = targets.join("lock").join("race");
+    fs::create_dir_all(&race_parent)?;
+    let race_file = race_parent.join("zz-p0-race.txt");
+    fs::write(&race_file, b"p0 lock release fixture")?;
+    restore_recent_from_baseline(&baseline_recent)?;
+    stop_explorer_processes()?;
+    std::thread::sleep(Duration::from_millis(500));
+    direct.add_recent_file(&race_file)?;
+    let recent_dir = PathBuf::from(env::var("APPDATA")?).join("Microsoft\\Windows\\Recent");
+    let dummy_payload = vec![0_u8; 131072];
+    for index in 0..6000 {
+        fs::write(
+            recent_dir.join(format!("a-p0-dummy-{index:05}.lnk")),
+            &dummy_payload,
+        )?;
+    }
+    let race_links_before = find_windows_recent_links_for_target(&race_file.to_string_lossy())?;
+    let race_recent_before = fs::read(&recent_path)?;
+    let mut race_session = direct.edit(QuickAccess::RecentFiles)?;
+    race_session.remove_entry(&race_file)?;
+    let removal_thread = std::thread::spawn(move || {
+        let started = Instant::now();
+        let result = race_session.commit();
+        (started.elapsed(), result.is_ok(), format!("{result:?}"))
+    });
+    let changed_deadline = Instant::now() + Duration::from_secs(5);
+    let mut replacement_observed = false;
+    while Instant::now() < changed_deadline {
+        if let Ok(bytes) = fs::read(&recent_path) {
+            if bytes != race_recent_before {
+                replacement_observed = true;
+                break;
+            }
+        }
+        if removal_thread.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let before_b_readd_finished = removal_thread.is_finished();
+    let b_started = Instant::now();
+    let race_readd_result = direct.add_recent_file(&race_file);
+    let b_elapsed = b_started.elapsed();
+    let after_b_readd_finished = removal_thread.is_finished();
+    let (removal_elapsed, removal_ok, removal_detail) = removal_thread
+        .join()
+        .map_err(|_| "race removal thread panicked")?;
+    wait_backing_stable()?;
+    let race_entry_present = direct
+        .entries(QuickAccess::RecentFiles)?
+        .iter()
+        .any(|entry| normalized(entry.path()) == normalized(&race_file));
+    let race_links_after = find_windows_recent_links_for_target(&race_file.to_string_lossy())?;
+    let race_variant = p0_error_variant(&race_readd_result);
+    p0_record(
+        &mut report,
+        &mut story,
+        "lock-release",
+        "remove-vs-readd",
+        if removal_ok && race_readd_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &race_variant,
+        &format!(
+            "replacement_observed={replacement_observed} before_b_finished={before_b_readd_finished} after_b_finished={after_b_readd_finished} removal_elapsed_ms={} b_elapsed_ms={} removal_ok={removal_ok} removal_detail={removal_detail} entry_present={race_entry_present} links_before={} links_after={}",
+            removal_elapsed.as_millis(),
+            b_elapsed.as_millis(),
+            race_links_before.len(),
+            race_links_after.len()
+        ),
+    )?;
+    checks.check(
+        "p0.lock_release.postcommit_link_phase_is_serialized",
+        replacement_observed
+            && !before_b_readd_finished
+            && removal_ok
+            && race_readd_result.is_ok()
+            && race_links_before.len() == 1
+            && race_entry_present
+            && race_links_after.len() == 1
+            && after_b_readd_finished,
+        (
+            replacement_observed,
+            before_b_readd_finished,
+            after_b_readd_finished,
+            removal_ok,
+            removal_elapsed.as_millis(),
+            b_elapsed.as_millis(),
+            race_entry_present,
+            race_links_after.len(),
+            removal_detail,
+        ),
+    )?;
+
+    // 6. Missing, empty-container and corrupt backing files have different contracts.
+    let contract_file = targets.join("contract").join("contract.txt");
+    fs::create_dir_all(contract_file.parent().ok_or("contract parent")?)?;
+    fs::write(&contract_file, b"p0 contract fixture")?;
+    restore_recent_from_baseline(&baseline_recent)?;
+    stop_explorer_processes()?;
+    std::thread::sleep(Duration::from_millis(400));
+    let missing_saved = p0.join("contract-recent-before-missing.cfb");
+    fs::copy(&recent_path, &missing_saved)?;
+    fs::remove_file(&recent_path)?;
+    let missing_entries = direct.entries(QuickAccess::RecentFiles);
+    let missing_ui = direct.ui_entries(QuickAccess::RecentFiles);
+    let missing_contains = direct.contains_path(&contract_file, QuickAccess::RecentFiles);
+    let missing_edit = direct.edit(QuickAccess::RecentFiles);
+    let missing_edit_variant = p0_error_variant(&missing_edit);
+    p0_record(
+        &mut report,
+        &mut story,
+        "backing-file",
+        "missing",
+        if missing_edit.is_ok() { "ok" } else { "error" },
+        &missing_edit_variant,
+        &format!(
+            "entries_ok_empty={} ui_ok_empty={} contains_ok_false={} edit={missing_edit_variant}",
+            matches!(&missing_entries, Ok(entries) if entries.is_empty()),
+            matches!(&missing_ui, Ok(entries) if entries.is_empty()),
+            matches!(missing_contains, Ok(false))
+        ),
+    )?;
+    drop(missing_entries);
+    drop(missing_ui);
+    drop(missing_contains);
+    checks.check(
+        "p0.backing_file.missing_query_empty_and_edit_explicit",
+        matches!(direct.entries(QuickAccess::RecentFiles), Ok(entries) if entries.is_empty())
+            && matches!(direct.ui_entries(QuickAccess::RecentFiles), Ok(entries) if entries.is_empty())
+            && matches!(missing_edit, Err(WincentError::DestListMissingBackingFile(path)) if path == recent_path),
+        missing_edit_variant,
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    stop_explorer_processes()?;
+    std::thread::sleep(Duration::from_millis(400));
+    let root_only_cfb = {
+        let mut compound =
+            cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))?;
+        compound.flush()?;
+        compound.into_inner().into_inner()
+    };
+    fs::write(&recent_path, &root_only_cfb)?;
+    let empty_entries = direct.entries(QuickAccess::RecentFiles);
+    let empty_ui = direct.ui_entries(QuickAccess::RecentFiles);
+    let empty_edit_open = direct.edit(QuickAccess::RecentFiles);
+    let empty_edit_open_ok = empty_edit_open.is_ok();
+    let empty_edit_commit = match empty_edit_open {
+        Ok(mut edit) => match edit.add_recent_file(&contract_file) {
+            Ok(_) => edit.commit().map(|_| ()),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let empty_parsed = DestListManager::parse_file(&recent_path);
+    let empty_version = empty_parsed
+        .as_ref()
+        .ok()
+        .map(|parsed| parsed.dest_list().version());
+    let empty_has_entry = empty_parsed.as_ref().ok().is_some_and(|parsed| {
+        parsed
+            .cfb_entries()
+            .iter()
+            .any(|entry| normalized(entry.path()) == normalized(&contract_file))
+    });
+    p0_record(
+        &mut report,
+        &mut story,
+        "backing-file",
+        "root-only-empty-container",
+        if empty_edit_commit.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&empty_edit_commit),
+        &format!(
+            "entries_ok_empty={} ui_ok_empty={} edit_ok={} commit_ok={} version={empty_version:?} entry_present={empty_has_entry}",
+            matches!(&empty_entries, Ok(entries) if entries.is_empty()),
+            matches!(&empty_ui, Ok(entries) if entries.is_empty()),
+            empty_edit_open_ok,
+            empty_edit_commit.is_ok()
+        ),
+    )?;
+    checks.check(
+        "p0.backing_file.empty_container_editable",
+        matches!(empty_entries, Ok(ref entries) if entries.is_empty())
+            && matches!(empty_ui, Ok(ref entries) if entries.is_empty())
+            && empty_edit_open_ok
+            && empty_edit_commit.is_ok()
+            && empty_version == Some(4)
+            && empty_has_entry,
+        (&empty_edit_commit, empty_version, empty_has_entry),
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    stop_explorer_processes()?;
+    std::thread::sleep(Duration::from_millis(400));
+    let zero_destlist_cfb = {
+        let mut compound =
+            cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))?;
+        compound.create_stream("/DestList")?;
+        compound.flush()?;
+        compound.into_inner().into_inner()
+    };
+    fs::write(&recent_path, &zero_destlist_cfb)?;
+    let zero_entries = direct.entries(QuickAccess::RecentFiles);
+    let zero_ui = direct.ui_entries(QuickAccess::RecentFiles);
+    let zero_edit_commit = match direct.edit(QuickAccess::RecentFiles) {
+        Ok(mut edit) => match edit.add_recent_file(&contract_file) {
+            Ok(_) => edit.commit().map(|_| ()),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let zero_parsed = DestListManager::parse_file(&recent_path);
+    let zero_version = zero_parsed
+        .as_ref()
+        .ok()
+        .map(|parsed| parsed.dest_list().version());
+    let zero_has_entry = zero_parsed.as_ref().ok().is_some_and(|parsed| {
+        parsed
+            .cfb_entries()
+            .iter()
+            .any(|entry| normalized(entry.path()) == normalized(&contract_file))
+    });
+    p0_record(
+        &mut report,
+        &mut story,
+        "backing-file",
+        "zero-length-destlist-container",
+        if zero_edit_commit.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+        &p0_error_variant(&zero_edit_commit),
+        &format!(
+            "entries_ok_empty={} ui_ok_empty={} commit_ok={} version={zero_version:?} entry_present={zero_has_entry}",
+            matches!(&zero_entries, Ok(entries) if entries.is_empty()),
+            matches!(&zero_ui, Ok(entries) if entries.is_empty()),
+            zero_edit_commit.is_ok()
+        ),
+    )?;
+    checks.check(
+        "p0.backing_file.zero_length_destlist_editable",
+        matches!(zero_entries, Ok(ref entries) if entries.is_empty())
+            && matches!(zero_ui, Ok(ref entries) if entries.is_empty())
+            && zero_edit_commit.is_ok()
+            && zero_version == Some(4)
+            && zero_has_entry,
+        (&zero_edit_commit, zero_version, zero_has_entry),
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    stop_explorer_processes()?;
+    std::thread::sleep(Duration::from_millis(400));
+    let corrupt_bytes = b"p0 corrupt backing file: not a compound file".to_vec();
+    fs::write(&recent_path, &corrupt_bytes)?;
+    let corrupt_entries = direct.entries(QuickAccess::RecentFiles);
+    let corrupt_ui = direct.ui_entries(QuickAccess::RecentFiles);
+    let corrupt_edit = direct.edit(QuickAccess::RecentFiles);
+    let corrupt_after = fs::read(&recent_path)?;
+    let corrupt_entries_variant = p0_error_variant(&corrupt_entries);
+    let corrupt_ui_variant = p0_error_variant(&corrupt_ui);
+    let corrupt_edit_variant = p0_error_variant(&corrupt_edit);
+    p0_record(
+        &mut report,
+        &mut story,
+        "backing-file",
+        "corrupt",
+        if corrupt_edit.is_ok() { "ok" } else { "error" },
+        &corrupt_edit_variant,
+        &format!(
+            "entries={corrupt_entries_variant} ui={corrupt_ui_variant} edit={corrupt_edit_variant} bytes_unchanged={}",
+            corrupt_after == corrupt_bytes
+        ),
+    )?;
+    checks.check(
+        "p0.backing_file.corrupt_query_and_edit_error_without_write",
+        matches!(corrupt_entries, Err(WincentError::DestListParse(_)))
+            && matches!(corrupt_ui, Err(WincentError::DestListParse(_)))
+            && matches!(corrupt_edit, Err(WincentError::DestListParse(_)))
+            && corrupt_after == corrupt_bytes,
+        (
+            corrupt_entries_variant,
+            corrupt_ui_variant,
+            corrupt_edit_variant,
+        ),
+    )?;
+
+    restore_recent_from_baseline(&baseline_recent)?;
+    checks.check("suite.completed", true, "P0 boundary checks complete")?;
     if checks.failures != 0 {
         return Err(format!("{} / {} checks failed", checks.failures, checks.count).into());
     }

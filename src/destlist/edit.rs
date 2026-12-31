@@ -6,7 +6,8 @@
 //! the byte-level staging modules (`destlist::{add, remove, update, empty}`).
 //! Staged operations never touch the live file.
 //!
-//! [`DestListEditSession::commit`] re-validates the staged image, checks that
+//! [`DestListEditSession::commit`] validates the staged image and serializes
+//! new shortcuts in memory. Under the shared direct-write guard it checks that
 //! the original file snapshot is unchanged, atomically replaces the backing
 //! file, reparses and re-validates the live image, then applies post-commit
 //! Recent-link cleanup/creation and notifies the Shell. Link effects are
@@ -176,7 +177,7 @@ impl DestListEditSession {
                 "pinned folder requires a Frequent Folders edit".to_string(),
             ));
         }
-        let path = path_to_shell_string(path.as_ref())?;
+        let path = super::add::prepare_add_path(path.as_ref(), self.kind)?;
         let entries = self.items()?;
         let mut path_comparisons = PathComparisonCache::default();
         if let Some(existing) = entries
@@ -208,7 +209,7 @@ impl DestListEditSession {
                 "add mode does not match the edit session category".to_string(),
             ));
         }
-        let path = path_to_shell_string(path.as_ref())?;
+        let path = super::add::prepare_add_path(path.as_ref(), self.kind)?;
         let rewritten = super::add::rewrite_add_entry_bytes(
             self.staged.clone(),
             self.kind,
@@ -346,6 +347,8 @@ impl DestListEditSession {
 
     /// Applies the staged backing-file bytes, then applies Recent-link effects.
     ///
+    /// Link serialization precedes replacement. The shared direct-write guard
+    /// spans replacement, verification and shortcut changes for this category.
     /// The backing-file replacement is atomic, but link deletion and creation
     /// are separate post-commit steps. If one of those steps fails, or the
     /// live file cannot be reread/revalidated after replacement, the backing
@@ -371,70 +374,66 @@ impl DestListEditSession {
             &final_paths,
             self.link_cleanup == LinkCleanup::ByKind,
         );
+        let link_plans = creates
+            .iter()
+            .filter(|path| {
+                !self
+                    .linkless_adds
+                    .contains(&normalize_path_lightweight(path))
+            })
+            .map(|path| super::add::prepare_recent_links(path, self.kind, self.timeout))
+            .collect::<WincentResult<Vec<_>>>()?;
 
+        // Keep serialization through live verification and ALL shortcut effects.
+        // A second writer must not re-add a path while this commit deletes links.
+        let guard = super::transaction::DirectWriteGuard::acquire(&self.path)?;
         if self.dirty {
-            let guard = super::transaction::DirectWriteGuard::acquire(&self.path)?;
             super::remove::replace_file_atomically(
                 &self.path,
                 &self.staged,
                 &guard,
                 &self.snapshot,
             )?;
-            drop(guard);
+        } else {
+            // A broad cleanup may have effects even without changed CFB bytes.
+            let _verified = guard.verify_unchanged(&self.path, &self.snapshot)?;
         }
 
-        let live = fs::read(&self.path).map_err(|error| WincentError::DestListPostCommit {
-            step: "read_live_destlist",
-            source: Box::new(WincentError::Io(error)),
+        let live = fs::read(&self.path).map_err(|error| {
+            WincentError::destlist_post_commit(self.qa_type, "read_live_destlist", error.into())
         })?;
         if live != self.staged {
-            return Err(WincentError::DestListPostCommit {
-                step: "compare_live_destlist",
-                source: Box::new(WincentError::DestListParse(
+            return Err(WincentError::destlist_post_commit(
+                self.qa_type,
+                "compare_live_destlist",
+                WincentError::DestListParse(
                     "live DestList bytes differ from the committed image".to_string(),
-                )),
-            });
+                ),
+            ));
         }
         let parsed = parse_bytes_with_kind(live, self.kind).map_err(|source| {
-            WincentError::DestListPostCommit {
-                step: "parse_live_destlist",
-                source: Box::new(source),
-            }
+            WincentError::destlist_post_commit(self.qa_type, "parse_live_destlist", source)
         })?;
         super::validation::validate_editor_input(&parsed, self.kind).map_err(|source| {
-            WincentError::DestListPostCommit {
-                step: "validate_live_destlist",
-                source: Box::new(source),
-            }
+            WincentError::destlist_post_commit(self.qa_type, "validate_live_destlist", source)
         })?;
 
         if self.link_cleanup == LinkCleanup::ByKind {
             delete_recent_links_by_kind(self.kind).map_err(|source| {
-                WincentError::DestListPostCommit {
-                    step: "delete_recent_links_by_kind",
-                    source: Box::new(source),
-                }
+                WincentError::destlist_post_commit(
+                    self.qa_type,
+                    "delete_recent_links_by_kind",
+                    source,
+                )
             })?;
         } else if !deletes.is_empty() {
             delete_recent_links_for_targets(&deletes).map_err(|source| {
-                WincentError::DestListPostCommit {
-                    step: "delete_recent_links",
-                    source: Box::new(source),
-                }
+                WincentError::destlist_post_commit(self.qa_type, "delete_recent_links", source)
             })?;
         }
-        for path in creates {
-            if self
-                .linkless_adds
-                .contains(&normalize_path_lightweight(&path))
-            {
-                continue;
-            }
-            super::add::create_recent_links(&path, self.kind, self.timeout).map_err(|source| {
-                WincentError::DestListPostCommit {
-                    step: "create_recent_links",
-                    source: Box::new(source),
-                }
+        for plan in link_plans {
+            plan.write().map_err(|source| {
+                WincentError::destlist_post_commit(self.qa_type, "create_recent_links", source)
             })?;
         }
         super::add::notify_shell_change();
@@ -540,6 +539,23 @@ mod tests {
     use std::io::{Cursor, Write};
 
     use super::*;
+
+    #[test]
+    fn missing_backing_file_has_a_specific_edit_error() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("missing.automaticDestinations-ms");
+        assert!(matches!(
+            DestListEditSession::open_at(
+                &DestListManager::new(),
+                path.clone(),
+                DestListKind::RecentFiles,
+                QuickAccess::RecentFiles,
+            ),
+            Err(WincentError::DestListMissingBackingFile(missing)) if missing == path
+        ));
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn remove_missing_entry_with_non_ascii_case_variant() -> WincentResult<()> {
