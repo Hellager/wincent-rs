@@ -121,12 +121,30 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -P0Boundaries -IncludeDestListUnitTests -TimeoutSeconds 1800
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -UsageBoundaries -IncludeDestListUnitTests -TimeoutSeconds 2400
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -RemoveItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -ClearStress -TimeoutSeconds 7200
 ```
+
+`-UsageBoundaries` runs native differential experiments on Windows 10 22H2
+build 19045. Fixtures give pinned entries conflicting pin, score and raw orders.
+Cases cover new and existing parents, more than four ordinary candidates,
+29/30/31 seconds, older timestamps, score thresholds, Recent 19/20/21 entries,
+hidden candidates, pin lifecycle, duplicate links and damaged containers.
+Only fixture timestamps change. The VM clock is preserved. Native time and
+score probes use fresh processes to discard caches between fixtures.
+The archive's `usage/` directory contains CFB snapshots, raw fields, independent
+Shell results and measured call intervals. Recovery and native lifecycle cases
+also record exploratory observations without promising automatic repair.
+
+Use `-UsageCases 'score,corruption'` to rerun specific groups. Available names
+are `ordering`, `timing`, `score`, `recent`, `lifecycle` and `corruption`.
+The default runs all six. The selection is recorded in `config.json` and
+`usage.selection`. Passing selected groups does not certify the full matrix.
 
 ## Parameters
 
@@ -146,6 +164,8 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 | `-AddEntries`, `-RemoveItemsStress`, `-EmptyItemsStress` | DestList specialty modes on `full` |
 | `-EditBoundaries` | DestListEditSession preview/discard/commit, occupied backing file share modes, stale/concurrent sessions, and temp-file cleanup boundary experiment on `full` |
 | `-P0Boundaries` | Win10 v4 regression checks for equal shortcut names, path preflight, two-file progress, clear errors, overlapping removal and re-add, and missing/empty/corrupt backing files. Exclusive with other specialty modes on `full`. |
+| `-UsageBoundaries` | Windows 10 22H2 native differential ordering, timing, score, result-window and recovery experiments on `full`. Default host timeout is 2400 seconds. Exclusive with other specialty modes. |
+| `-UsageCases` | Comma-separated group selection for `-UsageBoundaries`. Defaults to all groups. |
 | `-ClearStress` | Large native/direct scoped clear comparison on `full`; exclusive with other specialty modes |
 
 VM credentials can also be supplied with `-Vmx`, `-Vmrun`, `-VmPassword`,

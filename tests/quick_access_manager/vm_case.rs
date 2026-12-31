@@ -9,6 +9,7 @@
 mod clear_stress;
 mod metadata;
 mod shell;
+mod usage_boundaries;
 
 use std::collections::{HashMap, HashSet};
 use std::env;

@@ -8,7 +8,8 @@ param(
     [switch]$RemoveItemsStress,
     [switch]$AddEntries,
     [switch]$EditBoundaries,
-    [switch]$P0Boundaries
+    [switch]$P0Boundaries,
+    [switch]$UsageBoundaries
 )
 
 $ErrorActionPreference = 'Stop'
@@ -108,7 +109,9 @@ try {
         Invoke-ParityCases
         exit 0
     }
-    $case = if ($P0Boundaries) {
+    $case = if ($UsageBoundaries) {
+        'quick_access_manager_diagnostics::usage_boundaries::usage_boundaries_vm'
+    } elseif ($P0Boundaries) {
         'quick_access_manager_diagnostics::p0_boundaries_vm'
     } elseif ($EditBoundaries) {
         'quick_access_manager_diagnostics::edit_boundaries_vm'

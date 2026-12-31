@@ -20,10 +20,13 @@
 //!   `ExplorerSwapBuffer` path, that update moves the entry to the front of the
 //!   raw stream and rewrites ranks (up to four unpinned entries by unsigned
 //!   rank, then remaining entries by descending score). A missing folder is
-//!   created through [`rewrite_add_entry_bytes`]
-//!   with rank placed after existing unpinned entries, existing ranks
-//!   normalized to Explorer's layout, and the action counter advanced by two,
+//!   created through [`rewrite_add_entry_bytes`] and participates in the same
+//!   score selection and rank normalization. Its action counter advances by two,
 //!   matching `SHAddToRecentDocs` parent-folder usage.
+//!   At the observed total-score threshold of 150, usage scales existing scores
+//!   before adding a point and recomputes the counter in raw entry order.
+//!   The first usage in an uninitialized list retains rank -1. An initialized
+//!   empty list already participates in rank normalization.
 //!
 //! Uninitialized files choose the platform default version: v6 on Windows 11
 //! build 22000 and later, v4 otherwise. V6 rewrites create the observed
@@ -80,6 +83,9 @@ const FOLDER_USAGE_COALESCE_WINDOW: u64 = 30 * 10_000_000;
 /// Default value of Explorer's `MFU\UnpinnedDisplayCap` registry setting,
 /// used by `CAutoDestList::SortBySwapBuffer` when the value is absent.
 const UNPINNED_DISPLAY_CAP_DEFAULT: usize = 4;
+
+/// Observed default `CAutoDestListParser::s_decayThreshold` on Windows 10 22H2.
+const FOLDER_USAGE_DECAY_THRESHOLD: f32 = 150.0;
 
 /// Kind of entry or usage record staged by this module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,13 +159,13 @@ pub(super) fn rewrite_add_entry_bytes(
         return Err(WincentError::already_exists(target_path, qa_type));
     }
 
-    let entry_id = next_entry_id(&parsed)?;
-    let shell_link_payload = create_dest_list_shell_link(target_path, timeout)?;
     let version = if parsed.dest_list().version() == 0 {
         default_dest_list_version()?
     } else {
         parsed.dest_list().version()
     };
+    let entry_id = next_entry_id(&parsed, version)?;
+    let shell_link_payload = create_dest_list_shell_link(target_path, timeout)?;
     let old_dest_list = parsed
         .cfb_info()
         .stream("DestList")
@@ -268,7 +274,22 @@ fn rewrite_existing_folder_usage_bytes(
                 .to_vec(),
         );
     }
-    let target_score = existing.score() + 1.0;
+    // _MakeEntryMostRecent runs before _DecayAndAddPoints. Preserve that order
+    // for scalar f32 accumulation, including pinned scores.
+    let usage_indices: Vec<_> = std::iter::once(target_index)
+        .chain((0..entries.len()).filter(|&index| index != target_index))
+        .collect();
+    let mut scores: Vec<_> = usage_indices
+        .iter()
+        .map(|&index| entries[index].score())
+        .collect();
+    let old_counter = f32::from_bits(read_u32(old_dest_list, SCORE_COUNTER_OFFSET)?);
+    let counter = add_folder_usage_point(old_counter, &mut scores);
+    let mut updated_scores = vec![0.0; entries.len()];
+    for (&index, score) in usage_indices.iter().zip(scores) {
+        updated_scores[index] = score;
+        write_u32(&mut raw_entries[index], 0x60, score.to_bits())?;
+    }
     let target_count = existing
         .count()
         .checked_add(1)
@@ -276,7 +297,6 @@ fn rewrite_existing_folder_usage_bytes(
     let target_raw = raw_entries.get_mut(target_index).ok_or_else(|| {
         WincentError::DestListParse("updated folder usage entry is missing".to_string())
     })?;
-    write_u32(target_raw, 0x60, target_score.to_bits())?;
     write_u64(target_raw, 0x64, now)?;
     write_u32(target_raw, 0x74, target_count)?;
 
@@ -288,40 +308,19 @@ fn rewrite_existing_folder_usage_bytes(
             next_order += 1;
         }
     }
-    let entry_score = |index: usize| {
-        if index == target_index {
-            target_score
-        } else {
-            entries[index].score()
-        }
-    };
-    let mut score_sorted: Vec<usize> = (0..entries.len()).collect();
-    score_sorted.sort_by(|&left, &right| {
-        entry_score(right)
-            .total_cmp(&entry_score(left))
-            .then_with(|| raw_order[left].cmp(&raw_order[right]))
-    });
-    let mut leading_unpinned = Vec::with_capacity(UNPINNED_DISPLAY_CAP_DEFAULT);
-    for &index in &score_sorted {
-        if leading_unpinned.len() >= UNPINNED_DISPLAY_CAP_DEFAULT {
-            break;
-        }
-        if !entries[index].is_pinned() {
-            leading_unpinned.push(index);
-        }
-    }
-    leading_unpinned.sort_by_key(|&index| folder_usage_rank_key(entries[index].rank()));
-    let mut is_leading = vec![false; entries.len()];
-    for &index in &leading_unpinned {
-        is_leading[index] = true;
-    }
-    let mut final_order = leading_unpinned;
-    final_order.extend(
-        score_sorted
-            .iter()
-            .copied()
-            .filter(|&index| !is_leading[index]),
-    );
+    let rank_inputs: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            (
+                updated_scores[index],
+                entry.is_pinned(),
+                entry.rank(),
+                raw_order[index],
+            )
+        })
+        .collect();
+    let final_order = folder_usage_order(&rank_inputs);
     for (rank, index) in final_order.into_iter().enumerate() {
         let rank = i32::try_from(rank).map_err(|_| {
             WincentError::DestListParse("Frequent Folder rank overflow".to_string())
@@ -348,11 +347,10 @@ fn rewrite_existing_folder_usage_bytes(
             dest_list_bytes.extend_from_slice(raw);
         }
     }
-    let counter = f32::from_bits(read_u32(&dest_list_bytes, SCORE_COUNTER_OFFSET)?);
     write_u32(
         &mut dest_list_bytes,
         SCORE_COUNTER_OFFSET,
-        (counter + 1.0).to_bits(),
+        counter.to_bits(),
     )?;
     let action = read_u64(&dest_list_bytes, ACTION_COUNT_OFFSET)?
         .checked_add(1)
@@ -373,6 +371,25 @@ fn rewrite_existing_folder_usage_bytes(
 /// Returns whether `now` is outside the folder-usage coalescing window.
 fn should_record_folder_usage(last_visit: Option<u64>, now: u64) -> bool {
     last_visit.is_none_or(|last| now.saturating_sub(last) >= FOLDER_USAGE_COALESCE_WINDOW)
+}
+
+/// Updates scores in native raw order with the visited entry first.
+/// New entries participate with an initial score of zero. The native writer
+/// recomputes the counter even when no scaling is required.
+fn add_folder_usage_point(old_counter: f32, scores: &mut [f32]) -> f32 {
+    let decay = old_counter + 1.0 > FOLDER_USAGE_DECAY_THRESHOLD;
+    let factor = (FOLDER_USAGE_DECAY_THRESHOLD - 1.0) / old_counter;
+    let mut counter = 0.0_f32;
+    for score in scores.iter_mut() {
+        if decay {
+            *score *= factor;
+        }
+        counter += *score;
+    }
+    if let Some(target) = scores.first_mut() {
+        *target += 1.0;
+    }
+    counter + 1.0
 }
 
 /// Creates or updates the standalone Recent `.lnk` shortcuts for `target_path`.
@@ -514,11 +531,16 @@ fn choose_link_path(recent_folder: &Path, stem: &str, target_path: &str) -> Winc
     )))
 }
 
-/// Returns the next unused 64-bit entry id and matching numeric stream suffix.
+/// Selects the next 64-bit entry id and matching numeric stream suffix.
 ///
+/// V4 initialization restarts at id 1, overwriting an orphan stream named `1`
+/// as observed in Explorer. Other orphan streams remain untouched.
 /// The search starts above both the header's last entry id and every parsed
-/// entry id, then skips stream names already present in the CFB container.
-fn next_entry_id(parsed: &AutomaticDestinations) -> WincentResult<u64> {
+/// entry id for initialized lists, then skips names already present in the CFB.
+fn next_entry_id(parsed: &AutomaticDestinations, writer_version: u32) -> WincentResult<u64> {
+    if writer_version == 4 && parsed.dest_list().is_uninitialized() {
+        return Ok(1);
+    }
     let mut id = parsed
         .dest_list()
         .last_entry_id()
@@ -643,7 +665,7 @@ fn build_dest_list(
     let entry_rank = match mode {
         AddMode::RecentFile | AddMode::PinnedFrequentFolder => -1,
         AddMode::FrequentFolder => 0,
-        AddMode::FolderUsage => folder_usage_rank(entries)?,
+        AddMode::FolderUsage => -1,
     };
     write_u64(&mut entry, 0x58, entry_id)?;
     let (score, count) = match mode {
@@ -674,6 +696,8 @@ fn build_dest_list(
     let checksum = entry_crc64(&entry)?;
     write_u64(&mut entry, 0, checksum)?;
 
+    let old_counter = f32::from_bits(read_u32(&adjusted, SCORE_COUNTER_OFFSET)?);
+    let mut counter = old_counter + score;
     match mode {
         AddMode::FrequentFolder => {
             for existing in entries {
@@ -700,7 +724,23 @@ fn build_dest_list(
                 write_u64(&mut adjusted, existing.entry_offset(), checksum)?;
             }
         }
-        AddMode::FolderUsage => normalize_folder_usage_ranks(&mut adjusted, entries)?,
+        AddMode::FolderUsage => {
+            let mut scores = vec![0.0];
+            scores.extend(entries.iter().map(DestListEntry::score));
+            counter = add_folder_usage_point(old_counter, &mut scores);
+            for (existing, score) in entries.iter().zip(&scores[1..]) {
+                write_u32(
+                    &mut adjusted,
+                    existing.entry_offset() + 0x60,
+                    score.to_bits(),
+                )?;
+            }
+            // Explorer checks the parsed version before initializing its first
+            // DestList stream. An uninitialized list keeps the initial rank -1.
+            if !old_dest_list.is_empty() {
+                normalize_folder_usage_ranks(&mut adjusted, entries, &mut entry)?;
+            }
+        }
         AddMode::RecentFile | AddMode::PinnedFrequentFolder => {}
     }
 
@@ -715,12 +755,7 @@ fn build_dest_list(
             .checked_add(1)
             .ok_or_else(|| WincentError::DestListParse("entry count overflow".to_string()))?,
     )?;
-    let old_counter = f32::from_bits(read_u32(&adjusted, SCORE_COUNTER_OFFSET)?);
-    write_u32(
-        &mut result,
-        SCORE_COUNTER_OFFSET,
-        (old_counter + score).to_bits(),
-    )?;
+    write_u32(&mut result, SCORE_COUNTER_OFFSET, counter.to_bits())?;
     write_u64(&mut result, LAST_ENTRY_ID_OFFSET, entry_id)?;
     let action = read_u64(&adjusted, ACTION_COUNT_OFFSET)?;
     let action_increment = match mode {
@@ -747,76 +782,60 @@ fn build_dest_list(
     Ok((result, stream_name))
 }
 
-/// Returns Explorer's rank for a newly created parent-folder usage entry.
-///
-/// Explorer appends the new usage entry after all existing unpinned entries.
-fn folder_usage_rank(entries: &[DestListEntry]) -> WincentResult<i32> {
-    let unpinned = entries.iter().filter(|entry| !entry.is_pinned()).count();
-    i32::try_from(unpinned)
-        .map_err(|_| WincentError::DestListParse("Frequent Folder rank overflow".to_string()))
-}
-
 /// Sorts ranks with Explorer's unsigned comparison, placing legacy negative
 /// ranks after nonnegative ranks.
 fn folder_usage_rank_key(rank: i32) -> u32 {
     rank as u32
 }
 
-/// Rewrites existing rank fields to the layout produced by Explorer when a
-/// new parent-folder usage entry is inserted.
-///
-/// Existing unpinned entries are ordered by rank (negative legacy ranks last),
-/// then the new usage entry, then pinned entries in descending score order,
-/// with contiguous ranks assigned across the resulting sequence.
+/// Produces ExplorerSwapBuffer order from (score, pinned, rank, raw position).
+/// The four highest-scoring unpinned candidates lead in unsigned rank order.
+/// All remaining entries follow in descending score order, with raw-order ties.
+fn folder_usage_order(entries: &[(f32, bool, i32, usize)]) -> Vec<usize> {
+    let mut score_sorted: Vec<_> = (0..entries.len()).collect();
+    score_sorted.sort_by(|&left, &right| {
+        entries[right]
+            .0
+            .total_cmp(&entries[left].0)
+            .then_with(|| entries[left].3.cmp(&entries[right].3))
+    });
+    let mut leading: Vec<_> = score_sorted
+        .iter()
+        .copied()
+        .filter(|&index| !entries[index].1)
+        .take(UNPINNED_DISPLAY_CAP_DEFAULT)
+        .collect();
+    leading.sort_by_key(|&index| folder_usage_rank_key(entries[index].2));
+    let mut selected = vec![false; entries.len()];
+    for &index in &leading {
+        selected[index] = true;
+    }
+    leading.extend(score_sorted.into_iter().filter(|&index| !selected[index]));
+    leading
+}
+
+/// Applies the same swap-buffer ordering to a new parent and existing entries.
+/// A new parent starts unranked at the front of the raw list. It competes for
+/// the four leading slots by score, including when more candidates already exist.
 fn normalize_folder_usage_ranks(
     adjusted: &mut [u8],
     entries: &[DestListEntry],
+    new_entry: &mut [u8],
 ) -> WincentResult<()> {
-    let mut unpinned: Vec<_> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| !entry.is_pinned())
-        .collect();
-    unpinned.sort_by_key(|(index, entry)| (folder_usage_rank_key(entry.rank()), *index));
-    let mut pinned: Vec<_> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.is_pinned())
-        .collect();
-    pinned.sort_by(|(left_index, left), (right_index, right)| {
-        right
-            .score()
-            .total_cmp(&left.score())
-            .then_with(|| left_index.cmp(right_index))
-    });
-
-    let unpinned_count = i32::try_from(unpinned.len())
-        .map_err(|_| WincentError::DestListParse("Frequent Folder rank overflow".to_string()))?;
-    let pinned_start = unpinned_count
-        .checked_add(1)
-        .ok_or_else(|| WincentError::DestListParse("Frequent Folder rank overflow".to_string()))?;
-
-    let mut assigned = Vec::with_capacity(entries.len());
-    for (rank, (_, entry)) in unpinned.into_iter().enumerate() {
-        assigned.push((
-            entry,
-            i32::try_from(rank).map_err(|_| {
-                WincentError::DestListParse("Frequent Folder rank overflow".to_string())
-            })?,
-        ));
+    let mut rank_inputs = vec![(1.0, false, -1, 0)];
+    for (index, entry) in entries.iter().enumerate() {
+        let score = f32::from_bits(read_u32(adjusted, entry.entry_offset() + 0x60)?);
+        rank_inputs.push((score, entry.is_pinned(), entry.rank(), index + 1));
     }
-    for (offset, (_, entry)) in pinned.into_iter().enumerate() {
-        let rank = pinned_start
-            .checked_add(i32::try_from(offset).map_err(|_| {
-                WincentError::DestListParse("Frequent Folder rank overflow".to_string())
-            })?)
-            .ok_or_else(|| {
-                WincentError::DestListParse("Frequent Folder rank overflow".to_string())
-            })?;
-        assigned.push((entry, rank));
-    }
-
-    for (entry, rank) in assigned {
+    for (rank, index) in folder_usage_order(&rank_inputs).into_iter().enumerate() {
+        let rank = i32::try_from(rank).map_err(|_| {
+            WincentError::DestListParse("Frequent Folder rank overflow".to_string())
+        })?;
+        if index == 0 {
+            write_i32(new_entry, 0x70, rank)?;
+            continue;
+        }
+        let entry = &entries[index - 1];
         let end = entry
             .entry_offset()
             .checked_add(entry.entry_len())
@@ -1277,17 +1296,20 @@ mod tests {
     }
 
     #[test]
-    fn initializes_v4_with_an_orphan_numeric_stream() -> WincentResult<()> {
+    fn initializes_v4_by_replacing_only_the_first_orphan_numeric_stream() -> WincentResult<()> {
         let mut cfb =
             ::cfb::CompoundFile::create_with_version(::cfb::Version::V3, Cursor::new(Vec::new()))?;
         cfb.create_stream("/DestList")?;
         cfb.create_stream("/1")?.write_all(b"orphan")?;
+        cfb.create_stream("/2")?.write_all(b"keep-orphan")?;
         cfb.flush()?;
         let original = cfb.into_inner().into_inner();
         let parsed = parse_bytes_with_kind(original.clone(), DestListKind::RecentFiles)?;
         super::super::validation::validate_editor_input(&parsed, DestListKind::RecentFiles)?;
-        let entry_id = next_entry_id(&parsed)?;
-        assert_eq!(entry_id, 2);
+        let entry_id = next_entry_id(&parsed, 4)?;
+        assert_eq!(entry_id, 1);
+        // The unverified v6 initialization path keeps its existing allocator.
+        assert_eq!(next_entry_id(&parsed, 6)?, 3);
         let numeric = shell_link_with_tracker();
         let (dest_list, stream_name) = build_dest_list(
             &[],
@@ -1303,8 +1325,14 @@ mod tests {
         let result = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
         assert_eq!(result.dest_list().version(), 4);
         assert_eq!(result.dest_list().entries().len(), 1);
-        assert!(result.cfb_info().stream("1").is_some());
-        assert!(result.cfb_info().stream("2").is_some());
+        assert_eq!(
+            result.cfb_info().stream("1").map(|stream| stream.data()),
+            Some(numeric.as_slice()),
+        );
+        assert_eq!(
+            result.cfb_info().stream("2").map(|stream| stream.data()),
+            Some(b"keep-orphan".as_slice()),
+        );
         Ok(())
     }
 
@@ -1488,6 +1516,31 @@ mod tests {
     }
 
     #[test]
+    fn first_folder_usage_preserves_unranked_state_until_stream_is_initialized() -> WincentResult<()>
+    {
+        let (dest_list, _) = build_dest_list(
+            &[],
+            &[],
+            "C:\\Work",
+            &shell_link_with_tracker(),
+            DestListKind::FrequentFolders,
+            4,
+            1,
+            AddMode::FolderUsage,
+        )?;
+        assert_eq!(read_u32(&dest_list, 0)?, 4);
+        assert_eq!(read_u32(&dest_list, ENTRY_COUNT_OFFSET)?, 1);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x70)?, u32::MAX);
+        assert_eq!(read_u32(&dest_list, DEST_LIST_HEADER_LEN + 0x74)?, 1);
+        assert_eq!(
+            read_u32(&dest_list, SCORE_COUNTER_OFFSET)?,
+            1.0_f32.to_bits()
+        );
+        assert_eq!(read_u64(&dest_list, ACTION_COUNT_OFFSET)?, 2);
+        Ok(())
+    }
+
+    #[test]
     fn frequent_add_shifts_only_unpinned_ranks() -> WincentResult<()> {
         let (original, parsed) = frequent_cfb_with_pinned_ranks()?;
         let old_dest_list = parsed
@@ -1583,6 +1636,98 @@ mod tests {
         ));
         assert!(should_record_folder_usage(Some(now - 30 * 10_000_000), now));
         assert!(should_record_folder_usage(None, now));
+    }
+
+    #[test]
+    fn folder_usage_decay_matches_native_float_bits() {
+        // Native 19045.6466 vectors, raw pin order 0, 2, 1.
+        let mut existing = [90.0, 10.0, 30.0, 20.0];
+        assert_eq!(
+            add_folder_usage_point(150.0, &mut existing).to_bits(),
+            0x4316_0000
+        );
+        assert_eq!(
+            existing.map(f32::to_bits),
+            [0x42b4_cccd, 0x411e_eeef, 0x41ee_6666, 0x419e_eeef],
+        );
+        let mut new_parent = [0.0, 90.0, 10.0, 30.0, 20.0];
+        assert_eq!(
+            add_folder_usage_point(150.0, &mut new_parent).to_bits(),
+            0x4316_0000,
+        );
+        assert_eq!(
+            new_parent.map(f32::to_bits),
+            [
+                0x3f80_0000,
+                0x42b2_cccd,
+                0x411e_eeef,
+                0x41ee_6666,
+                0x419e_eeef
+            ],
+        );
+        let mut above_threshold = [91.0, 10.0, 30.0, 20.0];
+        assert_eq!(
+            add_folder_usage_point(151.0, &mut above_threshold).to_bits(),
+            0x4316_0000,
+        );
+        assert_eq!(
+            above_threshold.map(f32::to_bits),
+            [0x42b5_96e3, 0x411d_e17c, 0x41ec_d239, 0x419d_e17c],
+        );
+    }
+
+    #[test]
+    fn folder_usage_does_not_decay_at_exact_threshold() {
+        let mut scores = [89.0, 10.0, 30.0, 20.0];
+        assert_eq!(add_folder_usage_point(149.0, &mut scores), 150.0);
+        assert_eq!(scores, [90.0, 10.0, 30.0, 20.0]);
+        // The native loop recomputes the total from entries.
+        let mut inconsistent = [3.0, 10.0];
+        assert_eq!(add_folder_usage_point(100.0, &mut inconsistent), 14.0);
+    }
+
+    #[test]
+    fn new_parent_competes_for_four_slots_and_sorts_remaining_pins_by_score() -> WincentResult<()> {
+        // Win10 19045.6466 native fixture. Pin order, score order and raw
+        // order disagree. Six normal candidates exceed the swap-buffer cap.
+        let (_, parsed) = frequent_cfb_with_scored_entries(&[
+            (9, "C:\\Work\\U5", -1, 5, 8.0, 5),
+            (8, "C:\\Work\\U4", -1, 4, 7.0, 5),
+            (7, "C:\\Work\\U3", -1, 3, 6.0, 5),
+            (6, "C:\\Work\\U2", -1, 2, 5.0, 5),
+            (5, "C:\\Work\\U1", -1, 1, 4.0, 5),
+            (4, "C:\\Work\\U0", -1, 0, 3.0, 5),
+            (1, "C:\\Work\\P0", 0, 20, 10.0, 0),
+            (3, "C:\\Work\\P2", 2, 18, 30.0, 0),
+            (2, "C:\\Work\\P1", 1, 19, 20.0, 0),
+        ])?;
+        let target = "C:\\Work\\NewParent";
+        let new_len = ENTRY_FIXED_LEN + target.encode_utf16().count() * 2 + 4;
+        let (bytes, _) = build_dest_list(
+            parsed.cfb_entries(),
+            parsed
+                .cfb_info()
+                .stream("DestList")
+                .expect("fixture stream")
+                .data(),
+            target,
+            &shell_link_with_tracker(),
+            DestListKind::FrequentFolders,
+            4,
+            10,
+            AddMode::FolderUsage,
+        )?;
+        assert_eq!(read_u32(&bytes, DEST_LIST_HEADER_LEN + 0x70)?, 9);
+        let expected = [3, 2, 1, 0, 7, 8, 6, 4, 5];
+        for (entry, rank) in parsed.cfb_entries().iter().zip(expected) {
+            assert_eq!(
+                read_u32(&bytes, entry.entry_offset() + new_len + 0x70)?,
+                rank,
+                "{}",
+                entry.path(),
+            );
+        }
+        Ok(())
     }
 
     #[test]

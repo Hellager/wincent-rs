@@ -111,12 +111,25 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -P0Boundaries -TimeoutSeconds 1800
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
+    -UsageBoundaries -IncludeDestListUnitTests -TimeoutSeconds 2400
+pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -RemoveItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -EmptyItemsStress -IncludeDestListUnitTests -TimeoutSeconds 7200
 pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
     -ClearStress -TimeoutSeconds 7200
 ```
+
+`-UsageBoundaries` 对应 Windows 10 22H2 build 19045 的差分实验。它构造 pin order、
+score、原始条目顺序互相冲突的固定项，验证新增/已有父目录、超过四个普通候选、
+29/30/31 秒、长期未访问、总分阈值、Recent 19/20/21 条与隐藏补位、固定生命周期、
+重复链接和损坏容器。时间通过 guest 内的 CFB fixture 调整，VM 时钟保持原值。
+每次原生时间/分数探测使用新进程，避免跨 fixture 的进程内缓存。`evidence.zip`
+内 `usage/` 保存操作前后 CFB、原始字段、独立 Shell 结果和时间区间。
+损坏恢复与原生生命周期部分同时记录观察结果，不代表所有状态都承诺自动修复。
+可用 `-UsageCases 'score,corruption'` 单独重跑分组。可选名称为 `ordering`、
+`timing`、`score`、`recent`、`lifecycle`、`corruption`，默认执行全部六组。
+所选分组写入 `config.json` 和 `usage.selection`，分组通过不代表完整矩阵通过。
 
 ## 参数
 
@@ -136,6 +149,8 @@ pwsh -File tests/vm/run_vm_suite.ps1 -Suite full -Profile win10-22h2 `
 | `-AddEntries`、`-RemoveItemsStress`、`-EmptyItemsStress` | `full` 的 DestList 专项模式 |
 | `-EditBoundaries` | `full` 的 `DestListEditSession` preview/discard/commit、原 CFB 占用共享模式、stale/并发 session 与临时文件清理边界试验 |
 | `-P0Boundaries` | `full` 的 Win10 v4 写入回归（同名链接、路径预检、双表提交进度、清空分阶段错误、写锁交错、缺失/空/损坏容器）；与其他专项模式互斥 |
+| `-UsageBoundaries` | `full` 的 Win10 22H2 原生差分实验，涵盖排序、访问窗口、分数阈值、Recent 窗口及恢复观察；默认宿主超时 2400 秒，与其他专项模式互斥 |
+| `-UsageCases` | 与 `-UsageBoundaries` 配合，以逗号分隔选择分组；默认全部执行 |
 | `-ClearStress` | `full` 的原生/直接大规模分类清空对比；与其他专项模式互斥 |
 
 VM 凭据也可以通过 `-Vmx`、`-Vmrun`、`-VmPassword`、`-GuestUser` 和

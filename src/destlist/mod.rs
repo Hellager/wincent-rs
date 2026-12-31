@@ -146,6 +146,11 @@ impl DestListItemUpdate {
     }
 
     /// Sets the raw pin status written at entry offset `0x6c`.
+    ///
+    /// Other entry fields retain their values. The observed Windows 10 22H2
+    /// Shell unpin operation also clears the access count. To request that
+    /// field combination directly, pair `with_pin_status(-1)` with
+    /// [`Self::with_access_count`] set to zero.
     #[must_use]
     pub const fn with_pin_status(mut self, pin_status: i32) -> Self {
         self.pin_status = Some(pin_status);

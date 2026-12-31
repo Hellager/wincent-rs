@@ -181,11 +181,17 @@ try {
     if ($config.add_entries) { $runnerArgs += '-AddEntries' }
     if ($config.edit_boundaries) { $runnerArgs += '-EditBoundaries' }
     if ($config.p0_boundaries) { $runnerArgs += '-P0Boundaries' }
+    if ($config.usage_boundaries) {
+        $runnerArgs += '-UsageBoundaries'
+        $env:WINCENT_USAGE_CASES = [string]$config.usage_cases
+    }
     $process = Start-Process -FilePath 'powershell.exe' `
         -ArgumentList $runnerArgs `
         -PassThru -WindowStyle Hidden
     $testTimeoutMs = if ($config.remove_items_stress -or $config.clear_stress) {
         3600000
+    } elseif ($config.usage_boundaries) {
+        1800000
     } elseif ($config.suite -eq 'parity') { 1500000 } else { 900000 }
     if (-not $process.WaitForExit($testTimeoutMs)) {
         throw "Test executable exceeded $($testTimeoutMs / 1000) seconds"

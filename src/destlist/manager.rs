@@ -242,12 +242,18 @@ impl DestListManager {
     /// Also records parent-folder usage in Frequent Folders, coalescing visits
     /// within 30 seconds as observed for `SHAddToRecentDocs`. Existing parent
     /// entries are moved to the front of the raw stream and ranks are rewritten
-    /// with Explorer's `ExplorerSwapBuffer` layout (the first four unpinned
-    /// entries by unsigned rank, then remaining entries by descending score);
-    /// missing parent entries are inserted after existing unpinned entries with
-    /// pinned entries in descending score order, and the Frequent action counter
-    /// advances by two. The two files cannot be committed atomically; a failure
-    /// in the second commit leaves Recent added.
+    /// with Explorer's `ExplorerSwapBuffer` layout. The four highest-scoring
+    /// unpinned candidates lead in unsigned rank order, followed by remaining
+    /// entries in descending score order. Missing parents participate in this
+    /// selection with score one and an initial unranked position. The first
+    /// parent in an uninitialized list retains rank -1 until a later update.
+    /// V4 initialization starts at entry id 1 and replaces an orphan numeric
+    /// stream with that name. Other orphan streams are retained.
+    /// With the observed default total-score threshold of 150, an added usage point
+    /// triggers proportional score decay when the total would exceed it.
+    /// Pinned scores participate in decay. Creating a parent advances the
+    /// Frequent action counter by two. The two files cannot
+    /// be committed atomically. A failure in the second commit leaves Recent added.
     ///
     /// Unlike the Shell-backed
     /// [`QuickAccessManager::add_item`](crate::QuickAccessManager::add_item),

@@ -53,10 +53,17 @@
   `SHAddToRecentDocs` layout: visits coalesce within 30 seconds, an existing
   parent entry is moved to the front of the raw stream and ranks are rewritten
   with Explorer's `ExplorerSwapBuffer` layout (up to four unpinned entries by
-  unsigned rank, then remaining entries by descending score), a new entry is
-  placed after existing unpinned entries, unpinned ranks are normalized with
-  legacy negative ranks last, pinned ranks are renumbered after them by
-  descending score, and the action counter advances by two.
+  unsigned rank, then remaining entries by descending score). New parent entries
+  participate in the same score selection and rank normalization, including
+  lists with more than four ordinary candidates. Pinned ranks follow score
+  order independently of their display pin order. Creating a parent advances
+  the action counter by two. At the observed total-score threshold of 150,
+  parent usage scales existing scores, including pinned entries, before adding
+  the usage point and recomputing the header total in raw entry order. First
+  usage in an uninitialized list keeps rank -1, while an initialized empty
+  list normalizes the first entry to rank 0. V4 initialization restarts entry
+  ids at 1, replacing an orphan numeric stream named `1` while retaining the
+  other streams, as observed in the native writer.
 - Documented that Shell-backed Recent Files removal is a logical block whose
   entry, numeric stream, and shortcut remain and whose re-add does not restore
   visibility, while `DestListManager::remove_entry` performs a physical removal

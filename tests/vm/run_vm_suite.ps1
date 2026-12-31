@@ -22,6 +22,8 @@ param(
     [switch]$AddEntries,
     [switch]$EditBoundaries,
     [switch]$P0Boundaries,
+    [switch]$UsageBoundaries,
+    [string]$UsageCases = '',
     [ValidateSet('all', 'add', 'get')][string]$Benchmark = 'all',
     [string]$Series = '',
     [int]$AddIterations = 0,
@@ -43,13 +45,23 @@ Import-Module (Join-Path $PSScriptRoot 'VmHarness.psm1') -Force -DisableNameChec
 if ($IncludeDestListUnitTests -and $Suite -notin @('full', 'parity')) {
     throw '-IncludeDestListUnitTests requires -Suite full or parity'
 }
+if ($UsageCases) {
+    if (-not $UsageBoundaries) { throw '-UsageCases requires -UsageBoundaries' }
+    $selectedUsageCases = @($UsageCases.Split(',') | ForEach-Object { $_.Trim() })
+    $knownUsageCases = @('ordering', 'timing', 'score', 'recent', 'lifecycle', 'corruption')
+    if (@($selectedUsageCases | Where-Object { $_ -cnotin $knownUsageCases }).Count -or
+        @($selectedUsageCases | Select-Object -Unique).Count -ne $selectedUsageCases.Count) {
+        throw '-UsageCases requires unique comma-separated usage group names'
+    }
+    $UsageCases = $selectedUsageCases -join ','
+}
 if ($Suite -ne 'full' -and ($EmptyItemsStress -or
     $ClearStress -or $RemoveItemsStress -or $AddEntries -or $EditBoundaries -or
-    $P0Boundaries)) {
+    $P0Boundaries -or $UsageBoundaries)) {
     throw 'DestList specialty switches require -Suite full'
 }
 if (@($EmptyItemsStress, $ClearStress, $RemoveItemsStress, $AddEntries, $EditBoundaries,
-    $P0Boundaries | Where-Object { $_ }).Count -gt 1) {
+    $P0Boundaries, $UsageBoundaries | Where-Object { $_ }).Count -gt 1) {
     throw 'Select only one DestList specialty mode'
 }
 if ($Suite -ne 'bench' -and $Benchmark -ne 'all') {
@@ -69,8 +81,12 @@ if ($Suite -eq 'parity' -and ($Vm.Profile.expected_destlist -ne 'v4' -or
     -not $Vm.Profile.recent_tracking)) {
     throw 'Parity requires a Windows 10 v4 profile with native Recent tracking'
 }
+if ($UsageBoundaries -and ($Vm.Profile.platform -ne 'win10' -or
+    $Vm.Profile.min_build -ne 19045 -or $Vm.Profile.max_build -ne 19045)) {
+    throw 'Usage boundary reference experiments require the Windows 10 22H2 profile'
+}
 if (($Suite -eq 'parity' -or $ClearStress -or $EmptyItemsStress -or $RemoveItemsStress -or $AddEntries -or
-    $EditBoundaries -or $P0Boundaries) -and $Vm.Profile.direct_write -ne 'supported') {
+    $EditBoundaries -or $P0Boundaries -or $UsageBoundaries) -and $Vm.Profile.direct_write -ne 'supported') {
     throw "DestList specialty modes require a profile with supported direct writes"
 }
 New-WincentEvidenceDirectory -Suite $Suite -EvidenceDir $EvidenceDir | Out-Null
@@ -116,6 +132,8 @@ function Invoke-QamSuite {
         [switch]$DirectAdd,
         [switch]$EditBoundary,
         [switch]$P0Boundary,
+        [switch]$UsageBoundary,
+        [string]$UsageCaseSelection = '',
         [int]$Timeout
     )
     $Vm = Get-WincentVmContext
@@ -150,6 +168,8 @@ function Invoke-QamSuite {
         add_entries = [bool]$DirectAdd
         edit_boundaries = [bool]$EditBoundary
         p0_boundaries = [bool]$P0Boundary
+        usage_boundaries = [bool]$UsageBoundary
+        usage_cases = $UsageCaseSelection
         source_commit = $commit
         suite = $SuiteName
         min_build = $Vm.Profile.min_build
@@ -176,9 +196,9 @@ function Invoke-QamSuite {
     }
     $nextStage = 0
     while (-not (Test-WincentGuestPath "$guestRoot\finished.txt")) {
-        # Parity failures still need the guest's finally block to produce
+        # Differential failures still need the guest's finally block to produce
         # restoration evidence and the archive with the failing case's reports.
-        if ($SuiteName -ne 'parity') {
+        if ($SuiteName -ne 'parity' -and -not $UsageBoundary) {
             foreach ($failurePath in $failures) {
                 if (Test-WincentGuestPath $failurePath) {
                     throw "guest reported failure: $failurePath"
@@ -525,8 +545,10 @@ try {
                 -StressEmpty:$EmptyItemsStress -StressClear:$ClearStress `
                 -StressRemove:$RemoveItemsStress `
                 -DirectAdd:$AddEntries -EditBoundary:$EditBoundaries `
-                -P0Boundary:$P0Boundaries `
-                -Timeout $(if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } else { 1500 })
+                -P0Boundary:$P0Boundaries -UsageBoundary:$UsageBoundaries `
+                -UsageCaseSelection $UsageCases `
+                -Timeout $(if ($TimeoutSeconds -gt 0) { $TimeoutSeconds }
+                    elseif ($UsageBoundaries) { 2400 } else { 1500 })
         }
         'bench' {
             $addIters = if ($AddIterations -gt 0) { $AddIterations } else {
