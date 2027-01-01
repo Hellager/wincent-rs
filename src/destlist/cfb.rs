@@ -162,6 +162,42 @@ pub(super) fn replace_stream(
     Ok(compound.into_inner().into_inner())
 }
 
+/// Rewrites one stream and removes optional numeric streams from a CFB image.
+///
+/// Explorer's `_DecayAndAddPoints` maintenance and `AddItem` overflow cleanup
+/// remove entries together with their numeric Shell Link streams.
+pub(super) fn replace_stream_and_remove_streams(
+    original: Vec<u8>,
+    stream_path: &str,
+    contents: &[u8],
+    remove_streams: &[String],
+) -> WincentResult<Vec<u8>> {
+    let mut compound = ::cfb::CompoundFile::open(Cursor::new(original))
+        .map_err(|error| WincentError::DestListParse(format!("failed to open CFB: {error}")))?;
+    {
+        let mut stream = compound.create_stream(stream_path).map_err(|error| {
+            WincentError::DestListParse(format!("failed to replace {stream_path}: {error}"))
+        })?;
+        stream.write_all(contents).map_err(WincentError::Io)?;
+    }
+    for name in remove_streams {
+        let path = if name.starts_with('/') {
+            name.clone()
+        } else {
+            format!("/{name}")
+        };
+        if compound.exists(&path) {
+            compound.remove_stream(&path).map_err(|error| {
+                WincentError::DestListParse(format!(
+                    "failed to remove numeric stream {path}: {error}"
+                ))
+            })?;
+        }
+    }
+    compound.flush().map_err(WincentError::Io)?;
+    Ok(compound.into_inner().into_inner())
+}
+
 /// Maps a `cfb` entry to the raw CFB directory object type.
 fn cfb_object_type(entry: &::cfb::Entry) -> u8 {
     if entry.is_root() {

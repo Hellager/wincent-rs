@@ -95,6 +95,9 @@ pub const DEFAULT_FREQUENT_FOLDERS_NORMAL_SLOTS: i32 = 4;
 pub const FREQUENT_FOLDERS_MIN_ACCESS_COUNT: u32 = 3;
 
 const DEST_LIST_HEADER_LEN: usize = 0x20;
+/// `_IsValidHeader` in `windows.storage.dll` rejects headers declaring more
+/// than `0x7D0` entries. The same limit is confirmed in Windows 11 25H2.
+pub(super) const MAX_DEST_LIST_ENTRY_COUNT: usize = 0x7D0;
 const HEADER_VERSION_OFFSET: usize = 0x00;
 const HEADER_ENTRY_COUNT_OFFSET: usize = 0x04;
 const HEADER_PINNED_COUNT_OFFSET: usize = 0x08;
@@ -901,10 +904,12 @@ pub struct DestListEntry {
     pub(crate) sps_size: Option<u32>,
     /// Field at entry offset `0x78` for v4/v6.
     ///
-    /// In observed Windows 10 v4, a nonzero value hides Recent Files and
-    /// unpinned Frequent Folders candidates. Pinned Frequent entries bypass
-    /// this field check in both build 17763.1 and build 19045.6466. Its meaning
-    /// in other DestList versions remains unconfirmed.
+    /// In observed Windows 10 v4, a nonzero low byte hides Recent Files and
+    /// unpinned Frequent Folders candidates. Windows 11 25H2
+    /// `GetItemsMatchingLinks` confirms the same byte-wise test. Pinned
+    /// Frequent entries bypass this field check in both build 17763.1 and
+    /// build 19045.6466. Its meaning in other DestList versions remains
+    /// unconfirmed.
     pub(crate) hide: Option<u32>,
     /// Reserved field at entry offset `0x7c` for v4/v6.
     pub(crate) reserved_7c: Option<u32>,
@@ -1089,7 +1094,7 @@ impl DestListEntry {
     ///
     /// Windows 10 v4 experiments independently varied this field and confirmed
     /// that `0` leaves an ordinary Recent or unpinned Frequent candidate
-    /// enabled, while a nonzero value marks that candidate hidden. A pinned
+    /// enabled, while a nonzero low byte marks that candidate hidden. A pinned
     /// Frequent entry can remain visible despite a nonzero value, so this is
     /// not a complete UI visibility field. Its meaning in other DestList
     /// versions is unconfirmed.
@@ -1100,16 +1105,16 @@ impl DestListEntry {
 
     /// Returns the observed Windows 10 v4 ordinary-candidate hidden state.
     ///
-    /// `Some(true)` means `hide` is nonzero and filters an ordinary
-    /// Recent or unpinned Frequent candidate. `Some(false)` means this field
-    /// does not filter that candidate. This is not a complete UI visibility
-    /// result: pinned Frequent entries bypass this field, while invalid
+    /// `Some(true)` means the low byte of `hide` is nonzero and filters an
+    /// ordinary Recent or unpinned Frequent candidate. `Some(false)` means
+    /// this field does not filter that candidate. This is not a complete UI
+    /// visibility result: pinned Frequent entries bypass this field, while invalid
     /// checksums or scores, missing or invalid Shell Link streams, hidden file
     /// attributes, deduplication, result windows, and Frequent slot rules can
     /// independently affect the final result.
     #[must_use]
     pub fn ordinary_candidate_hidden(&self) -> Option<bool> {
-        self.hide.map(|value| value != 0)
+        self.hide.map(|value| value & 0xff != 0)
     }
 
     /// Reserved field at entry offset `0x7c` for v4/v6.
@@ -1453,7 +1458,7 @@ fn recent_file_entries(entries: &[DestListEntry], rules: &DestListRuleSet) -> Ve
 
 /// Applies the optional `reserved_78` hidden-candidate filter.
 fn entry_passes_reserved_78_filter(entry: &DestListEntry, rules: &DestListRuleSet) -> bool {
-    !rules.hide_entries_with_reserved_78 || entry.hide.unwrap_or(0) == 0
+    !rules.hide_entries_with_reserved_78 || entry.hide.unwrap_or(0) & 0xff == 0
 }
 
 /// Checks for a `.automaticDestinations-ms` file name suffix.
@@ -1635,6 +1640,11 @@ fn parse_dest_list(cfb: &CompoundFile) -> WincentResult<DestList> {
 
     let entry_count = read_u32(dest_list, HEADER_ENTRY_COUNT_OFFSET)
         .map_err(WincentError::DestListParse)? as usize;
+    if entry_count > MAX_DEST_LIST_ENTRY_COUNT {
+        return Err(WincentError::DestListParse(format!(
+            "DestList header entry count {entry_count} exceeds the Explorer limit of {MAX_DEST_LIST_ENTRY_COUNT}"
+        )));
+    }
     let pinned_entry_count =
         read_u32(dest_list, HEADER_PINNED_COUNT_OFFSET).map_err(WincentError::DestListParse)?;
     let header_counter_raw =
@@ -2526,6 +2536,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_bytes_rejects_header_entry_count_above_explorer_limit() {
+        let mut header = build_empty_dest_list(4);
+        write_u32(&mut header, 4, 2001);
+        let result = parse_bytes(build_minimal_cfb_from_dest_list(header));
+
+        assert!(
+            matches!(&result, Err(WincentError::DestListParse(message)) if message.contains("2000")),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[test]
     fn parse_bytes_accepts_empty_v4_and_v6_dest_lists() {
         for version in [4, 6] {
             let parsed = parse_bytes(build_minimal_cfb_from_dest_list(build_empty_dest_list(
@@ -2629,6 +2651,25 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn reserved_78_visibility_uses_only_the_low_byte() {
+        let mut upper_bytes_only = dest_list_entry_for_test("C:\\Visible", 1, 1, -1, 1, None);
+        upper_bytes_only.hide = Some(0x0000_0100);
+        assert_eq!(upper_bytes_only.ordinary_candidate_hidden(), Some(false));
+        assert_eq!(
+            visible_entries_for_kind(
+                &dest_list_for_test(4, vec![upper_bytes_only]),
+                DestListKind::RecentFiles,
+            )
+            .len(),
+            1
+        );
+
+        let mut hidden = dest_list_entry_for_test("C:\\Hidden", 1, 1, -1, 1, None);
+        hidden.hide = Some(0x0000_0101);
+        assert_eq!(hidden.ordinary_candidate_hidden(), Some(true));
     }
 
     #[test]

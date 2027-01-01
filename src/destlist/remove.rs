@@ -4,16 +4,15 @@
 //! `DestListEditSession::remove_entry` in `destlist/edit.rs`. It accepts the
 //! editor states permitted by `destlist::validation::validate_editor_input`,
 //! removes every DestList entry whose resolved or raw path matches the target,
-//! updates the header counters, compacts Frequent Folders rank and pin order,
-//! deletes the matching numeric Shell Link streams, and returns a rewritten
-//! CFB image. Recent removal leaves retained entries untouched; Frequent
-//! removal shifts retained rank/pin-order fields and recomputes their CRC-64
-//! checksums.
+//! updates the header counters, deletes the matching numeric Shell Link
+//! streams, and returns a rewritten CFB image. Retained entry fields and
+//! checksums are preserved byte-for-byte, matching Explorer's physical
+//! `RemoveMatchingEntry`; the action counter advances once per removed entry
+//! for both list kinds.
 //!
 //! DestList v4 and v6 share the entry layout and removal bookkeeping validated
-//! against the project's Windows 10 and Windows 11 experiments. Recent removal
-//! leaves the action counter unchanged, while Frequent removal advances it
-//! once per removed entry.
+//! against the project's Windows 10 and Windows 11 experiments, including the
+//! Windows 10 22H2 and Windows 11 25H2 `RemoveMatchingEntry` disassembly.
 //!
 //! [`replace_file_atomically`] commits staged bytes by writing a same-directory
 //! temporary file, re-verifying the original snapshot under the direct-write
@@ -31,7 +30,7 @@ use crate::error::WincentError;
 use crate::platform::path::PathComparisonCache;
 use crate::{QuickAccess, WincentResult};
 
-use super::parser::{DestListEntry, DestListKind, dest_list_entry_checksum, parse_bytes_with_kind};
+use super::parser::{DestListEntry, DestListKind, parse_bytes_with_kind};
 
 const DEST_LIST_HEADER_LEN: usize = 0x20;
 const ENTRY_COUNT_OFFSET: usize = 0x04;
@@ -46,8 +45,6 @@ struct RemovedEntry {
     len: usize,
     stream_name: String,
     pinned: bool,
-    pin_order: Option<i32>,
-    rank: i32,
     score: f32,
 }
 
@@ -76,8 +73,6 @@ pub(super) fn rewrite_remove_entry_bytes(
             len: entry.entry_len(),
             stream_name: entry.stream_name().to_string(),
             pinned: entry.is_pinned(),
-            pin_order: entry.pin_order(),
-            rank: entry.rank(),
             score: entry.score(),
         })
         .collect();
@@ -106,10 +101,7 @@ pub(super) fn rewrite_remove_entry_bytes(
         .ok_or_else(|| WincentError::DestListParse("missing DestList stream".to_string()))?
         .data()
         .to_vec();
-    update_header(&mut dest_list_bytes, dest_list.entries(), &removed, kind)?;
-    if kind == DestListKind::FrequentFolders {
-        compact_frequent_ordering(&mut dest_list_bytes, dest_list.entries(), &removed)?;
-    }
+    update_header(&mut dest_list_bytes, dest_list.entries(), &removed)?;
     for entry in removed.iter().rev() {
         let end = entry.offset.checked_add(entry.len).ok_or_else(|| {
             WincentError::DestListParse("DestList entry range overflow".to_string())
@@ -186,7 +178,6 @@ fn update_header(
     dest_list_bytes: &mut [u8],
     entries: &[DestListEntry],
     removed: &[RemovedEntry],
-    kind: DestListKind,
 ) -> WincentResult<()> {
     if dest_list_bytes.len() < DEST_LIST_HEADER_LEN {
         return Err(WincentError::DestListParse(
@@ -236,78 +227,19 @@ fn update_header(
     }
     write_u32_at(dest_list_bytes, SCORE_COUNTER_OFFSET, new_counter.to_bits())?;
 
-    // Observed v4 Recent physical deletion keeps this counter unchanged, while
-    // Frequent pinned-entry deletion advances it once per removed entry.
-    if kind == DestListKind::FrequentFolders {
-        let action_count = read_u64_at(dest_list_bytes, ACTION_COUNT_OFFSET)?;
-        write_u64_at(
-            dest_list_bytes,
-            ACTION_COUNT_OFFSET,
-            action_count
-                .checked_add(u64::from(removed_count))
-                .ok_or_else(|| {
-                    WincentError::DestListParse("DestList action count overflow".to_string())
-                })?,
-        )?;
-    }
+    // Explorer's RemoveMatchingEntry advances the action counter once per
+    // removed entry for both Recent Files and Frequent Folders.
+    let action_count = read_u64_at(dest_list_bytes, ACTION_COUNT_OFFSET)?;
+    write_u64_at(
+        dest_list_bytes,
+        ACTION_COUNT_OFFSET,
+        action_count
+            .checked_add(u64::from(removed_count))
+            .ok_or_else(|| {
+                WincentError::DestListParse("DestList action count overflow".to_string())
+            })?,
+    )?;
     Ok(())
-}
-
-/// Shifts retained Frequent rank/pin-order values and recomputes checksums.
-fn compact_frequent_ordering(
-    dest_list_bytes: &mut [u8],
-    entries: &[DestListEntry],
-    removed: &[RemovedEntry],
-) -> WincentResult<()> {
-    for entry in entries.iter().filter(|entry| {
-        !removed.iter().any(|removed| {
-            removed.offset == entry.entry_offset() && removed.len == entry.entry_len()
-        })
-    }) {
-        let rank_shift = removed
-            .iter()
-            .filter(|removed| removed.rank >= 0 && removed.rank < entry.rank())
-            .count();
-        let rank_shift = i32::try_from(rank_shift)
-            .map_err(|_| WincentError::DestListParse("rank shift overflow".to_string()))?;
-        write_i32_at(
-            dest_list_bytes,
-            entry.entry_offset() + 0x70,
-            entry.rank() - rank_shift,
-        )?;
-
-        if let Some(pin_order) = entry.pin_order() {
-            let pin_shift = removed
-                .iter()
-                .filter_map(|removed| removed.pin_order)
-                .filter(|removed_order| *removed_order < pin_order)
-                .count();
-            let pin_shift = i32::try_from(pin_shift)
-                .map_err(|_| WincentError::DestListParse("pin order shift overflow".to_string()))?;
-            write_i32_at(
-                dest_list_bytes,
-                entry.entry_offset() + 0x6c,
-                pin_order - pin_shift,
-            )?;
-        }
-
-        let end = entry
-            .entry_offset()
-            .checked_add(entry.entry_len())
-            .ok_or_else(|| WincentError::DestListParse("entry range overflow".to_string()))?;
-        let checksum = entry_crc64(dest_list_bytes.get(entry.entry_offset()..end).ok_or_else(
-            || WincentError::DestListParse("entry range exceeds DestList stream".to_string()),
-        )?)?;
-        write_u64_at(dest_list_bytes, entry.entry_offset(), checksum)?;
-    }
-    Ok(())
-}
-
-/// Computes an entry CRC-64 or reports an entry shorter than its CRC span.
-fn entry_crc64(entry: &[u8]) -> WincentResult<u64> {
-    dest_list_entry_checksum(entry).ok_or_else(|| {
-        WincentError::DestListParse("DestList entry is shorter than CRC span".to_string())
-    })
 }
 
 /// Reparses rewritten bytes and verifies removal plus stream cleanup.
@@ -428,12 +360,9 @@ fn write_u64_at(data: &mut [u8], offset: usize, value: u64) -> WincentResult<()>
     Ok(())
 }
 
-fn write_i32_at(data: &mut [u8], offset: usize, value: i32) -> WincentResult<()> {
-    write_u32_at(data, offset, value as u32)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::parser::dest_list_entry_checksum;
     use super::*;
     use std::io::{Read, Write};
 
@@ -455,7 +384,7 @@ mod tests {
         assert_eq!(parsed.dest_list().declared_entry_count(), 1);
         assert_eq!(parsed.dest_list().pinned_entry_count(), 0);
         assert_eq!(parsed.dest_list().header_counter_f32(), 2.0);
-        assert_eq!(parsed.dest_list().add_delete_action_count(), 7);
+        assert_eq!(parsed.dest_list().add_delete_action_count(), 8);
         assert_eq!(parsed.dest_list().entries()[0].path(), "C:\\Work\\keep.txt");
         assert!(parsed.cfb_info().stream("1").is_some());
         assert!(parsed.cfb_info().stream("2").is_none());
@@ -560,11 +489,12 @@ mod tests {
     }
 
     #[test]
-    fn v6_removal_of_unranked_pinned_entry_keeps_other_ranks() -> WincentResult<()> {
+    fn v6_removal_preserves_retained_ranks_and_pin_orders() -> WincentResult<()> {
         let source = build_test_cfb(&[
             (1, "C:\\PinnedUnranked", 0.0, 6, -1),
             (2, "C:\\Pinned0", 0.0, 0, 0),
             (3, "C:\\Frequent", 3.0, -1, 1),
+            (4, "C:\\Pinned7", 0.0, 7, -1),
         ]);
         let mut compound = ::cfb::CompoundFile::open(Cursor::new(source)).expect("open test CFB");
         let mut dest_list = Vec::new();
@@ -590,9 +520,54 @@ mod tests {
         let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
         let entries = parsed.dest_list().entries();
 
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(parsed.dest_list().pinned_entry_count(), 2);
         assert_eq!(entry_rank(entries, "C:\\Pinned0"), 0);
         assert_eq!(entry_rank(entries, "C:\\Frequent"), 1);
+        let pinned0 = entries
+            .iter()
+            .find(|entry| entry.path() == "C:\\Pinned0")
+            .expect("Pinned0 should remain");
+        let pinned7 = entries
+            .iter()
+            .find(|entry| entry.path() == "C:\\Pinned7")
+            .expect("Pinned7 should remain");
+        assert_eq!(pinned0.pin_order(), Some(0));
+        assert_eq!(
+            pinned7.pin_order(),
+            Some(7),
+            "RemoveMatchingEntry does not compact later pin orders"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn frequent_removal_does_not_compact_retained_ranks() -> WincentResult<()> {
+        let source = build_test_cfb(&[(1, "C:\\Removed", 1.0, -1, 0), (2, "C:\\Keep", 2.0, -1, 2)]);
+        let mut compound = ::cfb::CompoundFile::open(Cursor::new(source)).expect("open test CFB");
+        let mut dest_list = Vec::new();
+        compound
+            .open_stream("/DestList")
+            .expect("open DestList")
+            .read_to_end(&mut dest_list)
+            .expect("read DestList");
+        dest_list[0..4].copy_from_slice(&6_u32.to_le_bytes());
+        compound
+            .create_stream("/DestList")
+            .expect("replace DestList")
+            .write_all(&dest_list)
+            .expect("write DestList");
+        compound.flush().expect("flush CFB");
+
+        let rewritten = rewrite_remove_entry_bytes(
+            compound.into_inner().into_inner(),
+            DestListKind::FrequentFolders,
+            QuickAccess::FrequentFolders,
+            "C:\\Removed",
+        )?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
+        assert_eq!(parsed.dest_list().entries().len(), 1);
+        assert_eq!(entry_rank(parsed.dest_list().entries(), "C:\\Keep"), 2);
         Ok(())
     }
 

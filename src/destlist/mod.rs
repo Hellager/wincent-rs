@@ -173,10 +173,11 @@ impl DestListItemUpdate {
 
     /// Sets the raw reserved field written at entry offset `0x78`.
     ///
-    /// The parsed value is exposed as [`DestListEntry::hide`]. Nonzero values
-    /// hide ordinary Recent and unpinned Frequent candidates; prefer
-    /// [`Self::with_ordinary_candidate_hidden`] when expressing the observed
-    /// hidden state directly.
+    /// The parsed value is exposed as [`DestListEntry::hide`]. A nonzero low
+    /// byte hides ordinary Recent and unpinned Frequent candidates, matching
+    /// the byte-wise checks in Explorer's `GetItemsMatchingLinks` and
+    /// `_DecayAndAddPoints`; prefer [`Self::with_ordinary_candidate_hidden`]
+    /// when expressing the observed hidden state directly.
     #[must_use]
     pub const fn with_reserved_78(mut self, reserved_78: u32) -> Self {
         self.reserved_78 = Some(reserved_78);

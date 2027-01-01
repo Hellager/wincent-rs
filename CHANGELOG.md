@@ -49,21 +49,31 @@
   changes. A file and its parent with the same stem get distinct shortcuts.
 - Direct `All` clears report committed categories in `PartialClear` even if
   shortcut cleanup fails.
-- Direct parent-folder usage now matches the observed Windows 10 v4
-  `SHAddToRecentDocs` layout: visits coalesce within 30 seconds, an existing
-  parent entry is moved to the front of the raw stream and ranks are rewritten
-  with Explorer's `ExplorerSwapBuffer` layout (up to four unpinned entries by
-  unsigned rank, then remaining entries by descending score). New parent entries
-  participate in the same score selection and rank normalization, including
-  lists with more than four ordinary candidates. Pinned ranks follow score
-  order independently of their display pin order. Creating a parent advances
-  the action counter by two. At the observed total-score threshold of 150,
-  parent usage scales existing scores, including pinned entries, before adding
-  the usage point and recomputing the header total in raw entry order. First
-  usage in an uninitialized list keeps rank -1, while an initialized empty
-  list normalizes the first entry to rank 0. V4 initialization restarts entry
-  ids at 1, replacing an orphan numeric stream named `1` while retaining the
-  other streams, as observed in the native writer.
+- Direct parent-folder usage now matches the observed Windows 10 v4 and
+  Windows 11 25H2 `SHAddToRecentDocs` layout: visits coalesce within 30 seconds,
+  an existing parent entry is moved to the front of the raw stream and ranks are
+  rewritten with Explorer's `ExplorerSwapBuffer` layout (up to four unpinned
+  entries by unsigned rank, then remaining entries by descending score). New
+  parent entries participate in the same score selection and rank normalization,
+  including lists with more than four ordinary candidates. Pinned ranks follow
+  score order independently of their display pin order. Creating a parent
+  advances the action counter by two. At the observed total-score threshold of
+  150, parent usage scales existing scores, including pinned entries, before
+  adding the usage point and recomputing the header total in raw entry order.
+  Hidden targets (`reserved_78` low byte nonzero) are ignored before coalescing,
+  and when the action counter is a multiple of 20, usage prunes visible unpinned
+  low-score entries after the first 20 candidates as in 25H2
+  `_DecayAndAddPoints`. `AddItem` also prunes visible unpinned tail entries above
+  index 1000 when the table reaches Explorer's 2000-entry limit. First usage in
+  an uninitialized list keeps rank -1, while an initialized empty list
+  normalizes the first entry to rank 0. V4 initialization restarts entry ids at
+  1, replacing an orphan numeric stream named `1` while retaining the other
+  streams, as observed in the native writer.
+- DestList v4/v6 compatibility was revalidated against Windows 11 25H2
+  `windows.storage.dll`: headers declaring more than 2000 entries are rejected,
+  `reserved_78` visibility uses its low byte, physical removal advances the
+  action counter for both Recent and Frequent list kinds, and retained entries
+  keep their original ranks, pin orders, and checksums.
 - Documented that Shell-backed Recent Files removal is a logical block whose
   entry, numeric stream, and shortcut remain and whose re-add does not restore
   visibility, while `DestListManager::remove_entry` performs a physical removal

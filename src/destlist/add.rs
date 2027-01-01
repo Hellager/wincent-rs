@@ -8,8 +8,9 @@
 //! while preserving unrelated streams and storages.
 //!
 //! Creation behavior follows the observed Explorer v4/v6 writers:
-//! - [`AddMode::RecentFile`] inserts a rank `-1` entry, advances the action
-//!   counter by two, and records the new entry id and score counter.
+//! - [`AddMode::RecentFile`] inserts a rank `-1` entry, applies `AddPoints`
+//!   decay and low-score maintenance, advances the action counter by two
+//!   (plus any pruned entries), and records the new entry id and score counter.
 //! - [`AddMode::FrequentFolder`] inserts an unpinned rank `0` entry and shifts
 //!   only nonnegative unpinned ranks; pinned ranks stay unchanged.
 //! - [`AddMode::PinnedFrequentFolder`] appends to the pinned group using the
@@ -25,8 +26,14 @@
 //!   matching `SHAddToRecentDocs` parent-folder usage.
 //!   At the observed total-score threshold of 150, usage scales existing scores
 //!   before adding a point and recomputes the counter in raw entry order.
-//!   The first usage in an uninitialized list retains rank -1. An initialized
-//!   empty list already participates in rank normalization.
+//!   When the action counter is a multiple of 20, usage also prunes low-score
+//!   unpinned and visible entries after the first 20, matching
+//!   `_DecayAndAddPoints` in Windows 11 25H2. Adding an entry to a full
+//!   2000-entry table first prunes visible unpinned entries above index 1000,
+//!   matching `AddItem` in Windows 10 22H2 and Windows 11 25H2. A hidden target
+//!   (`reserved_78` low byte nonzero) is ignored before coalescing. The first
+//!   usage in an uninitialized list retains rank -1. An initialized empty list
+//!   already participates in rank normalization.
 //!
 //! Uninitialized files choose the platform default version: v6 on Windows 11
 //! build 22000 and later, v4 otherwise. V6 rewrites create the observed
@@ -53,7 +60,7 @@ use windows::core::{GUID, Interface, PCWSTR};
 
 use crate::destlist::parser::{
     AutomaticDestinations, DEST_LIST_PROPERTY_STORE_STREAM, DestListEntry, DestListKind,
-    dest_list_entry_checksum, parse_bytes_with_kind,
+    MAX_DEST_LIST_ENTRY_COUNT, dest_list_entry_checksum, parse_bytes_with_kind,
 };
 use crate::error::WincentError;
 use crate::platform::path::{PathComparisonCache, path_to_absolute_shell_string};
@@ -76,16 +83,34 @@ const PKEY_APP_USER_MODEL_IS_DEST_LIST_LINK: PROPERTYKEY = PROPERTYKEY {
     pid: 7,
 };
 /// Explorer coalesces visits to the same parent folder within 30 seconds
-/// (`CAutoDestList::s_uldebounceTime` is `0x11E1A300` ticks in both observed
-/// Windows 10 1809 and 22H2 builds).
+/// (`CAutoDestList::s_uldebounceTime` is `0x11E1A300` ticks in observed
+/// Windows 10 1809/22H2 and Windows 11 25H2 builds).
 const FOLDER_USAGE_COALESCE_WINDOW: u64 = 30 * 10_000_000;
 
 /// Default value of Explorer's `MFU\UnpinnedDisplayCap` registry setting,
 /// used by `CAutoDestList::SortBySwapBuffer` when the value is absent.
+/// Windows 11 25H2 also stores `UnpinnedDisplayCap=4` in HKLM.
 const UNPINNED_DISPLAY_CAP_DEFAULT: usize = 4;
 
-/// Observed default `CAutoDestListParser::s_decayThreshold` on Windows 10 22H2.
+/// Observed default `CAutoDestListParser::s_decayThreshold` on Windows 10 22H2
+/// and `DecayThreshold=150` in the Windows 11 25H2 registry configuration.
 const FOLDER_USAGE_DECAY_THRESHOLD: f32 = 150.0;
+
+/// `_DecayAndAddPoints` only performs low-score maintenance when the action
+/// counter is a multiple of this value.
+const LOW_SCORE_PRUNE_ACTION_STRIDE: u64 = 20;
+
+/// `_DecayAndAddPoints` keeps the first 20 low-score unpinned visible entries
+/// and removes later candidates when the action-counter stride matches.
+const LOW_SCORE_PRUNE_KEEP: usize = 20;
+
+/// `_DecayAndAddPoints` treats unpinned visible scores below `0.1` as
+/// low-score maintenance candidates.
+const LOW_SCORE_PRUNE_THRESHOLD: f32 = 0.1;
+
+/// `AddItem` removes unpinned visible entries above index 1000 when the table
+/// has reached the 2000-entry header limit.
+const ADD_OVERFLOW_PRUNE_INDEX: usize = 1000;
 
 /// Kind of entry or usage record staged by this module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +183,11 @@ pub(super) fn rewrite_add_entry_bytes(
     }) {
         return Err(WincentError::already_exists(target_path, qa_type));
     }
+    let (original, parsed) = if parsed.dest_list().entries().len() >= MAX_DEST_LIST_ENTRY_COUNT {
+        prune_add_item_overflow(original, parsed, kind)?
+    } else {
+        (original, parsed)
+    };
 
     let version = if parsed.dest_list().version() == 0 {
         default_dest_list_version()?
@@ -170,7 +200,7 @@ pub(super) fn rewrite_add_entry_bytes(
         .cfb_info()
         .stream("DestList")
         .map_or_else(Vec::new, |stream| stream.data().to_vec());
-    let (dest_list_bytes, stream_name) = build_dest_list(
+    let built = build_dest_list_with_removed_streams(
         parsed.dest_list().entries(),
         &old_dest_list,
         target_path,
@@ -182,12 +212,13 @@ pub(super) fn rewrite_add_entry_bytes(
     )?;
     let rewritten = replace_cfb_streams(
         original,
-        &dest_list_bytes,
-        &stream_name,
+        &built.dest_list_bytes,
+        &built.stream_name,
         &shell_link_payload,
         version,
+        &built.removed_stream_names,
     )?;
-    validate_rewritten(&rewritten, kind, target_path, &stream_name, mode)?;
+    validate_rewritten(&rewritten, kind, target_path, &built.stream_name, mode)?;
     Ok(rewritten)
 }
 
@@ -219,12 +250,118 @@ pub(super) fn rewrite_folder_usage_bytes(
             AddMode::FolderUsage,
         );
     };
+    // AddPoints returns early for a hidden entry before checking the bounce
+    // window or mutating scores, counts, ranks, or counters.
+    if existing.hide().unwrap_or(0) & 0xff != 0 {
+        return Ok(original);
+    }
     let now = current_filetime();
     // Explorer coalesces nearby visits to the same parent folder.
     if !should_record_folder_usage(existing.last_access_filetime(), now) {
         return Ok(original);
     }
     rewrite_existing_folder_usage_bytes(original, &parsed, existing, now)
+}
+
+/// Applies Explorer's `AddItem` overflow cleanup when the table is at 2000.
+fn prune_add_item_overflow(
+    original: Vec<u8>,
+    parsed: AutomaticDestinations,
+    kind: DestListKind,
+) -> WincentResult<(Vec<u8>, AutomaticDestinations)> {
+    let entries = parsed.dest_list().entries();
+    let old_dest_list = parsed
+        .cfb_info()
+        .stream("DestList")
+        .ok_or_else(|| WincentError::DestListParse("missing DestList stream".to_string()))?
+        .data();
+    let removed_indices: Vec<usize> = (ADD_OVERFLOW_PRUNE_INDEX + 1..entries.len())
+        .filter(|&index| {
+            let entry = &entries[index];
+            !entry.is_pinned() && entry.hide().unwrap_or(0) & 0xff == 0
+        })
+        .collect();
+    if removed_indices.is_empty() {
+        return Err(WincentError::DestListParse(format!(
+            "DestList entry count limit of {MAX_DEST_LIST_ENTRY_COUNT} reached"
+        )));
+    }
+
+    let mut counter = read_u32(old_dest_list, SCORE_COUNTER_OFFSET).map(f32::from_bits)?;
+    let mut removed_stream_names = Vec::new();
+    for &index in removed_indices.iter().rev() {
+        counter -= entries[index].score();
+        removed_stream_names.push(entries[index].stream_name().to_string());
+    }
+    let removed_count = u32::try_from(removed_indices.len())
+        .map_err(|_| WincentError::DestListParse("removal count overflow".to_string()))?;
+
+    let mut dest_list_bytes = Vec::with_capacity(old_dest_list.len());
+    dest_list_bytes.extend_from_slice(&old_dest_list[..DEST_LIST_HEADER_LEN]);
+    for (index, entry) in entries.iter().enumerate() {
+        if removed_indices.contains(&index) {
+            continue;
+        }
+        let end = entry
+            .entry_offset()
+            .checked_add(entry.entry_len())
+            .ok_or_else(|| {
+                WincentError::DestListParse("Frequent Folder entry range overflow".to_string())
+            })?;
+        dest_list_bytes.extend_from_slice(
+            old_dest_list
+                .get(entry.entry_offset()..end)
+                .ok_or_else(|| {
+                    WincentError::DestListParse(
+                        "Frequent Folder entry range exceeds DestList stream".to_string(),
+                    )
+                })?,
+        );
+    }
+    let old_count = read_u32(old_dest_list, ENTRY_COUNT_OFFSET)?;
+    write_u32(
+        &mut dest_list_bytes,
+        ENTRY_COUNT_OFFSET,
+        old_count
+            .checked_sub(removed_count)
+            .ok_or_else(|| WincentError::DestListParse("entry count underflow".to_string()))?,
+    )?;
+    write_u32(
+        &mut dest_list_bytes,
+        SCORE_COUNTER_OFFSET,
+        counter.to_bits(),
+    )?;
+    let old_action = read_u64(old_dest_list, ACTION_COUNT_OFFSET)?;
+    write_u64(
+        &mut dest_list_bytes,
+        ACTION_COUNT_OFFSET,
+        old_action
+            .checked_add(u64::from(removed_count))
+            .ok_or_else(|| WincentError::DestListParse("action count overflow".to_string()))?,
+    )?;
+    let rewritten = super::cfb::replace_stream_and_remove_streams(
+        original,
+        "/DestList",
+        &dest_list_bytes,
+        &unique_stream_names(&removed_stream_names),
+    )?;
+    let pruned = parse_bytes_with_kind(rewritten.clone(), kind)?;
+    super::validation::validate_writer_input(&pruned, kind)?;
+    Ok((rewritten, pruned))
+}
+
+/// Returns stream names de-duplicated with ASCII case-insensitive matching.
+fn unique_stream_names(names: &[String]) -> Vec<String> {
+    let mut unique = Vec::new();
+    for name in names {
+        if !unique
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+        {
+            unique.push(name.clone());
+        }
+    }
+    unique
 }
 
 /// Applies an existing-parent usage update using the observed 22H2
@@ -279,14 +416,43 @@ fn rewrite_existing_folder_usage_bytes(
     let usage_indices: Vec<_> = std::iter::once(target_index)
         .chain((0..entries.len()).filter(|&index| index != target_index))
         .collect();
-    let mut scores: Vec<_> = usage_indices
+    let score_inputs: Vec<_> = usage_indices
         .iter()
         .map(|&index| entries[index].score())
         .collect();
+    let pinned: Vec<_> = usage_indices
+        .iter()
+        .map(|&index| entries[index].is_pinned())
+        .collect();
+    let hidden: Vec<_> = usage_indices
+        .iter()
+        .map(|&index| entries[index].hide().unwrap_or(0) & 0xff != 0)
+        .collect();
     let old_counter = f32::from_bits(read_u32(old_dest_list, SCORE_COUNTER_OFFSET)?);
-    let counter = add_folder_usage_point(old_counter, &mut scores);
+    let old_action = read_u64(old_dest_list, ACTION_COUNT_OFFSET)?;
+    let decayed = decay_and_add_scores(
+        old_counter,
+        1.0,
+        old_action,
+        &score_inputs,
+        &pinned,
+        &hidden,
+    );
+    let mut removed_flags = vec![false; entries.len()];
+    for &usage_position in &decayed.removed {
+        removed_flags[usage_indices[usage_position]] = true;
+    }
+    if removed_flags[target_index] {
+        return Err(WincentError::DestListParse(
+            "folder usage target was selected for overflow pruning".to_string(),
+        ));
+    }
     let mut updated_scores = vec![0.0; entries.len()];
-    for (&index, score) in usage_indices.iter().zip(scores) {
+    for (usage_position, &index) in usage_indices.iter().enumerate() {
+        if removed_flags[index] {
+            continue;
+        }
+        let score = decayed.scores[usage_position];
         updated_scores[index] = score;
         write_u32(&mut raw_entries[index], 0x60, score.to_bits())?;
     }
@@ -300,68 +466,78 @@ fn rewrite_existing_folder_usage_bytes(
     write_u64(target_raw, 0x64, now)?;
     write_u32(target_raw, 0x74, target_count)?;
 
-    let mut raw_order = vec![0_usize; entries.len()];
-    let mut next_order = 1_usize;
-    for (index, order) in raw_order.iter_mut().enumerate() {
-        if index != target_index {
-            *order = next_order;
-            next_order += 1;
-        }
-    }
-    let rank_inputs: Vec<_> = entries
+    let ordered_indices: Vec<_> = usage_indices
+        .iter()
+        .copied()
+        .filter(|&index| !removed_flags[index])
+        .collect();
+    let rank_inputs: Vec<_> = ordered_indices
         .iter()
         .enumerate()
-        .map(|(index, entry)| {
+        .map(|(position, &index)| {
             (
                 updated_scores[index],
-                entry.is_pinned(),
-                entry.rank(),
-                raw_order[index],
+                entries[index].is_pinned(),
+                entries[index].rank(),
+                position,
             )
         })
         .collect();
     let final_order = folder_usage_order(&rank_inputs);
-    for (rank, index) in final_order.into_iter().enumerate() {
+    for (rank, rank_index) in final_order.into_iter().enumerate() {
         let rank = i32::try_from(rank).map_err(|_| {
             WincentError::DestListParse("Frequent Folder rank overflow".to_string())
         })?;
+        let index = ordered_indices[rank_index];
         let raw = raw_entries.get_mut(index).ok_or_else(|| {
             WincentError::DestListParse("missing Frequent Folder entry".to_string())
         })?;
         write_i32(raw, 0x70, rank)?;
     }
-    for raw in &mut raw_entries {
+    for &index in &ordered_indices {
+        let raw = raw_entries.get_mut(index).ok_or_else(|| {
+            WincentError::DestListParse("missing Frequent Folder entry".to_string())
+        })?;
         let crc = entry_crc64(raw)?;
         write_u64(raw, 0, crc)?;
     }
 
     let mut dest_list_bytes = Vec::with_capacity(old_dest_list.len());
     dest_list_bytes.extend_from_slice(&old_dest_list[..DEST_LIST_HEADER_LEN]);
-    dest_list_bytes.extend_from_slice(
-        raw_entries
-            .get(target_index)
-            .ok_or_else(|| WincentError::DestListParse("missing target entry".to_string()))?,
-    );
-    for (index, raw) in raw_entries.iter().enumerate() {
-        if index != target_index {
-            dest_list_bytes.extend_from_slice(raw);
-        }
+    for &index in &ordered_indices {
+        dest_list_bytes.extend_from_slice(raw_entries.get(index).ok_or_else(|| {
+            WincentError::DestListParse("missing Frequent Folder entry".to_string())
+        })?);
     }
     write_u32(
         &mut dest_list_bytes,
-        SCORE_COUNTER_OFFSET,
-        counter.to_bits(),
+        ENTRY_COUNT_OFFSET,
+        u32::try_from(ordered_indices.len())
+            .map_err(|_| WincentError::DestListParse("entry count overflow".to_string()))?,
     )?;
-    let action = read_u64(&dest_list_bytes, ACTION_COUNT_OFFSET)?
+    write_u32(
+        &mut dest_list_bytes,
+        SCORE_COUNTER_OFFSET,
+        decayed.counter.to_bits(),
+    )?;
+    let removed_count = u64::try_from(decayed.removed.len())
+        .map_err(|_| WincentError::DestListParse("removal count overflow".to_string()))?;
+    let action = old_action
         .checked_add(1)
+        .and_then(|value| value.checked_add(removed_count))
         .ok_or_else(|| WincentError::DestListParse("action count overflow".to_string()))?;
     write_u64(&mut dest_list_bytes, ACTION_COUNT_OFFSET, action)?;
-    let rewritten = super::cfb::replace_stream(
+    let removed_streams: Vec<_> = removed_flags
+        .iter()
+        .enumerate()
+        .filter(|(_, removed)| **removed)
+        .map(|(index, _)| entries[index].stream_name().to_string())
+        .collect();
+    let rewritten = super::cfb::replace_stream_and_remove_streams(
         original,
         "/DestList",
         &dest_list_bytes,
-        "failed to open CFB",
-        None,
+        &unique_stream_names(&removed_streams),
     )?;
     let checked = parse_bytes_with_kind(rewritten.clone(), kind)?;
     super::validation::validate_writer_input(&checked, kind)?;
@@ -373,23 +549,80 @@ fn should_record_folder_usage(last_visit: Option<u64>, now: u64) -> bool {
     last_visit.is_none_or(|last| now.saturating_sub(last) >= FOLDER_USAGE_COALESCE_WINDOW)
 }
 
+/// Result of Explorer's `_DecayAndAddPoints` score loop.
+#[derive(Debug)]
+struct UsageDecayOutcome {
+    counter: f32,
+    scores: Vec<f32>,
+    removed: Vec<usize>,
+}
+
+/// Updates scores in native raw order with the visited entry first and applies
+/// `_DecayAndAddPoints` low-score pruning.
+///
+/// The native loop prunes unpinned, visible (`reserved_78` low byte zero)
+/// entries with scores below 0.1 after the first 20 candidates when the action
+/// counter is a multiple of 20. Each `RemoveMatchingEntry` removal advances the
+/// action counter, so subsequent candidates in the same loop no longer match
+/// the modulus until another operation starts at the stride boundary.
+fn decay_and_add_scores(
+    old_counter: f32,
+    point: f32,
+    action_count: u64,
+    scores: &[f32],
+    pinned: &[bool],
+    hidden: &[bool],
+) -> UsageDecayOutcome {
+    debug_assert_eq!(scores.len(), pinned.len());
+    debug_assert_eq!(scores.len(), hidden.len());
+    let decay = old_counter + point > FOLDER_USAGE_DECAY_THRESHOLD;
+    let factor = if old_counter > FOLDER_USAGE_DECAY_THRESHOLD - point {
+        (FOLDER_USAGE_DECAY_THRESHOLD - point) / old_counter
+    } else {
+        1.0
+    };
+    let mut result_scores = scores.to_vec();
+    let mut removed = Vec::new();
+    let mut counter = 0.0_f32;
+    let mut low_score_count = 0_usize;
+    let mut action = action_count as u32;
+    for index in 0..result_scores.len() {
+        let low_score =
+            !pinned[index] && !hidden[index] && result_scores[index] < LOW_SCORE_PRUNE_THRESHOLD;
+        if low_score && u64::from(action) % LOW_SCORE_PRUNE_ACTION_STRIDE == 0 {
+            low_score_count += 1;
+            if low_score_count > LOW_SCORE_PRUNE_KEEP {
+                removed.push(index);
+                action = action.wrapping_add(1);
+                continue;
+            }
+        }
+        if decay {
+            result_scores[index] *= factor;
+        }
+        counter += result_scores[index];
+    }
+    if let Some(target) = result_scores.first_mut() {
+        *target += point;
+    }
+    counter += point;
+    UsageDecayOutcome {
+        counter,
+        scores: result_scores,
+        removed,
+    }
+}
+
 /// Updates scores in native raw order with the visited entry first.
 /// New entries participate with an initial score of zero. The native writer
 /// recomputes the counter even when no scaling is required.
+#[cfg(test)]
 fn add_folder_usage_point(old_counter: f32, scores: &mut [f32]) -> f32 {
-    let decay = old_counter + 1.0 > FOLDER_USAGE_DECAY_THRESHOLD;
-    let factor = (FOLDER_USAGE_DECAY_THRESHOLD - 1.0) / old_counter;
-    let mut counter = 0.0_f32;
-    for score in scores.iter_mut() {
-        if decay {
-            *score *= factor;
-        }
-        counter += *score;
-    }
-    if let Some(target) = scores.first_mut() {
-        *target += 1.0;
-    }
-    counter + 1.0
+    let pinned = vec![false; scores.len()];
+    let hidden = vec![false; scores.len()];
+    let outcome = decay_and_add_scores(old_counter, 1.0, 1, scores, &pinned, &hidden);
+    scores.copy_from_slice(&outcome.scores);
+    outcome.counter
 }
 
 /// Creates or updates the standalone Recent `.lnk` shortcuts for `target_path`.
@@ -610,12 +843,16 @@ fn dest_list_version_for_build(build: u32) -> u32 {
     if build >= 22_000 { 6 } else { 4 }
 }
 
-/// Builds a new DestList stream image with one entry inserted at the front.
-///
-/// The returned stream name is the lowercase hexadecimal low 32 bits of
-/// `entry_id`, which also names the numeric Shell Link stream.
+/// Output of building a new DestList image.
+struct BuiltDestList {
+    dest_list_bytes: Vec<u8>,
+    stream_name: String,
+    removed_stream_names: Vec<String>,
+}
+
+/// Builds a new DestList stream image for production callers.
 #[allow(clippy::too_many_arguments)]
-fn build_dest_list(
+fn build_dest_list_with_removed_streams(
     entries: &[DestListEntry],
     old_dest_list: &[u8],
     target: &str,
@@ -624,7 +861,7 @@ fn build_dest_list(
     version: u32,
     entry_id: u64,
     mode: AddMode,
-) -> WincentResult<(Vec<u8>, String)> {
+) -> WincentResult<BuiltDestList> {
     let mut adjusted = if old_dest_list.is_empty() {
         let mut header = vec![0_u8; DEST_LIST_HEADER_LEN];
         write_u32(&mut header, 0, version)?;
@@ -668,12 +905,15 @@ fn build_dest_list(
         AddMode::FolderUsage => -1,
     };
     write_u64(&mut entry, 0x58, entry_id)?;
-    let (score, count) = match mode {
-        AddMode::RecentFile | AddMode::FolderUsage => (1.0_f32, 1),
+    let (initial_score, initial_count) = match mode {
         AddMode::FrequentFolder => (3.0_f32, 3),
         AddMode::PinnedFrequentFolder => (0.0_f32, 0),
+        // AddItem inserts a zero-score placeholder; AddPoints immediately adds
+        // one point, increments the count to one, and applies score decay and
+        // low-score maintenance on both Recent and FolderUsage paths.
+        AddMode::RecentFile | AddMode::FolderUsage => (0.0_f32, 0),
     };
-    write_u32(&mut entry, 0x60, score.to_bits())?;
+    write_u32(&mut entry, 0x60, initial_score.to_bits())?;
     write_u64(&mut entry, 0x64, current_filetime())?;
     let pin_order = if mode == AddMode::PinnedFrequentFolder {
         Some(
@@ -686,18 +926,20 @@ fn build_dest_list(
     };
     write_i32(&mut entry, 0x6c, pin_order.unwrap_or(-1))?;
     write_i32(&mut entry, 0x70, entry_rank)?;
-    write_u32(&mut entry, 0x74, count)?;
+    write_u32(&mut entry, 0x74, initial_count)?;
     write_u32(&mut entry, 0x78, 0)?;
     write_u32(&mut entry, 0x7c, 0)?;
     let path_chars = u16::try_from(path_bytes.len() / 2)
         .map_err(|_| WincentError::DestListParse("path is too long".to_string()))?;
     entry[0x80..0x82].copy_from_slice(&path_chars.to_le_bytes());
     entry[0x82..0x82 + path_bytes.len()].copy_from_slice(&path_bytes);
-    let checksum = entry_crc64(&entry)?;
-    write_u64(&mut entry, 0, checksum)?;
 
     let old_counter = f32::from_bits(read_u32(&adjusted, SCORE_COUNTER_OFFSET)?);
-    let mut counter = old_counter + score;
+    let old_action = read_u64(&adjusted, ACTION_COUNT_OFFSET)?;
+    let mut counter = old_counter + initial_score;
+    let mut removed_existing = vec![false; entries.len()];
+    let mut removed_stream_names = Vec::new();
+    let mut removed_count = 0_u64;
     match mode {
         AddMode::FrequentFolder => {
             for existing in entries {
@@ -725,47 +967,167 @@ fn build_dest_list(
             }
         }
         AddMode::FolderUsage => {
-            let mut scores = vec![0.0];
-            scores.extend(entries.iter().map(DestListEntry::score));
-            counter = add_folder_usage_point(old_counter, &mut scores);
-            for (existing, score) in entries.iter().zip(&scores[1..]) {
+            let mut score_inputs = vec![0.0];
+            score_inputs.extend(entries.iter().map(DestListEntry::score));
+            let mut pinned = vec![false];
+            pinned.extend(entries.iter().map(DestListEntry::is_pinned));
+            let mut hidden = vec![false];
+            hidden.extend(
+                entries
+                    .iter()
+                    .map(|entry| entry.hide().unwrap_or(0) & 0xff != 0),
+            );
+            // EnsureItemGetIndex creates the missing entry through AddItem
+            // (advancing the action counter once) before AddPoints runs.
+            let decayed = decay_and_add_scores(
+                old_counter,
+                1.0,
+                old_action.saturating_add(1),
+                &score_inputs,
+                &pinned,
+                &hidden,
+            );
+            for &usage_position in &decayed.removed {
+                if usage_position == 0 {
+                    continue;
+                }
+                let index = usage_position - 1;
+                removed_existing[index] = true;
+                removed_stream_names.push(entries[index].stream_name().to_string());
+            }
+            removed_count = u64::try_from(removed_stream_names.len())
+                .map_err(|_| WincentError::DestListParse("removal count overflow".to_string()))?;
+            write_u32(&mut entry, 0x60, decayed.scores[0].to_bits())?;
+            write_u32(&mut entry, 0x74, 1)?;
+            for (index, existing) in entries.iter().enumerate() {
+                if removed_existing[index] {
+                    continue;
+                }
                 write_u32(
                     &mut adjusted,
                     existing.entry_offset() + 0x60,
-                    score.to_bits(),
+                    decayed.scores[index + 1].to_bits(),
                 )?;
             }
             // Explorer checks the parsed version before initializing its first
             // DestList stream. An uninitialized list keeps the initial rank -1.
             if !old_dest_list.is_empty() {
-                normalize_folder_usage_ranks(&mut adjusted, entries, &mut entry)?;
+                normalize_folder_usage_ranks(
+                    &mut adjusted,
+                    entries,
+                    &mut entry,
+                    &removed_existing,
+                    decayed.scores[0],
+                )?;
             }
+            counter = decayed.counter;
         }
-        AddMode::RecentFile | AddMode::PinnedFrequentFolder => {}
+        AddMode::RecentFile => {
+            let mut score_inputs = vec![0.0];
+            score_inputs.extend(entries.iter().map(DestListEntry::score));
+            let mut pinned = vec![false];
+            pinned.extend(entries.iter().map(DestListEntry::is_pinned));
+            let mut hidden = vec![false];
+            hidden.extend(
+                entries
+                    .iter()
+                    .map(|entry| entry.hide().unwrap_or(0) & 0xff != 0),
+            );
+            let decayed = decay_and_add_scores(
+                old_counter,
+                1.0,
+                old_action,
+                &score_inputs,
+                &pinned,
+                &hidden,
+            );
+            for &usage_position in &decayed.removed {
+                if usage_position == 0 {
+                    continue;
+                }
+                let index = usage_position - 1;
+                removed_existing[index] = true;
+                removed_stream_names.push(entries[index].stream_name().to_string());
+            }
+            removed_count = u64::try_from(removed_stream_names.len())
+                .map_err(|_| WincentError::DestListParse("removal count overflow".to_string()))?;
+            write_u32(&mut entry, 0x60, decayed.scores[0].to_bits())?;
+            write_u32(&mut entry, 0x74, 1)?;
+            for (index, existing) in entries.iter().enumerate() {
+                if removed_existing[index] {
+                    continue;
+                }
+                write_u32(
+                    &mut adjusted,
+                    existing.entry_offset() + 0x60,
+                    decayed.scores[index + 1].to_bits(),
+                )?;
+                let end = existing
+                    .entry_offset()
+                    .checked_add(existing.entry_len())
+                    .ok_or_else(|| {
+                        WincentError::DestListParse("Recent entry range overflow".to_string())
+                    })?;
+                let checksum =
+                    entry_crc64(adjusted.get(existing.entry_offset()..end).ok_or_else(|| {
+                        WincentError::DestListParse("Recent entry range exceeds stream".to_string())
+                    })?)?;
+                write_u64(&mut adjusted, existing.entry_offset(), checksum)?;
+            }
+            counter = decayed.counter;
+        }
+        AddMode::PinnedFrequentFolder => {}
     }
+    let checksum = entry_crc64(&entry)?;
+    write_u64(&mut entry, 0, checksum)?;
 
     let mut result = Vec::with_capacity(adjusted.len() + entry.len());
     result.extend_from_slice(&adjusted[..DEST_LIST_HEADER_LEN]);
     result.extend_from_slice(&entry);
-    result.extend_from_slice(&adjusted[DEST_LIST_HEADER_LEN..]);
+    if matches!(mode, AddMode::FolderUsage | AddMode::RecentFile) {
+        for (index, existing) in entries.iter().enumerate() {
+            if removed_existing[index] {
+                continue;
+            }
+            let end = existing
+                .entry_offset()
+                .checked_add(existing.entry_len())
+                .ok_or_else(|| {
+                    WincentError::DestListParse("DestList entry range overflow".to_string())
+                })?;
+            result.extend_from_slice(adjusted.get(existing.entry_offset()..end).ok_or_else(
+                || {
+                    WincentError::DestListParse(
+                        "DestList entry range exceeds DestList stream".to_string(),
+                    )
+                },
+            )?);
+        }
+    } else {
+        result.extend_from_slice(&adjusted[DEST_LIST_HEADER_LEN..]);
+    }
+    let removed_count_u32 = u32::try_from(removed_count)
+        .map_err(|_| WincentError::DestListParse("removal count overflow".to_string()))?;
     write_u32(
         &mut result,
         ENTRY_COUNT_OFFSET,
         read_u32(&adjusted, ENTRY_COUNT_OFFSET)?
-            .checked_add(1)
+            .checked_sub(removed_count_u32)
+            .and_then(|count| count.checked_add(1))
             .ok_or_else(|| WincentError::DestListParse("entry count overflow".to_string()))?,
     )?;
     write_u32(&mut result, SCORE_COUNTER_OFFSET, counter.to_bits())?;
     write_u64(&mut result, LAST_ENTRY_ID_OFFSET, entry_id)?;
-    let action = read_u64(&adjusted, ACTION_COUNT_OFFSET)?;
     let action_increment = match mode {
-        AddMode::RecentFile | AddMode::FolderUsage => 2,
-        AddMode::FrequentFolder | AddMode::PinnedFrequentFolder => 1,
+        AddMode::RecentFile | AddMode::FolderUsage => 2_u64
+            .checked_add(removed_count)
+            .ok_or_else(|| WincentError::DestListParse("action count overflow".to_string()))?,
+        AddMode::FrequentFolder | AddMode::PinnedFrequentFolder => 1_u64,
     };
     write_u64(
         &mut result,
         ACTION_COUNT_OFFSET,
-        action
+        old_action
             .checked_add(action_increment)
             .ok_or_else(|| WincentError::DestListParse("action count overflow".to_string()))?,
     )?;
@@ -779,7 +1141,41 @@ fn build_dest_list(
                 .ok_or_else(|| WincentError::DestListParse("pinned count overflow".to_string()))?,
         )?;
     }
-    Ok((result, stream_name))
+    Ok(BuiltDestList {
+        dest_list_bytes: result,
+        stream_name,
+        removed_stream_names: unique_stream_names(&removed_stream_names),
+    })
+}
+
+/// Builds a new DestList stream image with one entry inserted at the front.
+///
+/// Test convenience wrapper; production callers use
+/// [`build_dest_list_with_removed_streams`] so pruned numeric streams are
+/// removed from the CFB container too.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_dest_list(
+    entries: &[DestListEntry],
+    old_dest_list: &[u8],
+    target: &str,
+    shell_link_payload: &[u8],
+    kind: DestListKind,
+    version: u32,
+    entry_id: u64,
+    mode: AddMode,
+) -> WincentResult<(Vec<u8>, String)> {
+    let built = build_dest_list_with_removed_streams(
+        entries,
+        old_dest_list,
+        target,
+        shell_link_payload,
+        kind,
+        version,
+        entry_id,
+        mode,
+    )?;
+    Ok((built.dest_list_bytes, built.stream_name))
 }
 
 /// Sorts ranks with Explorer's unsigned comparison, placing legacy negative
@@ -821,21 +1217,32 @@ fn normalize_folder_usage_ranks(
     adjusted: &mut [u8],
     entries: &[DestListEntry],
     new_entry: &mut [u8],
+    removed_existing: &[bool],
+    new_score: f32,
 ) -> WincentResult<()> {
-    let mut rank_inputs = vec![(1.0, false, -1, 0)];
+    const NEW_ENTRY: usize = usize::MAX;
+    let mut rank_inputs = vec![(new_score, false, -1, 0)];
+    let mut targets = vec![NEW_ENTRY];
+    let mut raw_position = 1_usize;
     for (index, entry) in entries.iter().enumerate() {
+        if removed_existing[index] {
+            continue;
+        }
         let score = f32::from_bits(read_u32(adjusted, entry.entry_offset() + 0x60)?);
-        rank_inputs.push((score, entry.is_pinned(), entry.rank(), index + 1));
+        rank_inputs.push((score, entry.is_pinned(), entry.rank(), raw_position));
+        targets.push(index);
+        raw_position += 1;
     }
-    for (rank, index) in folder_usage_order(&rank_inputs).into_iter().enumerate() {
+    for (rank, rank_index) in folder_usage_order(&rank_inputs).into_iter().enumerate() {
         let rank = i32::try_from(rank).map_err(|_| {
             WincentError::DestListParse("Frequent Folder rank overflow".to_string())
         })?;
-        if index == 0 {
+        let target = targets[rank_index];
+        if target == NEW_ENTRY {
             write_i32(new_entry, 0x70, rank)?;
             continue;
         }
-        let entry = &entries[index - 1];
+        let entry = &entries[target];
         let end = entry
             .entry_offset()
             .checked_add(entry.entry_len())
@@ -865,6 +1272,7 @@ fn replace_cfb_streams(
     stream_name: &str,
     shell_link_payload: &[u8],
     version: u32,
+    removed_stream_names: &[String],
 ) -> WincentResult<Vec<u8>> {
     let mut compound = ::cfb::CompoundFile::open(Cursor::new(original))
         .map_err(|e| WincentError::DestListParse(format!("failed to open CFB: {e}")))?;
@@ -885,6 +1293,19 @@ fn replace_cfb_streams(
         stream
             .write_all(shell_link_payload)
             .map_err(WincentError::Io)?;
+    }
+    for removed in removed_stream_names {
+        if removed.eq_ignore_ascii_case(stream_name) {
+            continue;
+        }
+        let path = format!("/{removed}");
+        if compound.exists(&path) {
+            compound.remove_stream(&path).map_err(|error| {
+                WincentError::DestListParse(format!(
+                    "failed to remove numeric stream {path}: {error}"
+                ))
+            })?;
+        }
     }
     if version == 6 {
         let property_store = format!("/{DEST_LIST_PROPERTY_STORE_STREAM}");
@@ -1321,7 +1742,7 @@ mod tests {
             entry_id,
             AddMode::RecentFile,
         )?;
-        let rewritten = replace_cfb_streams(original, &dest_list, &stream_name, &numeric, 4)?;
+        let rewritten = replace_cfb_streams(original, &dest_list, &stream_name, &numeric, 4, &[])?;
         let result = parse_bytes_with_kind(rewritten, DestListKind::RecentFiles)?;
         assert_eq!(result.dest_list().version(), 4);
         assert_eq!(result.dest_list().entries().len(), 1);
@@ -1841,6 +2262,372 @@ mod tests {
     }
 
     #[test]
+    fn hidden_folder_usage_target_is_a_noop() -> WincentResult<()> {
+        let (original, parsed) =
+            frequent_cfb_with_config(&[(1, "C:\\Work\\Hidden", -1, 0, 3.0, 3, 1)], 7, &[1])?;
+        assert_eq!(parsed.dest_list().entries()[0].hide(), Some(1));
+
+        let rewritten = rewrite_folder_usage_bytes(
+            original.clone(),
+            "C:\\Work\\Hidden",
+            std::time::Duration::from_secs(10),
+        )?;
+
+        assert_eq!(rewritten, original);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_folder_usage_prunes_low_score_after_twenty_at_action_stride() -> WincentResult<()> {
+        let mut entries = vec![(1, "C:\\Work\\Target".to_string(), -1, 0, 1.0, 3, 0)];
+        for index in 0..21_u32 {
+            entries.push((
+                2 + index,
+                format!("C:\\Work\\Low{index:02}"),
+                -1,
+                1 + index as i32,
+                0.05,
+                3,
+                0,
+            ));
+        }
+        let borrowed: Vec<_> = entries
+            .iter()
+            .map(|(id, path, pin, rank, score, count, hide)| {
+                (*id, path.as_str(), *pin, *rank, *score, *count, *hide)
+            })
+            .collect();
+        let stream_ids: Vec<u32> = entries.iter().map(|entry| entry.0).collect();
+        let (original, _) = frequent_cfb_with_config(&borrowed, 20, &stream_ids)?;
+
+        let rewritten = rewrite_folder_usage_bytes(
+            original,
+            "C:\\Work\\Target",
+            std::time::Duration::from_secs(10),
+        )?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
+        let raw = parsed.cfb_entries();
+        assert_eq!(raw.len(), 21);
+        assert!(
+            raw.iter().all(|entry| entry.path() != "C:\\Work\\Low20"),
+            "the 21st low-score candidate should be physically removed"
+        );
+        assert!(parsed.cfb_info().stream("16").is_none());
+        assert_eq!(parsed.dest_list().declared_entry_count(), 21);
+        assert_eq!(parsed.dest_list().add_delete_action_count(), 22);
+        let target = raw
+            .iter()
+            .find(|entry| entry.path() == "C:\\Work\\Target")
+            .expect("target should remain first");
+        assert_eq!(raw[0].path(), "C:\\Work\\Target");
+        assert_eq!(target.count(), 4);
+        assert_eq!(target.score(), 2.0);
+        let counter = f32::from_bits(read_u32(
+            parsed
+                .cfb_info()
+                .stream("DestList")
+                .expect("DestList")
+                .data(),
+            SCORE_COUNTER_OFFSET,
+        )?);
+        assert!(
+            (counter - 3.0).abs() < 1e-5,
+            "unexpected score counter {counter}"
+        );
+        assert!(raw.iter().all(DestListEntry::checksum_valid));
+        Ok(())
+    }
+
+    #[test]
+    fn recent_add_applies_native_decay_and_low_score_pruning() -> WincentResult<()> {
+        let mut entries = Vec::new();
+        for index in 0..21_u32 {
+            entries.push((
+                1 + index,
+                format!("C:\\Work\\RecentLow{index:02}"),
+                -1,
+                1 + index as i32,
+                0.05,
+                3,
+                0,
+            ));
+        }
+        let borrowed: Vec<_> = entries
+            .iter()
+            .map(|(id, path, pin, rank, score, count, hide)| {
+                (*id, path.as_str(), *pin, *rank, *score, *count, *hide)
+            })
+            .collect();
+        let (_original, parsed) = frequent_cfb_with_config(&borrowed, 20, &[])?;
+        let old_dest_list = parsed
+            .cfb_info()
+            .stream("DestList")
+            .expect("test DestList stream")
+            .data();
+        let built = build_dest_list_with_removed_streams(
+            parsed.dest_list().entries(),
+            old_dest_list,
+            "C:\\Work\\RecentNew.txt",
+            &shell_link_with_tracker(),
+            DestListKind::RecentFiles,
+            4,
+            30,
+            AddMode::RecentFile,
+        )?;
+        assert_eq!(read_u32(&built.dest_list_bytes, ENTRY_COUNT_OFFSET)?, 21);
+        assert_eq!(
+            read_u64(&built.dest_list_bytes, ACTION_COUNT_OFFSET)?,
+            23,
+            "Recent AddPoints sees the pre-add action count and adds two plus one removal"
+        );
+        assert_eq!(built.removed_stream_names, vec!["14".to_string()]);
+        let new_entry_offset = DEST_LIST_HEADER_LEN;
+        assert_eq!(
+            f32::from_bits(read_u32(&built.dest_list_bytes, new_entry_offset + 0x60)?),
+            1.0
+        );
+        assert_eq!(
+            read_u32(&built.dest_list_bytes, new_entry_offset + 0x74)?,
+            1
+        );
+
+        let decay_entries: Vec<_> = [
+            (1, "C:\\Work\\HighA", 100.0_f32),
+            (2, "C:\\Work\\HighB", 60.0),
+        ]
+        .into_iter()
+        .map(|(id, path, score)| (id, path, -1, -1, score, 3, 0))
+        .collect();
+        let (_, decay_parsed) = frequent_cfb_with_config(&decay_entries, 7, &[])?;
+        let decay_old = decay_parsed
+            .cfb_info()
+            .stream("DestList")
+            .expect("test DestList stream")
+            .data();
+        let decay_built = build_dest_list_with_removed_streams(
+            decay_parsed.dest_list().entries(),
+            decay_old,
+            "C:\\Work\\RecentDecay.txt",
+            &shell_link_with_tracker(),
+            DestListKind::RecentFiles,
+            4,
+            10,
+            AddMode::RecentFile,
+        )?;
+        let factor = (FOLDER_USAGE_DECAY_THRESHOLD - 1.0) / 160.0_f32;
+        let first_existing = DEST_LIST_HEADER_LEN
+            + ENTRY_FIXED_LEN
+            + "C:\\Work\\RecentDecay.txt".encode_utf16().count() * 2
+            + 4;
+        let second_offset =
+            first_existing + ENTRY_FIXED_LEN + "C:\\Work\\HighA".encode_utf16().count() * 2 + 4;
+        assert_eq!(
+            read_u32(&decay_built.dest_list_bytes, first_existing + 0x60)?,
+            (100.0_f32 * factor).to_bits()
+        );
+        assert_eq!(
+            read_u32(&decay_built.dest_list_bytes, second_offset + 0x60)?,
+            (60.0_f32 * factor).to_bits()
+        );
+        let counter = f32::from_bits(read_u32(
+            &decay_built.dest_list_bytes,
+            SCORE_COUNTER_OFFSET,
+        )?);
+        assert!(
+            (counter - 150.0).abs() < 0.001,
+            "unexpected counter {counter}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decay_pruning_respects_stride_pin_and_hidden_state() {
+        let scores = vec![0.05; 23];
+        let pinned = vec![false; 23];
+        let hidden = vec![false; 23];
+        let below_stride = decay_and_add_scores(2.0, 1.0, 19, &scores, &pinned, &hidden);
+        assert!(below_stride.removed.is_empty());
+
+        let mut pinned = vec![false; 23];
+        pinned[21] = true;
+        let mut hidden = vec![false; 23];
+        hidden[20] = true;
+        // Indices 20 and 21 are protected, so index 22 is the 21st visible
+        // low-score candidate and is the one removed.
+        let protected = decay_and_add_scores(2.0, 1.0, 20, &scores, &pinned, &hidden);
+        assert_eq!(protected.removed, vec![22]);
+    }
+
+    #[test]
+    fn new_folder_usage_sees_action_advanced_by_add_item() -> WincentResult<()> {
+        let mut entries = Vec::new();
+        for index in 0..21_u32 {
+            entries.push((
+                1 + index,
+                format!("C:\\Work\\Low{index:02}"),
+                -1,
+                1 + index as i32,
+                0.05,
+                3,
+                0,
+            ));
+        }
+        let borrowed: Vec<_> = entries
+            .iter()
+            .map(|(id, path, pin, rank, score, count, hide)| {
+                (*id, path.as_str(), *pin, *rank, *score, *count, *hide)
+            })
+            .collect();
+
+        // AddItem advances the action counter from 19 to 20 before the parent
+        // AddPoints call, so the 20-stride prune runs and removes candidate 21.
+        let stream_ids: Vec<u32> = (1..=21).collect();
+        let (original, parsed) = frequent_cfb_with_config(&borrowed, 19, &stream_ids)?;
+        let rewritten = build_folder_usage_cfb(&original, &parsed, "C:\\Work\\NewParent", 22)?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
+        assert_eq!(parsed.cfb_entries().len(), 21);
+        assert!(
+            parsed
+                .cfb_entries()
+                .iter()
+                .all(|entry| entry.path() != "C:\\Work\\Low19")
+        );
+        assert!(
+            parsed
+                .cfb_entries()
+                .iter()
+                .any(|entry| entry.path() == "C:\\Work\\Low20")
+        );
+        assert!(parsed.cfb_info().stream("14").is_none());
+        assert_eq!(parsed.dest_list().add_delete_action_count(), 22);
+
+        // At action 20 AddItem advances to 21, so the stride gate stays off
+        // and all 21 low-score entries survive.
+        let (original, parsed) = frequent_cfb_with_config(&borrowed, 20, &[])?;
+        let rewritten =
+            build_folder_usage_cfb(&original, &parsed, "C:\\Work\\NewParentTwenty", 22)?;
+        let parsed = parse_bytes_with_kind(rewritten, DestListKind::FrequentFolders)?;
+        assert_eq!(parsed.cfb_entries().len(), 22);
+        assert_eq!(parsed.dest_list().add_delete_action_count(), 22);
+        Ok(())
+    }
+
+    fn build_folder_usage_cfb(
+        original: &[u8],
+        parsed: &AutomaticDestinations,
+        target: &str,
+        entry_id: u64,
+    ) -> WincentResult<Vec<u8>> {
+        let old_dest_list = parsed
+            .cfb_info()
+            .stream("DestList")
+            .expect("test DestList stream")
+            .data();
+        let numeric = shell_link_with_tracker();
+        let built = build_dest_list_with_removed_streams(
+            parsed.dest_list().entries(),
+            old_dest_list,
+            target,
+            &numeric,
+            DestListKind::FrequentFolders,
+            4,
+            entry_id,
+            AddMode::FolderUsage,
+        )?;
+        replace_cfb_streams(
+            original.to_vec(),
+            &built.dest_list_bytes,
+            &built.stream_name,
+            &numeric,
+            4,
+            &built.removed_stream_names,
+        )
+    }
+
+    #[test]
+    fn add_item_overflow_prunes_unpinned_visible_entries_above_index_1000() -> WincentResult<()> {
+        let entries: Vec<_> = (1..=2000_u32)
+            .map(|id| (id, format!("C:\\Work\\Entry{id:04}"), -1, 0, 1.0, 3, 0))
+            .collect();
+        let borrowed: Vec<_> = entries
+            .iter()
+            .map(|(id, path, pin, rank, score, count, hide)| {
+                (*id, path.as_str(), *pin, *rank, *score, *count, *hide)
+            })
+            .collect();
+        let (original, parsed) = frequent_cfb_with_config(&borrowed, 7, &[1, 1002, 2000])?;
+
+        let (pruned, parsed) =
+            prune_add_item_overflow(original, parsed, DestListKind::FrequentFolders)?;
+        let entries = parsed.cfb_entries();
+        assert_eq!(entries.len(), 1001);
+        assert_eq!(parsed.dest_list().declared_entry_count(), 1001);
+        assert_eq!(parsed.dest_list().add_delete_action_count(), 1006);
+        assert_eq!(
+            f32::from_bits(read_u32(
+                parsed
+                    .cfb_info()
+                    .stream("DestList")
+                    .expect("DestList")
+                    .data(),
+                SCORE_COUNTER_OFFSET
+            )?),
+            1001.0
+        );
+        assert!(entries.iter().all(|entry| entry.entry_id() <= 1001));
+        let parsed_pruned = parse_bytes_with_kind(pruned, DestListKind::FrequentFolders)?;
+        assert!(parsed_pruned.cfb_info().stream("3ea").is_none());
+        assert!(parsed_pruned.cfb_info().stream("7d0").is_none());
+        assert!(parsed_pruned.cfb_info().stream("1").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn add_item_overflow_fails_when_no_tail_entry_can_be_pruned() -> WincentResult<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("OverflowTarget");
+        std::fs::create_dir(&target)?;
+        let target_path = target.to_string_lossy().into_owned();
+        let entries: Vec<_> = (1..=2000_u32)
+            .map(|id| {
+                let pin_status = if id > 1001 { 0 } else { -1 };
+                (
+                    id,
+                    format!("C:\\Work\\Entry{id:04}"),
+                    pin_status,
+                    0,
+                    1.0,
+                    3,
+                    0,
+                )
+            })
+            .collect();
+        let borrowed: Vec<_> = entries
+            .iter()
+            .map(|(id, path, pin, rank, score, count, hide)| {
+                (*id, path.as_str(), *pin, *rank, *score, *count, *hide)
+            })
+            .collect();
+        let (original, _) = frequent_cfb_with_config(&borrowed, 7, &[])?;
+
+        let error = rewrite_add_entry_bytes(
+            original,
+            DestListKind::FrequentFolders,
+            QuickAccess::FrequentFolders,
+            &target_path,
+            std::time::Duration::from_secs(10),
+            AddMode::FolderUsage,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, WincentError::DestListParse(message) if message.contains("2000")),
+            "unexpected error: {error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_shell_link_without_tracker_block() {
         let error = build_dest_list(
             &[],
@@ -1885,6 +2672,7 @@ mod tests {
             &stream_name,
             &shell_link_with_tracker(),
             6,
+            &[],
         )?;
         let mut compound = cfb::CompoundFile::open(Cursor::new(rewritten))?;
         let mut property_store = Vec::new();
@@ -1922,7 +2710,7 @@ mod tests {
             1,
             AddMode::RecentFile,
         )?;
-        let rewritten = replace_cfb_streams(original, &dest_list, &stream_name, &numeric, 6)?;
+        let rewritten = replace_cfb_streams(original, &dest_list, &stream_name, &numeric, 6, &[])?;
         let parsed = parse_bytes_with_kind(rewritten.clone(), DestListKind::RecentFiles)?;
         assert_eq!(parsed.dest_list().version(), 6);
         assert!(parsed.dest_list().entries()[0].checksum_valid());
@@ -1958,7 +2746,7 @@ mod tests {
             compound.flush().expect("flush test CFB");
             compound.into_inner().into_inner()
         };
-        let rewritten = replace_cfb_streams(original, &new_dest_list, "4", numeric, 4)?;
+        let rewritten = replace_cfb_streams(original, &new_dest_list, "4", numeric, 4, &[])?;
 
         let mut compound =
             cfb::CompoundFile::open(Cursor::new(rewritten)).expect("open rewritten test CFB");
@@ -2008,6 +2796,20 @@ mod tests {
     fn frequent_cfb_with_scored_entries(
         entries: &[(u32, &str, i32, i32, f32, u32)],
     ) -> WincentResult<(Vec<u8>, AutomaticDestinations)> {
+        let expanded: Vec<_> = entries
+            .iter()
+            .map(|(id, path, pin, rank, score, count)| {
+                (*id, *path, *pin, *rank, *score, *count, 0_u32)
+            })
+            .collect();
+        frequent_cfb_with_config(&expanded, 7, &[])
+    }
+
+    fn frequent_cfb_with_config(
+        entries: &[(u32, &str, i32, i32, f32, u32, u32)],
+        action_count: u64,
+        stream_ids: &[u32],
+    ) -> WincentResult<(Vec<u8>, AutomaticDestinations)> {
         let mut dest_list = vec![0u8; DEST_LIST_HEADER_LEN];
         write_u32(&mut dest_list, 0, 4)?;
         write_u32(&mut dest_list, ENTRY_COUNT_OFFSET, entries.len() as u32)?;
@@ -2016,7 +2818,7 @@ mod tests {
             PINNED_COUNT_OFFSET,
             entries
                 .iter()
-                .filter(|(_, _, pin, _, _, _)| *pin >= 0)
+                .filter(|(_, _, pin, _, _, _, _)| *pin >= 0)
                 .count() as u32,
         )?;
         write_u32(
@@ -2024,7 +2826,7 @@ mod tests {
             SCORE_COUNTER_OFFSET,
             entries
                 .iter()
-                .map(|(_, _, _, _, score, _)| *score)
+                .map(|(_, _, _, _, score, _, _)| *score)
                 .sum::<f32>()
                 .to_bits(),
         )?;
@@ -2033,19 +2835,20 @@ mod tests {
             LAST_ENTRY_ID_OFFSET,
             entries
                 .iter()
-                .map(|(id, _, _, _, _, _)| u64::from(*id))
+                .map(|(id, _, _, _, _, _, _)| u64::from(*id))
                 .max()
                 .unwrap_or(0),
         )?;
-        write_u64(&mut dest_list, ACTION_COUNT_OFFSET, 7)?;
-        for (id, path, pin_status, rank, score, count) in entries {
-            dest_list.extend_from_slice(&test_frequent_entry(
+        write_u64(&mut dest_list, ACTION_COUNT_OFFSET, action_count)?;
+        for (id, path, pin_status, rank, score, count, hide) in entries {
+            dest_list.extend_from_slice(&test_frequent_entry_with_hide(
                 *id,
                 path,
                 *pin_status,
                 *rank,
                 *score,
                 *count,
+                *hide,
             )?);
         }
 
@@ -2056,19 +2859,27 @@ mod tests {
             .create_stream("/DestList")?
             .write_all(&dest_list)
             .map_err(WincentError::Io)?;
+        for id in stream_ids {
+            compound
+                .create_stream(format!("/{id:x}"))?
+                .write_all(b"test shell link")
+                .map_err(WincentError::Io)?;
+        }
         compound.flush().map_err(WincentError::Io)?;
         let original = compound.into_inner().into_inner();
         let parsed = parse_bytes_with_kind(original.clone(), DestListKind::FrequentFolders)?;
         Ok((original, parsed))
     }
 
-    fn test_frequent_entry(
+    #[allow(clippy::too_many_arguments)]
+    fn test_frequent_entry_with_hide(
         id: u32,
         path: &str,
         pin_status: i32,
         rank: i32,
         score: f32,
         count: u32,
+        hide: u32,
     ) -> WincentResult<Vec<u8>> {
         let path_bytes: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut entry = vec![0u8; ENTRY_FIXED_LEN + path_bytes.len() + 4];
@@ -2077,6 +2888,7 @@ mod tests {
         write_i32(&mut entry, 0x6c, pin_status)?;
         write_i32(&mut entry, 0x70, rank)?;
         write_u32(&mut entry, 0x74, count)?;
+        write_u32(&mut entry, 0x78, hide)?;
         let path_chars = u16::try_from(path.encode_utf16().count())
             .map_err(|_| WincentError::DestListParse("test path is too long".to_string()))?;
         entry[0x80..0x82].copy_from_slice(&path_chars.to_le_bytes());

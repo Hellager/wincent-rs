@@ -2,8 +2,9 @@
 //!
 //! [`validate_writer_input`] enforces the whole-table conditions checked by the
 //! observed Windows parser: a known list kind, a persisted v4/v6 version, a
-//! complete entry table, valid CRC-64 for every entry, and non-negative,
-//! non-NaN score values. Per-candidate concerns (missing numeric streams,
+//! complete entry table with at most 2000 entries (matching `_IsValidHeader`
+//! in Windows 10 and Windows 11 25H2), valid CRC-64 for every entry, and
+//! non-negative, non-NaN score values. Per-candidate concerns (missing numeric streams,
 //! orphan streams, rank/pin/count, and `reserved_78`) are intentionally left to
 //! `super::parser` rule filtering because Explorer rejects only the affected
 //! candidate for those cases.
@@ -16,7 +17,7 @@
 //! [`DestListKind::Unknown`] because an unknown list kind cannot be rewritten.
 
 use crate::WincentResult;
-use crate::destlist::parser::{AutomaticDestinations, DestListKind};
+use crate::destlist::parser::{AutomaticDestinations, DestListKind, MAX_DEST_LIST_ENTRY_COUNT};
 use crate::error::WincentError;
 
 /// Validates the table-level conditions checked by the observed Windows parser.
@@ -49,6 +50,12 @@ pub(super) fn validate_writer_input(
             "cannot rewrite a partial DestList: declared {}, parsed {}",
             dest_list.declared_entry_count(),
             dest_list.entries().len()
+        )));
+    }
+    if dest_list.declared_entry_count() > MAX_DEST_LIST_ENTRY_COUNT {
+        return Err(WincentError::DestListParse(format!(
+            "cannot rewrite a DestList with {} entries; Explorer accepts at most {MAX_DEST_LIST_ENTRY_COUNT}",
+            dest_list.declared_entry_count()
         )));
     }
 
