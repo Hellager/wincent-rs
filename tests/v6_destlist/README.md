@@ -15,6 +15,10 @@ It covers:
 - Recent shortcut creation/removal and pinned-folder shortcut behavior;
 - re-initialization of both categories from an uninitialized CFB, including the
   four-byte `DestListPropertyStore` stream required by v6;
+- Windows 11 25H2 native-vs-direct raw parity for hidden folder-usage targets,
+  low-score maintenance at action strides, new-parent action timing, and the
+  2000-entry `AddItem` overflow cleanup, plus direct removal action/field
+  preservation and low-byte `reserved_78` visibility;
 - synchronized stage screenshots, raw CFB/parser summaries, independent Shell
   queries, executable/source hashes, and exact Recent-tree restoration.
 
@@ -42,11 +46,13 @@ before exit. The host checks the guest against the exact Windows profile and
 waits for the guest's `finished.txt` marker even after a test failure, so it
 does not mistake a failure marker for completed restoration.
 
-On 2026-12-13 the same 42-check matrix passed on Windows 11 25H2 build
+On 2026-12-13 the original 42-check matrix passed on Windows 11 25H2 build
 26200.9168. That VM had a transient Recent backup race and a file-lock failure
 during restoration on the first attempt; the retry-enabled backup/restore run
 then passed with the Recent manifest identical before and after Explorer
-restart. See the run-specific evidence directory and report.
+restart. On 2027-01-02 the expanded 53-check matrix, including native-vs-direct
+compatibility fixtures, passed with the same exact Recent-tree restoration. See
+the run-specific evidence directory and report.
 
 Never run the ignored `v6_destlist_direct_write_vm` test directly on a
 developer workstation.

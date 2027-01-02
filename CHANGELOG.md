@@ -63,12 +63,16 @@
   Hidden targets (`reserved_78` low byte nonzero) are ignored before coalescing,
   and when the action counter is a multiple of 20, usage prunes visible unpinned
   low-score entries after the first 20 candidates as in 25H2
-  `_DecayAndAddPoints`. `AddItem` also prunes visible unpinned tail entries above
-  index 1000 when the table reaches Explorer's 2000-entry limit. First usage in
-  an uninitialized list keeps rank -1, while an initialized empty list
-  normalizes the first entry to rank 0. V4 initialization restarts entry ids at
-  1, replacing an orphan numeric stream named `1` while retaining the other
-  streams, as observed in the native writer.
+  `_DecayAndAddPoints`. Adding a new Recent file runs the same native
+  `AddPoints` decay, score-counter recomputation, and low-score maintenance on
+  the Recent list; a new parent's `AddPoints` call observes the action counter
+  advanced by its preceding `AddItem`. `AddItem` also prunes visible unpinned
+  tail entries above index 1000 when the table reaches Explorer's 2000-entry
+  limit. First usage in an uninitialized list keeps rank -1, while an
+  initialized empty list normalizes the first entry to rank 0. V4
+  initialization restarts entry ids at 1, replacing an orphan numeric stream
+  named `1` while retaining the other streams, as observed in the native
+  writer.
 - DestList v4/v6 compatibility was revalidated against Windows 11 25H2
   `windows.storage.dll`: headers declaring more than 2000 entries are rejected,
   `reserved_78` visibility uses its low byte, physical removal advances the

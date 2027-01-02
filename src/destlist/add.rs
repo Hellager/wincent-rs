@@ -8,9 +8,10 @@
 //! while preserving unrelated streams and storages.
 //!
 //! Creation behavior follows the observed Explorer v4/v6 writers:
-//! - [`AddMode::RecentFile`] inserts a rank `-1` entry, applies `AddPoints`
-//!   decay and low-score maintenance, advances the action counter by two
-//!   (plus any pruned entries), and records the new entry id and score counter.
+//! - [`AddMode::RecentFile`] inserts a rank `-1` entry, applies native
+//!   `AddPoints` score decay, score-counter recomputation, and low-score
+//!   maintenance, advances the action counter by two (plus any pruned entries),
+//!   and records the new entry id and score counter.
 //! - [`AddMode::FrequentFolder`] inserts an unpinned rank `0` entry and shifts
 //!   only nonnegative unpinned ranks; pinned ranks stay unchanged.
 //! - [`AddMode::PinnedFrequentFolder`] appends to the pinned group using the
@@ -1675,7 +1676,8 @@ mod tests {
         assert_eq!(read_u32(&dest_list, ENTRY_COUNT_OFFSET)?, 1);
         assert_eq!(
             f32::from_bits(read_u32(&dest_list, SCORE_COUNTER_OFFSET)?),
-            3.5
+            1.0,
+            "AddPoints recomputes the counter from the new entry score"
         );
         assert_eq!(read_u64(&dest_list, LAST_ENTRY_ID_OFFSET)?, 4);
         assert_eq!(read_u64(&dest_list, ACTION_COUNT_OFFSET)?, 9);
